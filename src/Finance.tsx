@@ -228,7 +228,7 @@ function Plot({
       <svg viewBox="0 0 920 266" aria-label="杜邦分解">
         <path
           d="M460 45V60H265V72M460 60H685V72M265 114V128H135V141M265 128H395V141M135 183V199H108V210M135 199H340V210M395 183V199H570V210M395 199H340M685 114V199H800V210M685 199H570"
-          stroke="#7f9fc2"
+          stroke="var(--connector, #7f9fc2)"
           fill="none"
           strokeWidth="2"
         />
@@ -259,14 +259,14 @@ function Plot({
               width="198"
               height="46"
               rx="7"
-              fill={i === 0 ? '#1959a8' : '#eaf3ff'}
-              stroke="#adc7e7"
+              fill={i === 0 ? '#1959a8' : 'var(--heading, #eaf3ff)'}
+              stroke="var(--connector, #adc7e7)"
             />
             <text
               x={x}
               y={y - 3}
               textAnchor="middle"
-              style={{ fill: i === 0 ? 'white' : '#234d7a' }}
+              fill={i === 0 ? 'white' : 'var(--text, #234d7a)'}
             >
               {d.names[i]}
               <tspan fontWeight="bold" x={x} dy="19">
@@ -313,11 +313,13 @@ function Plot({
                 y1={py}
                 x2={x}
                 y2={y}
-                stroke="#3675c5"
+                stroke="var(--series-blue, #3675c5)"
                 strokeWidth="2"
               />
             )}
-            {v[1] != null && <circle cx={x} cy={y} r={5} fill="#168679" />}
+            {v[1] != null && (
+              <circle cx={x} cy={y} r={5} fill="var(--series-green, #168679)" />
+            )}
             <text x={x} y={y - 10} textAnchor="middle">
               {fmt(v)}
             </text>

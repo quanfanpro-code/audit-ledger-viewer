@@ -112,19 +112,25 @@ function Chart({ data, bar }: { data: Row[]; bar: boolean }) {
     lo = values.reduce((a, b) => Math.min(a, b), 0)
   const y = (v: number) => 149 - ((v - lo) * 122) / (hi - lo || 1),
     step = 815 / Math.max(times.length, 1)
-  const colors = ['#205fd0', '#009179', '#c47a10', '#9248b0', '#a84549']
+  const colors = [
+    'var(--series-blue, #205fd0)',
+    'var(--series-green, #009179)',
+    'var(--series-gold, #c47a10)',
+    'var(--series-purple, #9248b0)',
+    'var(--series-red, #a84549)',
+  ]
   return (
     <div className="plot">
       <div>
         净发生额　
         {[...series.keys()].map((k, i) => (
-          <span key={k} style={{ color: colors[i % 5] }}>
+          <span key={k} style={{ color: colors[i % colors.length] }}>
             {k}　
           </span>
         ))}
       </div>
       <svg viewBox="0 0 960 180" role="img" aria-label="净发生额趋势">
-        <path d={'M105 ' + y(0) + ' H945'} stroke="#a4b8d0" />
+        <path d={'M105 ' + y(0) + ' H945'} stroke="var(--connector, #a4b8d0)" />
         <text x="3" y="25">
           {fmt(hi)}
         </text>
@@ -145,7 +151,7 @@ function Chart({ data, bar }: { data: Row[]; bar: boolean }) {
             ),
         )}
         {[...series].map(([k, s], i) => {
-          const color = colors[i % 5],
+          const color = colors[i % colors.length],
             w = (step * 0.72) / series.size
           return (
             <g key={k} fill={color}>
@@ -196,7 +202,7 @@ export function Stage(props: Props) {
   if (props.name !== '月间分析') return <StageView {...props} />
   return (
     <>
-      <div style={{ padding: '6px 12px', background: 'white' }}>
+      <div style={{ padding: '6px 12px', background: 'var(--surface, white)' }}>
         <button
           className={!operating ? 'active' : ''}
           onClick={() => setOperating(false)}

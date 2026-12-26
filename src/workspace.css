@@ -15,11 +15,11 @@
   width: min(350px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   padding: 14px 16px;
-  border: 1px solid #d5e1f0;
+  border: 1px solid var(--edge, #d5e1f0);
   border-radius: 9px;
-  box-shadow: 0 6px 24px #18385c24;
-  background: white;
-  color: #25415f;
+  box-shadow: 0 6px 24px var(--shadow, #18385c24);
+  background: var(--surface, white);
+  color: var(--text, #25415f);
   font-size: max(14px, 1em);
   line-height: 1.7;
   pointer-events: none;
@@ -56,7 +56,7 @@
 .real .filters {
   gap: 6px;
   min-height: 0;
-  border-bottom: 1px solid #ebeff6;
+  border-bottom: 1px solid var(--line, #ebeff6);
 }
 .real .filters input,
 .real .filters input:first-of-type {
@@ -68,7 +68,7 @@
   width: auto !important;
   min-width: 0;
   height: auto;
-  accent-color: #2264cf;
+  accent-color: var(--focus, #2264cf);
 }
 .real .filters input[type='date'],
 .real .filters input[type='month'] {
@@ -77,7 +77,7 @@
 .real .actions {
   min-height: 44px;
   padding: 6px 12px;
-  color: #3e5976;
+  color: var(--muted, #3e5976);
 }
 .actions span,
 .actions b {
@@ -89,18 +89,18 @@
   flex-wrap: wrap;
 }
 .real footer small {
-  color: #356498;
+  color: var(--accent, #356498);
   overflow-wrap: anywhere;
 }
 .real .grid [data-col='20'],
 .real .grid [data-col='21'] {
   cursor: pointer;
   text-align: center;
-  color: #145cce;
+  color: var(--accent, #145cce);
   font-size: 18px;
 }
 .real .grid [data-col='1'] {
-  color: #1859ae;
+  color: var(--accent, #1859ae);
   cursor: pointer;
 }
 .real .grid [data-col='6'],
@@ -111,14 +111,14 @@
 .welcome {
   margin: 15vh auto;
   padding: 48px 54px;
-  border: 1px solid #dae4f2;
+  border: 1px solid var(--line, #dae4f2);
   border-radius: 12px;
-  background: white;
+  background: var(--surface, white);
   box-shadow: 0 10px 40px #2148700a;
   min-width: 58%;
 }
 .eyebrow {
-  color: #235fb8;
+  color: var(--accent, #235fb8);
   font-weight: 600;
   letter-spacing: 2px;
 }
@@ -128,7 +128,7 @@
   margin: 16px 0;
 }
 .welcome p {
-  color: #586b84;
+  color: var(--muted, #586b84);
   line-height: 2;
   margin: 0 0 30px;
 }
@@ -146,14 +146,14 @@
   overflow-wrap: anywhere;
 }
 .dimensions {
-  border: 1px solid #dbe5f2;
+  border: 1px solid var(--line, #dbe5f2);
   border-radius: 6px;
   margin: 8px 0;
 }
 .dimensions summary {
   display: list-item;
-  background: #eef5ff;
-  color: #214c81;
+  background: var(--heading, #eef5ff);
+  color: var(--text, #214c81);
   font-weight: 600;
 }
 .dimensions p {
@@ -175,7 +175,7 @@
 .veil {
   position: fixed;
   inset: 0;
-  background: #152e4866;
+  background: var(--shade, #152e4866);
   z-index: 6;
   display: grid;
   place-items: center;
@@ -184,8 +184,8 @@
 .pop {
   padding: 16px;
   border-radius: 10px;
-  background: white;
-  box-shadow: 0 10px 48px #16294036;
+  background: var(--surface, white);
+  box-shadow: 0 10px 48px var(--shadow, #16294036);
 }
 .dialog {
   width: 94vw;
@@ -194,7 +194,7 @@
   flex-direction: column;
 }
 .dialog > .tools {
-  border-bottom: 1px solid #e2e9f3;
+  border-bottom: 1px solid var(--line, #e2e9f3);
   padding-top: 0;
 }
 .dialog .tools {
@@ -234,7 +234,7 @@
   flex-shrink: 0;
   display: grid;
   gap: 4px;
-  background: #f3f7fc;
+  background: var(--raised, #f3f7fc);
   padding: 8px;
   font-size: 13px;
 }
@@ -258,7 +258,7 @@
 .compare {
   display: flex;
   gap: 24px;
-  background: #f5f8fc;
+  background: var(--raised, #f5f8fc);
   padding: 10px;
   max-height: 180px;
   overflow: auto;
@@ -270,21 +270,21 @@
 }
 .checks span {
   padding: 3px 8px;
-  background: #eef8f6;
-  color: #167867;
+  background: var(--success-bg, #eef8f6);
+  color: var(--success, #167867);
   border-radius: 4px;
 }
 .warn,
 .checks .warn {
-  color: #a34214;
-  background: #fff3e8;
+  color: var(--warning, #a34214);
+  background: var(--warning-bg, #fff3e8);
 }
 .batch,
 summary {
   display: block;
   padding: 7px;
   cursor: pointer;
-  border-bottom: 1px solid #edf0f6;
+  border-bottom: 1px solid var(--line, #edf0f6);
 }
 .pop {
   max-width: 85vw;
@@ -303,7 +303,7 @@ summary {
   overflow-wrap: anywhere;
 }
 .new-book::backdrop {
-  background: #152e4866;
+  background: var(--shade, #152e4866);
 }
 .new-book form {
   display: grid;
@@ -316,7 +316,7 @@ summary {
 .new-book p,
 .new-book small {
   margin: 0 0 6px;
-  color: #53647a;
+  color: var(--muted, #53647a);
 }
 .new-book form > div {
   display: flex;
@@ -352,7 +352,7 @@ summary {
   overflow: auto;
 }
 .error button {
-  color: #993e20;
+  color: var(--danger, #993e20);
 }
 .exit-demo {
   flex: none;
@@ -378,7 +378,7 @@ summary {
 }
 .preferences p {
   line-height: 1.6;
-  color: #53647a;
+  color: var(--muted, #53647a);
 }
 .real .stage .sheet table {
   font-size: inherit;

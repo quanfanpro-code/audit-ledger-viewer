@@ -3,7 +3,7 @@
   flex-direction: column;
   min-height: 0;
   flex: 1;
-  background: white;
+  background: var(--surface, white);
   overflow: auto;
 }
 .stage .line {
@@ -12,30 +12,30 @@
   align-items: center;
   gap: 8px;
   padding: 7px 14px;
-  border-bottom: 1px solid #e4eaf2;
+  border-bottom: 1px solid var(--line, #e4eaf2);
 }
 .stage input:not([type='checkbox'], [type='radio']) {
   width: 150px;
 }
 .stage .secondary {
-  background: #f5f8fc;
+  background: var(--raised, #f5f8fc);
 }
 .stage .hint,
 .stage .feedback,
 .stage .fault {
   padding: 7px 15px;
-  color: #795418;
-  background: #fff8e9;
+  color: var(--warning, #795418);
+  background: var(--warning-bg, #fff8e9);
   max-height: 110px;
   overflow: auto;
 }
 .stage .feedback {
-  background: #edf6f7;
-  color: #11655c;
+  background: var(--success-bg, #edf6f7);
+  color: var(--success, #11655c);
 }
 .stage .fault {
-  color: #95202b;
-  background: #fff1f1;
+  color: var(--danger, #95202b);
+  background: var(--danger-bg, #fff1f1);
 }
 .stage details {
   cursor: pointer;
@@ -63,8 +63,8 @@
 .stage td {
   text-align: left;
   padding: 8px 13px;
-  border-bottom: 1px solid #ebeff6;
-  border-right: 1px solid #edf1f6;
+  border-bottom: 1px solid var(--line, #ebeff6);
+  border-right: 1px solid var(--line, #edf1f6);
   max-width: 450px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -72,8 +72,8 @@
 .stage th {
   position: sticky;
   top: 0;
-  background: #e9f0fa;
-  color: #344e72;
+  background: var(--heading, #e9f0fa);
+  color: var(--text, #344e72);
   z-index: 1;
 }
 .stage .num {
@@ -81,12 +81,12 @@
   font-variant-numeric: tabular-nums;
 }
 .stage .summary {
-  background: #f4f8fb;
+  background: var(--raised, #f4f8fb);
   font-weight: 600;
 }
 .stage .picked,
 .stage tbody tr:hover {
-  background: #e6f2ff;
+  background: var(--hover, #e6f2ff);
 }
 .stage td {
   cursor: pointer;
@@ -94,11 +94,11 @@
 .stage p {
   text-align: center;
   padding: 36px;
-  color: #5f738e;
+  color: var(--muted, #5f738e);
 }
 .plot {
   padding: 9px 16px;
-  border-bottom: 1px solid #dae5f0;
+  border-bottom: 1px solid var(--line, #dae5f0);
   max-height: 240px;
   overflow: auto;
   flex-shrink: 0;
@@ -108,7 +108,7 @@
   display: block;
   width: 100%;
   height: 185px;
-  fill: #455e78;
+  fill: var(--muted, #455e78);
 }
 
 .finance .rulebox,
@@ -116,15 +116,15 @@
   padding: 12px 16px;
   max-height: 290px;
   overflow: auto;
-  background: white;
-  box-shadow: 0 6px 25px #17365925;
+  background: var(--surface, white);
+  box-shadow: 0 6px 25px var(--shadow, #17365925);
   line-height: 2;
 }
 .finance .rulebox {
   position: absolute;
   z-index: 8;
   max-width: 760px;
-  border: 1px solid #c4d7ee;
+  border: 1px solid var(--edge, #c4d7ee);
   max-height: 45vh;
 }
 .finance .rulebox > label {
@@ -135,12 +135,12 @@
   text-align: left;
 }
 .finance .trace {
-  background: #edf6fa;
+  background: var(--raised, #edf6fa);
   max-height: 165px;
   flex-shrink: 0;
 }
 .finance fieldset {
-  border: 1px solid #dae4f0;
+  border: 1px solid var(--line, #dae4f0);
   margin: 8px;
 }
 .finance .plot {
@@ -163,21 +163,26 @@
 .finance .sheet tr > :first-child {
   position: sticky;
   left: 0;
-  background: #f4f8fc;
+  background: var(--raised, #f4f8fc);
   z-index: 1;
 }
 .finance .sheet th:first-child {
   z-index: 2;
 }
 .finance .hit {
-  background: #fff0ce;
-  color: #833e00;
+  background: var(--warning-bg, #fff0ce);
+  color: var(--warning, #833e00);
   font-weight: 600;
 }
 .finance .pick,
 .finance .sheet .picked td {
-  background: #dbeefe;
+  background: var(--selected, #dbeefe);
 }
 .finance .sheet td.num {
   min-width: 145px;
+}
+:root[data-theme='深色'] .finance .sheet td.hit {
+  color: var(--warning);
+  background: var(--warning-bg);
+  box-shadow: inset 0 -2px var(--series-gold);
 }

@@ -1,4 +1,4 @@
-import { Display, useSettings, amountText } from './偏好'
+import { Display, type useSettings, amountText } from './偏好'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { Grid, type Position } from './Grid'
@@ -264,11 +264,17 @@ function NewBook({
   )
 }
 
-export function Workspace({ demo }: { demo: () => void }) {
+export function Workspace({
+  demo,
+  display,
+}: {
+  demo: () => void
+  display: ReturnType<typeof useSettings>
+}) {
   const [small, collapse] = useState(false)
   const [creating, setCreating] = useState(false)
   const [guide, setGuide] = useState(false)
-  const { prefs, dialog, show } = useSettings()
+  const { prefs, dialog, show, themeButton } = display
   const fmt = (x?: number | null) => (x == null ? '—' : amountText(x, prefs))
   const [override, adjust] = useState<boolean>()
   const [range, setRange] = useState<[number, number]>()
@@ -721,6 +727,7 @@ export function Workspace({ demo }: { demo: () => void }) {
                 <span className="badge">本机存储</span>
               </>
             )}
+            {themeButton}
           </header>
           {!book ? (
             <div className="welcome">

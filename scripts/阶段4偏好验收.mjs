@@ -70,6 +70,17 @@ for (const pass of [1, 2]) {
       width = await size()
       assert.ok(width > initial, [width, initial])
     } else {
+      assert.equal(await p.locator('html').getAttribute('data-theme'), '深色')
+      assert.equal(
+        await p.locator('html').evaluate((e) => getComputedStyle(e).colorScheme),
+        'dark',
+      )
+      await btn('浅色模式').click()
+      assert.equal(await p.locator('html').getAttribute('data-theme'), '青绿')
+      assert.equal(
+        await p.locator('html').evaluate((e) => getComputedStyle(e).colorScheme),
+        'light',
+      )
       assert.equal(await size(), width)
       assert.equal(await cell.innerText(), '100.000')
     }
@@ -116,6 +127,16 @@ for (const pass of [1, 2]) {
       await cell.evaluate((e) => getComputedStyle(e).fontSize),
       '16px',
     )
+    if (pass === 1) {
+      await btn('深色模式').click()
+      await nav('显示偏好')
+      const theme = p.getByLabel('主题', { exact: true })
+      assert.equal(await theme.inputValue(), '深色')
+      await theme.selectOption('青绿')
+      await theme.selectOption('深色')
+      await btn('完成').click()
+      await btn('浅色模式').waitFor()
+    }
     assert.deepEqual(errors, [])
     console.log(
       '轮',

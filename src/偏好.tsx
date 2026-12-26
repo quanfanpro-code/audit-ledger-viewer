@@ -1,8 +1,9 @@
-import { createContext, useContext, useState } from 'react'
+import { createContext, useContext, useLayoutEffect, useState } from 'react'
+const lightThemes = ['经典蓝', '青绿', '暖白']
 const options = {
   字体: ['Microsoft YaHei UI', '宋体', '等线'],
   字号: ['13', '14', '15', '16', '18'],
-  主题: ['经典蓝', '青绿', '暖白'],
+  主题: [...lightThemes, '深色'],
   金额单位: ['元', '万元', '百万元', '亿元'],
   小数位: ['自动', '0', '1', '2', '3', '4'],
   零值: ['数字', '横线', '空白'],
@@ -21,24 +22,41 @@ export const units = options.金额单位
 const scales = [1, 10000, 1000000, 100000000]
 export function useSettings() {
   const [prefs, set] = useState(() => {
-    const p = { ...defaults }
+    const p = { ...defaults, 浅色主题: defaults.主题 }
     try {
       const saved = JSON.parse(localStorage.getItem('显示偏好') ?? '{}')
       for (const k of keys) if (options[k].includes(saved[k])) p[k] = saved[k]
+      if (lightThemes.includes(saved.浅色主题)) p.浅色主题 = saved.浅色主题
     } catch {}
     return p
   })
   const [open, show] = useState(false)
   const [error, warn] = useState('')
+  const dark = prefs.主题 === '深色'
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    root.dataset.theme = prefs.主题
+    root.style.colorScheme = dark ? 'dark' : 'light'
+  }, [prefs.主题, dark])
   function change(next: Preferences) {
-    set(next)
+    const light = dark ? prefs.浅色主题 : prefs.主题
+    const updated = { ...next, 浅色主题: next.主题 === '深色' ? light : next.主题 }
+    set(updated)
     try {
-      localStorage.setItem('显示偏好', JSON.stringify(next))
+      localStorage.setItem('显示偏好', JSON.stringify(updated))
       warn('')
     } catch {
       warn('无法保存偏好，本次设置仅在当前窗口有效。')
     }
   }
+  const themeButton = (
+    <button
+      className="theme-switch"
+      onClick={() => change({ ...prefs, 主题: dark ? prefs.浅色主题 : '深色' })}
+    >
+      {dark ? '浅色模式' : '深色模式'}
+    </button>
+  )
   const dialog = open && (
     <div className="veil">
       <section
@@ -74,7 +92,7 @@ export function useSettings() {
       </section>
     </div>
   )
-  return { prefs, show, dialog, change }
+  return { prefs, show, dialog, themeButton }
 }
 export function amountText(
   raw: string | number,

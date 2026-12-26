@@ -15,6 +15,7 @@ import { Balance, Trend, Dupont } from './Analysis'
 import './style.css'
 import { Workspace } from './Workspace'
 import { Brand } from './Brand'
+import { useSettings } from './偏好'
 
 const tabs = ['序时账', '科目余额表', '趋势及异常波动分析', '杜邦分析']
 const groups = [
@@ -101,7 +102,13 @@ function Sidebar({
   )
 }
 
-function App({ exit }: { exit: () => void }) {
+function App({
+  exit,
+  themeButton,
+}: {
+  exit: () => void
+  themeButton: React.ReactNode
+}) {
   const [tab, go] = useState(0)
   const [query, setQuery] = useState(initial)
   const [draft, edit] = useState(empty)
@@ -315,6 +322,7 @@ function App({ exit }: { exit: () => void }) {
           <button onClick={() => scope({ size: 0 })} disabled={!q.size}>
             关闭账套
           </button>
+          {themeButton}
         </header>
         <div className="tabs">
           {tabs.map((name, i) => (
@@ -493,15 +501,17 @@ function App({ exit }: { exit: () => void }) {
 }
 function Root() {
   const [demo, setDemo] = useState(false)
+  const display = useSettings()
   return demo ? (
     <App
+      themeButton={display.themeButton}
       exit={() => {
         void invoke('close_book')
         setDemo(false)
       }}
     />
   ) : (
-    <Workspace demo={() => setDemo(true)} />
+    <Workspace display={display} demo={() => setDemo(true)} />
   )
 }
 createRoot(document.getElementById('root')!).render(<Root />)

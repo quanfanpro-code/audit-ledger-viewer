@@ -143,7 +143,7 @@ export function Trend({
                 x2="920"
                 y1={296 - i * 60}
                 y2={296 - i * 60}
-                stroke="#e4eaf3"
+                stroke="var(--line, #e4eaf3)"
               />
               <text x="60" y={301 - i * 60} textAnchor="end">
                 {((max * i) / 4000000).toFixed(1)}
@@ -153,7 +153,7 @@ export function Trend({
           {line && (
             <polyline
               points={amounts.map((v, i) => [x(i), y(v)].join(',')).join(' ')}
-              stroke="#2468dd"
+              stroke="var(--series-blue, #2468dd)"
               strokeWidth="3"
               fill="none"
             />
@@ -163,7 +163,11 @@ export function Trend({
               key={i}
               onClick={() => setMonth(i + from)}
               className="point"
-              fill={i + from === m ? '#089889' : '#2468dd'}
+              fill={
+                i + from === m
+                  ? 'var(--series-green, #089889)'
+                  : 'var(--series-blue, #2468dd)'
+              }
             >
               <rect
                 x={x(i) - 30}
@@ -245,7 +249,7 @@ export function Dupont({ data, drill }: Props) {
             <path
               d="M500 53V93H166V132M500 93V132M500 93H834V132M166 163V205H125V244M166 205H375V244M500 163V205H375M500 205H625V244M834 163V205H625M834 205H875V244"
               fill="none"
-              stroke="#9cb5dc"
+              stroke="var(--connector, #9cb5dc)"
               strokeWidth="2"
             />
           </svg>
