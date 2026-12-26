@@ -58,6 +58,32 @@
   min-height: 0;
   border-bottom: 1px solid var(--line, #ebeff6);
 }
+.estimate-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent, #164fa4);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.estimate-notice {
+  flex: none;
+  padding: 6px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--warning, #80380c);
+  background: var(--warning-bg, #fff3e4);
+  border-left: 4px solid var(--warning, #bb601a);
+}
+.estimate-notice strong {
+  margin-right: 12px;
+}
+.real .grid [data-col='13'][title*='假设期初为0由序时账推算'] {
+  color: var(--warning, #80380c);
+  background-color: var(--warning-bg, #fff3e4);
+  font-weight: 600;
+}
 .real .filters input,
 .real .filters input:first-of-type {
   width: 112px;

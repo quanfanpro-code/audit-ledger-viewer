@@ -76,7 +76,9 @@ impl Session {
         };
         let (start, end) = db::balance::bounds(c, &Query::default())?;
         Ok(
-            json!({"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,"periods":audit::sets(c,"SELECT DISTINCT rawp FROM entries ORDER BY p,rawp")?}),
+            json!({"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,
+                "estimate":db::balance::enabled(c)?, "journalOnly":audit::journal_only(c)?,
+                "periods":audit::sets(c,"SELECT DISTINCT rawp FROM entries ORDER BY p,rawp")?}),
         )
     }
     fn selection(&self, a: &Value) -> Result<Selection> {
@@ -215,6 +217,9 @@ impl Session {
             "info" => self.summary(),
             "config" => {
                 let tx = c.transaction()?;
+                if let Some(on) = a["estimate"].as_bool() {
+                    db::put(&tx, db::balance::OPTION, if on { "1" } else { "" })?;
+                }
                 for field in ["单位", "账簿"] {
                     if let Some(v) = a[field].as_str() {
                         ensure!(!v.trim().is_empty(), "单位或账簿不能为空");

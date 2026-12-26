@@ -253,6 +253,25 @@ fn by_code(m: &Catalog, code: &str, v: &str) -> Option<Rule> {
     };
     m.get(n).cloned()
 }
+fn infer_by_code(code: &str, name: &str) -> bool {
+    name.is_empty()
+        || name == code
+        || code.len() > 4
+            && !crate::closing::income(name)
+            && !crate::closing::equity(name)
+            && !name.contains("以前年度")
+}
+pub fn profit_account(code: &str, name: &str) -> bool {
+    static COMMON: LazyLock<Catalog> = LazyLock::new(|| catalog("一般企业·新准则"));
+    if crate::closing::income(name) {
+        return true;
+    }
+    if let Some(rule) = default_rule(&COMMON, name, "一般企业·新准则") {
+        return rule.profit();
+    }
+    infer_by_code(code, name)
+        && by_code(&COMMON, code, "一般企业·新准则").is_some_and(|r| r.profit())
+}
 pub fn config(c: &Connection, y: i64, v: &str) -> Result<Settings> {
     let key = format!("表样:{v}:");
     let s = db::setting(c, &format!("{key}{y}"))?;
@@ -453,6 +472,9 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
             ..Default::default()
         };
         let rows = balance::build(c, &q, false)?.rows;
+        if rows.iter().any(|r| r[13].contains(balance::SOURCE)) {
+            warnings.insert(balance::NOTICE.to_owned());
+        }
         let mut t = Totals::new();
         let mut raw = Totals::new();
         let mut local = Catalog::new();
@@ -460,7 +482,20 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         let mut incomplete = false;
         for (i, r) in rows.iter().enumerate() {
             let code = &r[0];
-            let name = &r[1];
+            let mut name = &r[1];
+            let synthetic;
+            if code.ends_with("推算滚存") && name.ends_with("未分配利润（推算滚存）")
+            {
+                synthetic = format!(
+                    "{}（推算滚存）",
+                    if nonprofit {
+                        "非限定性净资产"
+                    } else {
+                        retained
+                    }
+                );
+                name = &synthetic;
+            }
             if rows
                 .get(i + 1)
                 .is_some_and(|next| next[0].starts_with(code))
@@ -474,13 +509,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 .cloned()
                 .or_else(|| default_rule(&cat, name, v))
                 .or_else(|| {
-                    if name.is_empty()
-                        || name == code
-                        || code.len() > 4
-                            && !crate::closing::income(name)
-                            && !crate::closing::equity(name)
-                            && !name.contains("以前年度")
-                    {
+                    if infer_by_code(code, name) {
                         let matched = by_code(&cat, code, v);
                         if matched.is_some() {
                             warnings.insert(format!("{code} {name} 按编码推断，请复核"));
@@ -561,7 +590,14 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                         })
                     })
                     .unwrap_or_default();
-                opening_trace.push(json!({"item":key,"code":code,"name":name,"amount":displayed,"from":year+1,"to":point.max(year+1),"why":if open{format!("{y} 年初余额")}else{format!("{point} 期末 · {}",r[13])},"src":r[14],"line":r[15]}))
+                let why = if !open {
+                    format!("{point} 期末 · {}", r[13])
+                } else if r[13].contains(balance::SOURCE) {
+                    format!("{y} 年初余额 · {}", r[13])
+                } else {
+                    format!("{y} 年初余额")
+                };
+                opening_trace.push(json!({"item":key,"code":code,"name":name,"amount":displayed,"from":year+1,"to":point.max(year+1),"why":why,"src":r[14],"line":r[15]}))
             }
             if balance.is_some() {
                 raw.insert(code.clone(), n);
@@ -678,7 +714,16 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         if cfg.enabled {
             let before = t["平衡差额"];
             detail.extend(reclass::apply(
-                c, point, &q, &cfg, &cat, &local, &raw, &mut t, v,
+                c,
+                point,
+                &q,
+                &cfg,
+                &cat,
+                &local,
+                &raw,
+                &mut t,
+                v,
+                &mut warnings,
             )?);
             category_totals(&mut t, &cat)?;
             ensure!(t["平衡差额"] == before, "重分类导致平衡差额变化");

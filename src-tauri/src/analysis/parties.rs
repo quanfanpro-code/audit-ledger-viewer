@@ -236,6 +236,9 @@ pub fn collect(
             continue;
         }
         if let Some(n) = reports::signed(&row, 8)? {
+            if row[13].contains(balance::SOURCE) {
+                f.info.insert(balance::NOTICE.into());
+            }
             *sums.entry((row[3].clone(), row[0].clone())).or_default() +=
                 if supplier { -n } else { n }
         }

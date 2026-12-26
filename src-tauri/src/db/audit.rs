@@ -94,6 +94,14 @@ pub fn restore(c: &Connection) -> Result<()> {
     }
     Ok(())
 }
+pub fn journal_only(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows) AND NOT EXISTS(SELECT 1 FROM entries WHERE k='B')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 // 试算与正式体检共用一套检查，缺资料不能判为相符。
 pub fn run(c: &Connection, trial: bool, p: i64) -> Result<()> {
     let (rows, out) = if trial {

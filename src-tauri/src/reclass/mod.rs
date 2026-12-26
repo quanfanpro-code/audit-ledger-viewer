@@ -81,6 +81,7 @@ pub fn apply(
     raw: &Totals,
     t: &mut Totals,
     v: &str,
+    warnings: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
     let aux = balance::build(c, q, true)?.rows;
     let mut out = vec![];
@@ -114,6 +115,9 @@ pub fn apply(
             let mut sum = 0;
             let mut unknown = false;
             for a in aux.iter().filter(|a| a[0] == *code) {
+                if a[13].contains(balance::SOURCE) {
+                    warnings.insert(balance::NOTICE.into());
+                }
                 let dims = &a[3];
                 has_aux = true;
                 let (_, party) = crate::importer::parse::primary(

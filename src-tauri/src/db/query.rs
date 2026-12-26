@@ -240,6 +240,22 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             "原始期间|检查项目|结果与差异|科目编码|凭证标识|源表号|行号|来源文件|工作表",
         );
         t.rows=sets(c,&format!("SELECT rawp,item,result,code,v,src,line,s.file,s.sheet FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
+        if balance::enabled(c)? && super::audit::journal_only(c)? {
+            t.rows.insert(
+                0,
+                vec![
+                    "".into(),
+                    "余额来源".into(),
+                    format!("{}，未与原余额表核对", balance::SOURCE),
+                    "".into(),
+                    "".into(),
+                    "".into(),
+                    "".into(),
+                    "".into(),
+                    "".into(),
+                ],
+            );
+        }
         t.rows.extend(sets(
             c,
             "SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','' FROM pending",
@@ -298,12 +314,19 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             [if is_aux { "H" } else { "B" }],
             |r| r.get::<_, bool>(0),
         )?;
-        if has_balance {
-            // 跨年按每年原账独立起算，不能把上年衔接差异带进下年。
+        if has_balance || balance::enabled(c)? {
+            // 逐年重取期初，优先保留原账衔接差异，并应用损益清零和跨年滚存。
             for year in from / 100..=to / 100 {
                 base.from = from.max(year * 100 + 1);
                 base.to = to.min(year * 100 + 12);
                 let balances = balance::build(c, &base, is_aux)?;
+                if balances
+                    .rows
+                    .iter()
+                    .any(|r| r[13].contains(balance::SOURCE))
+                {
+                    t.note = balance::SOURCE.into();
+                }
                 let mut begin = (!balances.rows.is_empty()).then_some(0i64);
                 for (i, row) in balances.rows.iter().enumerate() {
                     if !is_aux

@@ -3,6 +3,8 @@ use super::*;
 mod business;
 #[path="任意调整期测试.rs"]
 mod adjustments;
+#[path = "余额推算测试.rs"]
+mod rolling;
 use db::{
     audit::{mark, sets},
     query::{query, Query},

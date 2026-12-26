@@ -233,8 +233,21 @@ impl Selection {
                 "科目余额表"
             };
             if headers.first() == Some(&"科目编码") {
+                let estimated = self.bands.iter().any(|&(a, b, _)| {
+                    self.table.rows[a..b]
+                        .iter()
+                        .any(|r| r[13].contains(crate::db::balance::SOURCE))
+                });
+                let note = if estimated {
+                    format!(
+                        "含{}的余额，请结合建账时点核实期初",
+                        crate::db::balance::SOURCE
+                    )
+                } else {
+                    "余额按原账列示，期末与期初加借减贷相符时联动".into()
+                };
                 return crate::analysis::excel::legacy(
-                    &json!({"title":title,"note":"余额按原账列示，期末与期初加借减贷相符时联动","headers":headers,"rows":rows}),
+                    &json!({"title":title,"note":note,"headers":headers,"rows":rows}),
                 );
             }
         }

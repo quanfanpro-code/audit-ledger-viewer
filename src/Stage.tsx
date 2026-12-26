@@ -64,6 +64,9 @@ type Report = {
   points: number[]
   warnings: string[]
 }
+const estimated = (r: Report) =>
+  r.warnings.some((s) => s.includes('无余额表按期初为0推算'))
+const estimateNote = '含假设期初为0由序时账推算的余额，请核实期初'
 type Page = {
   rows: Row[]
   total: string
@@ -292,6 +295,7 @@ function StageView({
       header: string[]
       comparable: boolean
       metadata: object[]
+      estimate: boolean
       values: Map<string, string[]>
     }>(),
     [approval, confirmEdits] = useState('')
@@ -352,7 +356,7 @@ function StageView({
                 x.detail.filter((d) => d.include).length +
                 ' 条',
             )
-          else msg('原账口径')
+          else msg(estimated(x) ? '含推算余额 · 未重分类' : '原账口径')
         }
       }
     })
@@ -651,7 +655,7 @@ function StageView({
   }
   const size = pairs ? 500 : 60,
     total = pairs ? Number(page?.total ?? 0) : rows.length
-  const shown = pairs ? rows : rows.slice(offset, offset + size)
+  let shown = pairs ? rows : rows.slice(offset, offset + size)
   const rowKey = (r: Row) => (edits ? r.at(-1)! : mapping ? r[0] : r[2])
   const change = (r: Row, on: boolean) => {
     const x = new Set(checked)
@@ -687,6 +691,7 @@ function StageView({
     for (const row of rows) table.set(row[0], [])
     const header: string[] = []
     let comparable = res.coverage.ok
+    let estimate = estimated(res)
     const metadata: object[] = Array(bs ? res.points.length : 1).fill(meta(res))
     for (const [label, a, b] of periods) {
       const ref = await call<Report>('reports', {
@@ -697,6 +702,7 @@ function StageView({
       })
       if (a === from - 100) comparable = comparable && ref.coverage.ok
       metadata.push(meta(ref))
+      estimate ||= estimated(ref)
       header.push(
         label +
           ' · ' +
@@ -728,12 +734,17 @@ function StageView({
         )
       }
     }
-    compareYears({ header, values: table, metadata, comparable })
+    compareYears({ header, values: table, metadata, comparable, estimate })
   }
   if (comp && res && (tab === res.title || tab === '资产负债表')) {
     headers.push(...comp.header)
     rows = rows.map((r) => [...r, ...(comp.values.get(r[0]) ?? [])])
+    // 推算的同期余额也要进入当前页，保留未启用推算时的显示方式。
+    if (comp.estimate) shown = rows.slice(offset, offset + size)
   }
+  const hasEstimate = monthly
+    ? monthlyData.some((r) => r[11].includes('假设期初为0由序时账推算'))
+    : comp?.estimate || (res && estimated(res))
   const note = [
     name,
     tab,
@@ -743,7 +754,10 @@ function StageView({
       ? unitNames[unit]
       : cfg?.enabled
         ? '仅调整往来原值，不自动重算坏账准备'
-        : '原账口径',
+        : hasEstimate
+          ? '未重分类'
+          : '原账口径',
+    ...(hasEstimate ? [estimateNote] : []),
     (monthly
       ? monthlyData.some((r) => r[11].includes('含调整期'))
       : res?.coverage.label.includes('含调整期数据'))

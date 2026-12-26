@@ -150,14 +150,20 @@ pub(super) fn project(
 ) -> Result<Sheet> {
     let plain = fs.iter().any(|f| f.plain);
     let mut keys: Vec<String> = vec![];
+    let estimated = fs.iter().any(|f| f.info.contains(db::balance::NOTICE));
     let mut extra = if fs
         .iter()
         .any(|f| f.info.iter().any(|s| s.contains("已重分类")))
     {
         " 含重分类，未重算坏账准备。".to_string()
+    } else if estimated {
+        String::new()
     } else {
         " 原账余额。".to_string()
     };
+    if estimated {
+        extra += &format!(" 含{}的余额，请结合建账时点核实期初。", db::balance::SOURCE);
+    }
     let mut groups = Map::new();
     let mut party = vec![];
     let rank = match strv(&a["rank"]) {

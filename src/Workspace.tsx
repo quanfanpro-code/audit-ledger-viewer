@@ -23,7 +23,11 @@ type Book = {
   start: number
   end: number
   periods: string[][]
+  estimate: boolean
+  journalOnly: boolean
 }
+const estimateLabel = '无余额表时按期初为0推算'
+const estimateHelp = '默认关闭。仅在客户未提供余额表、可从建账时点按零起算时开启。逐年累计序时账，已有真实余额表的科目始终优先用原表。'
 type Info = {
   epoch: number
   cols: string[]
@@ -729,6 +733,16 @@ export function Workspace({
             )}
             {themeButton}
           </header>
+          {book?.estimate &&
+            !!book.periods.length &&
+            (stage
+              ? stage !== '对方科目分析'
+              : isBalance || ['明细', '辅助明细', '体检'].includes(page)) && (
+              <div className="estimate-notice" role="note">
+                <strong>已开启按期初为0推算</strong>
+                有余额表的科目优先用原表，其余按序时账跨年滚算。请结合建账时点核实期初。
+              </div>
+            )}
           {!book ? (
             <div className="welcome">
               <div className="eyebrow">单体账套　/　离线复核</div>
@@ -762,7 +776,7 @@ export function Workspace({
               adjust={adjust}
               range={range}
               setRange={setRange}
-              key={stage}
+              key={stage + book.estimate}
               name={stage}
               start={book.start}
               end={book.end}
@@ -929,6 +943,26 @@ export function Workspace({
                               {['隐藏零余额', '隐藏无发生', '显示全称'][i]}
                             </label>
                           ))}
+                          <label
+                            className="estimate-switch"
+                            title={estimateHelp}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={book.estimate}
+                              disabled={!!busy}
+                              onChange={(e) => {
+                                const estimate = e.target.checked
+                                run(async () => {
+                                  setBook(
+                                    await call<Book>('config', { estimate }),
+                                  )
+                                  await load(fresh(q))
+                                })
+                              }}
+                            />
+                            {estimateLabel}
+                          </label>
                         </>
                       )}
                       {page === '凭证清单' && (
@@ -1102,7 +1136,9 @@ export function Workspace({
                       </>
                     ) : (
                       <small>
-                        {info?.note}　
+                        {isBalance && book.journalOnly && !book.estimate
+                          ? '已导入序时账，尚无科目余额表。如需估算，可勾选“无余额表时按期初为0推算”。'
+                          : info?.note}　
                         {message ||
                           (prefs.操作提示 === '关闭'
                             ? ''
@@ -1294,7 +1330,11 @@ export function Workspace({
               className="pop"
               onSubmit={(e) => {
                 e.preventDefault()
-                const data = Object.fromEntries(new FormData(e.currentTarget))
+                const form = new FormData(e.currentTarget)
+                const data = {
+                  ...Object.fromEntries(form),
+                  estimate: form.has('estimate'),
+                }
                 run(async () => {
                   setBook(await call<Book>('config', data))
                   configure(false)
@@ -1317,6 +1357,15 @@ export function Workspace({
                   defaultValue={book?.book}
                 />
               </p>
+              <label className="estimate-switch" title={estimateHelp}>
+                <input
+                  type="checkbox"
+                  name="estimate"
+                  defaultChecked={book?.estimate}
+                />
+                {estimateLabel}
+              </label>
+              <p>{estimateHelp}</p>
               <p>按明细科目指定主维度，留空恢复自动选择</p>
               {rules
                 .filter((r) => r[1])
