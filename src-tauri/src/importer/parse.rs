@@ -361,6 +361,7 @@ pub fn stage(
     }
     let start = card.header + card.depth - 1;
     let probing = probe.is_some();
+    let mut auxiliary = super::matching::Totals::new();
     let parse_rows = |indices: &[usize]| -> Result<_> {
         let mut found = String::new();
         let mut ledger = String::new();
@@ -638,7 +639,8 @@ pub fn stage(
             ) in parsed
             {
                 if let Some(totals) = probe.as_deref_mut() {
-                    super::matching::add(totals, code, dr.unwrap_or(0), cr.unwrap_or(0));
+                    let target = if k == "H" { &mut auxiliary } else { totals };
+                    super::matching::add(target, code, dr.unwrap_or(0), cr.unwrap_or(0));
                     continue;
                 }
                 if let Some(reason) = excluded {
@@ -676,6 +678,12 @@ pub fn stage(
                     included
                 ])?;
             }
+        }
+    }
+    // 配期时同码科目行已包含辅助明细，只有缺少科目行才用明细合计，不能覆盖明确的零。
+    if let Some(totals) = probe {
+        for (code, amount) in auxiliary {
+            totals.entry(code).or_insert(amount);
         }
     }
     ensure!(count > 0, "没有可导入的有效行，请核对工作表、期间和表头");

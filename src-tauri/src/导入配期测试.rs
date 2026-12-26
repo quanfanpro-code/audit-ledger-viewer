@@ -224,3 +224,76 @@ fn 缺期间和超长金额不带英文错误() {
     );
     assert_eq!(err, "金额超限");
 }
+
+fn 混合余额表() -> Sheet {
+    sheet(
+        "2026年_科目余额表.xlsx",
+        "科目编码,科目名称,累计借方,累计贷方,客户\n001,应收,30,0,\n001,应收,10,0,甲\n001,应收,20,0,乙\n002,收入,0,30,",
+    )
+}
+
+#[test]
+fn 同码科目和辅助不重复计入累计且保留明细() {
+    let mut c = fresh();
+    let b = preview(
+        &mut c,
+        vec![混合余额表(), journal(202601, 10), journal(202602, 20)],
+    );
+    assert_eq!(b.cards[0].period, "202602");
+    assert!(b.cards[0].cumulative);
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM entries WHERE k='B'"), 2);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM entries WHERE k='H'"), 2);
+    assert_eq!(
+        scalar(&c, "SELECT sum(dr) FROM entries WHERE k='H'"),
+        300000
+    );
+}
+
+#[test]
+fn 同表部分科目只有辅助时按科目补足且不依赖行序() {
+    let mut c = fresh();
+    let mut s = 混合余额表();
+    s.rows.remove(1);
+    s.rows.insert(
+        3,
+        vec![
+            "002".into(),
+            "收入".into(),
+            "0".into(),
+            "30".into(),
+            "丙".into(),
+        ],
+    );
+    let b = preview(&mut c, vec![s, journal(202601, 30)]);
+    assert_eq!(b.cards[0].period, "202601");
+}
+
+#[test]
+fn 同码辅助不能掩盖科目发生额差异() {
+    let mut c = fresh();
+    let mut s = 混合余额表();
+    s.rows[1][2] = "0".into();
+    let mut b = Batch::new(&c, vec![s, journal(202601, 30)]).unwrap();
+    assert!(b
+        .preview(&mut c)
+        .unwrap_err()
+        .to_string()
+        .contains("不一致"));
+    assert!(b.cards[0].period.is_empty());
+}
+
+#[test]
+fn 独立辅助余额表多户按科目汇总匹配单月() {
+    let mut c = fresh();
+    let s = sheet(
+        "2026年_辅助余额表.xlsx",
+        "科目编码,科目名称,借方发生额,贷方发生额,客户\n001,应收,10,0,甲\n,,20,0,乙\n002,收入,0,30,丙",
+    );
+    let mut j = journal(202603, 30);
+    j.file = "辅助明细账".into();
+    let b = preview(&mut c, vec![s, j]);
+    assert_eq!(b.cards[0].period, "202603");
+    assert!(!b.cards[0].cumulative);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM stage WHERE k='H'"), 3);
+}
