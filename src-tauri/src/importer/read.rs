@@ -157,9 +157,13 @@ fn markup(text: &str, file: &str) -> Result<Vec<Sheet>> {
     let mut col = 0;
     let mut x = 0;
     let mut cells = 0usize;
+    let mut depth = 0usize;
+    let mut rows = 0usize;
     loop {
         match parser.read_event()? {
             Event::Start(e) => {
+                depth += 1;
+                ensure!(depth <= 256, "表格嵌套过深");
                 let tag = e.name().0.rsplit(':').next().unwrap().to_ascii_lowercase();
                 let mut idx = None;
                 let (mut across, mut down) = (1usize, 1usize);
@@ -201,6 +205,8 @@ fn markup(text: &str, file: &str) -> Result<Vec<Sheet>> {
                         ensure!(!row && (!html || table), "行嵌套");
                         let n = idx.unwrap_or(sheet.rows.len() + 1);
                         ensure!(n > sheet.rows.len() && n <= 1048576, "行号越界");
+                        rows += n - sheet.rows.len();
+                        ensure!(rows <= 5_000_000, "工作簿稀疏行过多");
                         sheet.rows.resize_with(n, Vec::new);
                         row = true;
                         col = 0;
@@ -258,32 +264,36 @@ fn markup(text: &str, file: &str) -> Result<Vec<Sheet>> {
                     out.push_str(&unescape(&format!("&{};", &*v))?)
                 }
             }
-            Event::End(e) => match e
-                .name()
-                .0
-                .rsplit(':')
-                .next()
-                .unwrap()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "data" => data = false,
-                "td" | "th" | "cell" => cell = false,
-                "row" | "tr" => row = false,
-                "table" => table = false,
-                "worksheet" => {
-                    if !sheet.rows.is_empty() {
-                        sheets.push(std::mem::take(&mut sheet))
+            Event::End(e) => {
+                depth = depth.checked_sub(1).context("多余的结束标记")?;
+                match e
+                    .name()
+                    .0
+                    .rsplit(':')
+                    .next()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "data" => data = false,
+                    "td" | "th" | "cell" => cell = false,
+                    "row" | "tr" => row = false,
+                    "table" => table = false,
+                    "worksheet" => {
+                        ensure!(!table && !row && !cell, "工作表嵌套错误");
+                        if !sheet.rows.is_empty() {
+                            sheets.push(std::mem::take(&mut sheet))
+                        }
+                        occupied.clear();
                     }
-                    occupied.clear();
+                    _ => (),
                 }
-                _ => (),
-            },
+            }
             Event::Eof => break,
             _ => (),
         }
     }
-    ensure!(!table && !row && !cell, "表格不完整");
+    ensure!(depth == 0 && !table && !row && !cell, "表格不完整");
     if !sheet.rows.is_empty() {
         sheets.push(sheet)
     }

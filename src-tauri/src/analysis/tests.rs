@@ -35,22 +35,22 @@ fn 分析02至04_十年期间() {
         .flat_map(|y| (1..=12).map(move |m| y * 100 + m))
         .collect();
     let mut a = json!({"from":202501,"to":202509,"first":2021});
-    let p = periods(&a, &months).unwrap();
+    let p = periods(&a, &months, &months).unwrap();
     assert_eq!(p.len(), 5);
     assert_eq!(p[4].prior, Some(3));
     a["first"] = json!(2016);
-    assert_eq!(periods(&a, &months).unwrap().len(), 10);
+    assert_eq!(periods(&a, &months, &months).unwrap().len(), 10);
     let mut gaps = months.clone();
     gaps.remove(&202307);
-    let p = periods(&a, &gaps).unwrap();
+    let p = periods(&a, &gaps, &gaps).unwrap();
     assert!(!p[7].ok && p[8].prior.is_none() && p[9].prior == Some(8));
     let mut a = json!({"from":201601,"to":202512,"mode":"环比分析"});
-    let p = periods(&a, &months).unwrap();
+    let p = periods(&a, &months, &months).unwrap();
     assert_eq!(p.len(), 120);
     assert_eq!(p[12].prior, Some(11));
     a["quarter"] = json!(true);
-    assert_eq!(periods(&a, &months).unwrap().len(), 40);
-    let p=periods(&json!({"from":202501,"to":202509,"mode":"自定义期间","annual":true,"ranges":[[202401,202503],[202501,202509]]}),&months).unwrap();
+    assert_eq!(periods(&a, &months, &months).unwrap().len(), 40);
+    let p=periods(&json!({"from":202501,"to":202509,"mode":"自定义期间","annual":true,"ranges":[[202401,202503],[202501,202509]]}), &months, &months).unwrap();
     assert_eq!(p[0].factor, 1.);
     assert_eq!(p[1].prior, Some(0))
 }
@@ -152,7 +152,12 @@ fn 结构比缺一列不影响另一列() {
         fs.push(f)
     }
     let a = json!({"from":202501,"to":202501,"bases":["非流动资产合计","资产合计"]});
-    let ps = periods(&a, &Set::from([202401, 202501])).unwrap();
+    let ps = periods(
+        &a,
+        &Set::from([202401, 202501]),
+        &Set::from([202401, 202501]),
+    )
+    .unwrap();
     for missing in [false, true] {
         if missing {
             fs[0].ids.remove("非流动资产合计");

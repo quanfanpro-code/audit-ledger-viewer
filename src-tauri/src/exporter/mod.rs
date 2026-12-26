@@ -210,7 +210,7 @@ impl Selection {
                 if done % 2048 == 0 {
                     progress(done)?
                 }
-                w.write_record(r)?;
+                w.write_record(r.into_iter().map(csv_value))?;
                 done += 1;
                 Ok(())
             })?;
@@ -355,6 +355,15 @@ impl Selection {
         let data = std::mem::take(&mut *buffer.0.lock().unwrap());
         Ok(data)
     }
+}
+fn csv_value(mut value: String) -> String {
+    let s = value.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if s.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
+        && !(s.starts_with('-') && s.parse::<f64>().is_ok_and(f64::is_finite))
+    {
+        value.insert(0, '\'');
+    }
+    value
 }
 pub(crate) fn long(s: &str) -> bool {
     s.replace(['-', '.'], "")

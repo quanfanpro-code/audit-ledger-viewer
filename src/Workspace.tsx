@@ -1021,7 +1021,7 @@ export function Workspace({ demo }: { demo: () => void }) {
                   key={r[0]}
                   onClick={() => openVoucher(r[0])}
                 >
-                  {r.slice(1).join('　')}
+                  原始期间 {r[1]}　{r.slice(2).join('　')}
                 </button>
               ))}
               <button onClick={() => choose(undefined)}>取消</button>

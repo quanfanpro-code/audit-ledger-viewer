@@ -64,14 +64,14 @@ export function Report({ t }: { t: Trial }) {
       )}
       <div className="compare">
         <div>
-          <b>本批　期间 / 有效行 / 借 / 贷 / 期末净额 / 来源序号</b>
+          <b>本批　原始期间 / 有效行 / 借 / 贷 / 期末净额 / 来源序号</b>
           {t.totals.map((r, i) => (
             <div key={i}>{format(r)}</div>
           ))}
         </div>
         {!!t.overlap.length && (
           <div className="warn">
-            <b>原账重叠　期间 / 行 / 借 / 贷 / 期末净额</b>
+            <b>原账重叠　原始期间 / 行 / 借 / 贷 / 期末净额</b>
             {t.overlap.map((r, i) => (
               <div key={i}>{format(r)}</div>
             ))}
@@ -232,7 +232,7 @@ export function ImportPanel({
           <label>
             缺期间时{' '}
             <input
-              placeholder="如 202612"
+              placeholder="202612 或 2026-AA"
               value={c.period}
               onChange={(e) => edit({ period: e.target.value })}
             />
@@ -248,15 +248,15 @@ export function ImportPanel({
                 年度累计
               </label>
               <label>
-                12 月余额含至{' '}
+                12 月余额已含调整期{' '}
                 <input
                   placeholder="待核"
                   value={c.cover}
-                  title="12 表示不含调整期，13 表示已含第 13 期"
+                  title="只填已含的调整期，例如 15、AA。不含调整填 12，不确定留空"
                   onChange={(e) => edit({ cover: e.target.value })}
-                />{' '}
-                期
+                />
               </label>
+              <small>不含填 12，已含填具体标识（如 15、AA），不确定留空。</small>
             </>
           )}
         </div>

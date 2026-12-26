@@ -299,7 +299,8 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
     } else {
         groups(r, end)
     };
-    for g in &mut plans {
+    // 有权益行时第一组才是已确认的损益结转，剩余待核组不能再次按净额结转。
+    for (index, g) in plans.iter_mut().enumerate() {
         if g.is_empty() {
             continue;
         }
@@ -309,7 +310,7 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
             .filter(|&&i| equity(&r[i].name))
             .copied()
             .collect::<Vec<_>>();
-        if eq.len() > 1
+        if index == 0 && eq.len() > 1
             && total == 0
             && g.iter()
                 .all(|&i| equity(&r[i].name) || crate::closing::income(&r[i].name))
@@ -322,7 +323,7 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
                 continue;
             }
         }
-        if eq.len() == 1
+        if index == 0 && eq.len() == 1
             && total == 0
             && Instant::now() < end
             && g.iter()

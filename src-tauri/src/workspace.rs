@@ -56,7 +56,7 @@ impl Session {
         };
         let (start, end) = db::balance::bounds(c, &Query::default())?;
         Ok(
-            json!({"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,"periods":audit::sets(c,"SELECT DISTINCT p FROM entries ORDER BY p")?}),
+            json!({"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,"periods":audit::sets(c,"SELECT DISTINCT rawp FROM entries ORDER BY p,rawp")?}),
         )
     }
     fn selection(&self, a: &Value) -> Result<Selection> {

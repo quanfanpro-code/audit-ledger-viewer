@@ -44,14 +44,14 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     }
     let existing = path.exists();
     let mut db = Connection::open(path).map_err(|e| e.to_string())?;
-    if existing
-        && db
-            .query_row("SELECT version FROM schema_version WHERE id=1", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .is_err()
-    {
-        return Err("无法识别账套版本，请核对文件".into());
+    if existing {
+        let version = db.query_row("SELECT version FROM schema_version WHERE id=1", [], |r| {
+            r.get::<_, i64>(0)
+        });
+        // WAL 会持久改写文件头，先拒绝不支持的版本。
+        if !matches!(version, Ok(1..=4)) {
+            return Err("无法识别账套版本，请核对文件".into());
+        }
     }
     resources::tune(&db, 1).map_err(|e| e.to_string())?;
     let mode: String = db
@@ -79,8 +79,11 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     if version == 1 || version == 2 {
         tx.execute_batch(include_str!("flows.sql"))?;
-    } else if version != 3 {
+    } else if !matches!(version, 3 | 4) {
         return Err(rusqlite::Error::InvalidQuery);
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("原始期间.sql"))?;
     }
     let first: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='closing')",
@@ -116,6 +119,6 @@ fn reopen_and_rollback() {
     let version: i64 = db
         .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     assert!(open(Path::new("错误.xlsx")).is_err());
 }

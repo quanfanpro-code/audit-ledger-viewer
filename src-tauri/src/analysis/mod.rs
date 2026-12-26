@@ -691,7 +691,7 @@ pub fn report_period(c: &Connection, a: &Value) -> Result<Period> {
     Period::new(
         a["from"].as_i64().context("起始月份")?,
         a["to"].as_i64().context("截止月份")?,
-        &sheets::coverage(c)?,
+        &sheets::coverage(c)?.1,
         false,
     )
 }

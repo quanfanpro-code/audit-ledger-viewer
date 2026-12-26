@@ -16,13 +16,18 @@ pub struct Suite {
     pub sheets: Vec<Sheet>,
     pub options: Value,
 }
-pub(super) fn coverage(c: &Connection) -> Result<Set<i64>> {
+pub(super) fn coverage(c: &Connection) -> Result<(Set<i64>, Set<i64>)> {
     let mut months = Set::new();
-    for r in sets(c,"SELECT DISTINCT p,p FROM flows UNION SELECT DISTINCT p,firstp FROM entries WHERE k='B' AND cover>=0")?{
- let p=r[0].parse::<i64>()?;let start=r[1].parse::<i64>().unwrap_or(p);
- if start>=p/100*100+1&&start<=p{months.extend(start..=p)}else{months.insert(p);}
+    let mut flows = Set::new();
+    // 累计表只证明截至该期有数据，不能替缺失月份补出分月发生额。
+    for r in sets(c, "SELECT p,1 FROM flows UNION SELECT p,firstp=p AND (dr IS NOT NULL OR cr IS NOT NULL) FROM entries WHERE k='B' AND cover>=0 UNION SELECT p+1,1 FROM entries WHERE k='B' AND p%100=12 AND cover>=0 AND (cover>p OR included!='[]')")? {
+        let p = r[0].parse()?;
+        months.insert(p);
+        if r[1] == "1" {
+            flows.insert(p);
+        }
  }
-    Ok(months)
+    Ok((months, flows))
 }
 impl Suite {
     pub fn build(c: &mut Connection, a: &Value) -> Result<Self> {
@@ -37,8 +42,8 @@ impl Suite {
                 &db::setting(c, "账簿")?,
             )?;
         }
-        let months = coverage(c)?;
-        let mut ps = periods(a, &months)?;
+        let (months, flows) = coverage(c)?;
+        let mut ps = periods(a, &months, &flows)?;
         let mut g = Graph::default();
         g.input("缺少取数", "");
         let mut frames = vec![];

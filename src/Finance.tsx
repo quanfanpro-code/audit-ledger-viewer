@@ -526,17 +526,13 @@ export function Finance({
     if (!d) return
     try {
       if (copy) {
-        await writeTable(
-          [
-            ['项目', ...fields.map((j) => d.headers[j])],
-            ...chosen.map((i) => [
-              d.names[i],
-              ...fields.map((j) => fmt(d.rows[i][j], true)),
-            ]),
-          ]
-            .map((r) => r.join('\t'))
-            .join('\r\n'),
-        )
+        await writeTable([
+          ['项目', ...fields.map((j) => d.headers[j])],
+          ...chosen.map((i) => [
+            d.names[i],
+            ...fields.map((j) => fmt(d.rows[i][j], true)),
+          ]),
+        ])
         say('已复制 ' + chosen.length + ' 行值')
         return
       }
@@ -998,6 +994,7 @@ export function Finance({
         <>
           <div className="line">
             <small>
+              {d.periods.some((p) => p.label.includes('含调整期数据')) && '含调整期数据　'}
               {d.note.replace(
                 '单位元',
                 '表内金额单位' + display.金额单位 + '，图表及来源金额为元',

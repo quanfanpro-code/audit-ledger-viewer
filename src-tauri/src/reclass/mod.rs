@@ -90,7 +90,7 @@ pub fn apply(
         ensure!(matches!(g.dir, -1 | 1), "请选择余额方向");
         let dest = target(&g.target, cat, local, g.dir)?;
         for (code, r) in local {
-            if g.source != *code && g.source != format!("@{}", r.item) {
+            if !raw.contains_key(code) || g.source != *code && g.source != format!("@{}", r.item) {
                 continue;
             }
             ensure!(
@@ -110,10 +110,12 @@ pub fn apply(
             }
             let mut objects = BTreeMap::<String, (i64, Option<i64>, bool, String)>::new();
             let mut has_party = false;
+            let mut has_aux = false;
             let mut sum = 0;
             let mut unknown = false;
             for a in aux.iter().filter(|a| a[0] == *code) {
                 let dims = &a[3];
+                has_aux = true;
                 let (_, party) = crate::importer::parse::primary(
                     code,
                     &a[1],
@@ -152,7 +154,7 @@ pub fn apply(
                 let row = objects.entry(obj).or_default();
                 row.0 += n;
                 sum += n;
-                row.2 |= contract && id.is_empty();
+                row.2 |= contract && (id.is_empty() || party.is_empty());
                 if let Some(tax) = part(dims, &["增值税", "税额"]) {
                     row.1 = Some(row.1.unwrap_or(0) + val(tax)?)
                 }
@@ -167,13 +169,16 @@ pub fn apply(
                 };
             }
             if !contract && !has_party || objects.is_empty() {
+                let missing_aux = !has_aux && c.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=? AND p BETWEEN ? AND ? AND enabled IN ('是','启用','1'))"
+                )?.query_row(params![code, p / 100 * 100 + 1, if q.to%100==12 {q.to+87} else {q.to}], |row| row.get::<_,bool>(0))?;
                 objects.clear();
                 objects.insert(
                     String::new(),
                     (
                         raw[code],
                         None,
-                        contract || unknown && has_party,
+                        contract || missing_aux || has_aux && (!has_party || unknown),
                         String::new(),
                     ),
                 );
@@ -227,7 +232,7 @@ pub fn apply(
                     "{code} {obj} 累计转出超过原可转余额"
                 );
                 let included = !pending && edit["include"].as_bool().unwrap_or(true);
-                let source=c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (p<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?;
+                let source=c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (min(p,p/100*100+12)<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?;
                 if included {
                     *t.entry(r.item.clone()).or_default() -=
                         (amt + tax) * g.dir * cat[&r.item].side;

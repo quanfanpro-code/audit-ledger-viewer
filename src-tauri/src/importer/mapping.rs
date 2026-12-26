@@ -403,9 +403,13 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         .collect::<Vec<_>>()
         .join(" ");
     let title = format!("{} {} {pre}", s.file, s.sheet);
-    let period = Regex::new(r"((?:19|20)\d\d)[年./\- ]?(\d{1,2})(?:月|期|\D|$)")?;
+    let period = Regex::new(r"((?:19|20|21)\d\d)[年./\- ]?(\d{1,2})(?:月|期|\D|$)")?;
     if let Some(m) = period.captures_iter(&title).last() {
         card.period = format!("{}{:02}", &m[1], m[2].parse::<u32>()?)
+    }
+    // 只采信带年份的期间，避免把文件扩展名或普通标题当成调整期。
+    if let Some(m) = Regex::new(r"((?:19|20|21)\d\d)[- ]?(年末调整|调整期|[A-Za-z][A-Za-z0-9]*|\d{3,}期)(?:期|[^\da-zA-Z]|$)")?.captures_iter(&title).last() {
+        card.period=format!("{}-{}",&m[1],&m[2]);
     }
     let range = Regex::new(r"((?:19|20)\d\d)年?\s*0?1[月期]?\s*(?:至|到|~|—|-)\s*(\d{1,2})[月期]")?
         .captures(&title);
@@ -451,13 +455,16 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
             || pre.contains("1至")
             || range.is_some());
     card.cover = if title.contains("不含调整") || title.contains("不含13期") {
-        "12"
-    } else if title.contains("含13期") {
-        "13"
+        "12".into()
+    } else if let Some(m) = Regex::new(
+        r"(?:^|[^不未])含\s*(?:第)?([A-Za-z0-9]+(?:[、,，][A-Za-z0-9]+)*)期(?:$|[^\w、,，])",
+    )?
+    .captures(&title)
+    {
+        m[1].to_owned()
     } else {
-        ""
-    }
-    .into();
+        String::new()
+    };
     let mut sorted = card.labels.clone();
     sorted.sort();
     card.sig = serde_json::to_string(&(if aux { "辅" } else { "主" }, sorted))?;

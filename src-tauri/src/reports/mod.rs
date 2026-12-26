@@ -432,8 +432,17 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         }
     }
     let mut missing = false;
+    // 只有调整分录时，仍须保留余额表的正常月份发生额。合并和去重由余额查询统一处理。
     let mut journal = BTreeMap::new();
-    for row in sets(c,&format!("SELECT code,sum(ifnull(dr,0)-ifnull(cr,0)) FROM flows WHERE p BETWEEN {from} AND {end} GROUP BY code"))?{journal.insert(row[0].clone(),row[1].parse::<i64>()?);}
+    let sql = format!(
+        "SELECT code,sum(ifnull(dr,0)-ifnull(cr,0)) FROM flows
+        WHERE p BETWEEN {from} AND {end} GROUP BY code
+        HAVING {end}={to} OR (max(p)<={to} OR max(p={to})=1) AND code NOT IN
+        (SELECT code FROM entries WHERE k='B' AND p={to} AND (cover>p OR included!='[]'))"
+    );
+    for row in sets(c, &sql)? {
+        journal.insert(row[0].clone(), row[1].parse::<i64>()?);
+    }
     for &point in &points {
         let open = point == year;
         let q = Query {
@@ -554,7 +563,9 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                     .unwrap_or_default();
                 opening_trace.push(json!({"item":key,"code":code,"name":name,"amount":displayed,"from":year+1,"to":point.max(year+1),"why":if open{format!("{y} 年初余额")}else{format!("{point} 期末 · {}",r[13])},"src":r[14],"line":r[15]}))
             }
-            raw.insert(code.clone(), n);
+            if balance.is_some() {
+                raw.insert(code.clone(), n);
+            }
             let (removed, pending) = excluded.get(code).copied().unwrap_or_default();
             let net = journal
                 .get(code)
@@ -749,7 +760,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         income.remove("营业利润");
         income.remove("利润总额");
     }
-    if !names.is_empty() {
+    if !journal.is_empty() {
         income.entry(profit.into()).or_default();
     }
     if v == "一般企业·2026列报" {

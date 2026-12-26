@@ -204,11 +204,10 @@ pub fn collect(
         };
         let original = strv(&x["raw"]);
         let key = strv(&x["key"]);
-        let (id, label) = aliases
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| (format!("原:{original}"), original.into()));
-        let label = format!("{label} [{id}]");
+        let (id, label) = match aliases.get(key) {
+            Some((id, name)) => (format!("统一:{id}"), format!("{name} [{id}]")),
+            None => (format!("原:{original}"), format!("{original} [原:{original}]")),
+        };
         f.labels.insert(id.clone(), label.clone());
         let slot = &mut f.parties.entry(id).or_default()[col];
         let i = g.input(&label, &money(n));

@@ -14,11 +14,24 @@ pub fn amount(v: &str) -> Result<Option<i64>> {
         return Ok(None);
     }
     let raw = v.replace([',', '，', '￥', ' '], "").replace('−', "-");
-    let negative = raw.starts_with(['(', '（', '-']) || raw.ends_with('-');
-    let num = raw.trim_matches(['(', ')', '（', '）', '-', '+']);
+    let (negative, num) = if let Some(n) = raw
+        .strip_prefix('(')
+        .and_then(|n| n.strip_suffix(')'))
+        .or_else(|| raw.strip_prefix('（').and_then(|n| n.strip_suffix('）')))
+        .or_else(|| raw.strip_prefix('-'))
+        .or_else(|| raw.strip_suffix('-'))
+    {
+        (true, n)
+    } else {
+        (false, raw.strip_prefix('+').unwrap_or(&raw))
+    };
     let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
     ensure!(
-        !num.is_empty() && frac.bytes().all(|c| c.is_ascii_digit()),
+        (!whole.is_empty() || !frac.is_empty())
+            && whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|c| c.is_ascii_digit()),
         "无法识别金额 {v}"
     );
     let mut n = if whole.is_empty() {
@@ -65,11 +78,22 @@ fn date(s: &str) -> Result<String> {
     })?;
     Ok(d.to_string())
 }
-fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<i64> {
-    let parts: Vec<_> = raw
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .collect();
+// 整数期间沿用原凭证键。扩展期间用带年度的文本键，不能把汇总用的 p 当成原始期间。
+fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String)> {
+    let raw = if raw.is_empty() {
+        // 常规账表可能跨月，文件名里的普通月份不能覆盖每行实际日期。
+        if day.is_empty()
+            || manual
+                .get(4..)
+                .is_some_and(|s| s.starts_with('-') || s.parse::<i64>().is_ok_and(|n| n > 12))
+        {
+            manual.trim()
+        } else {
+            &day[..7]
+        }
+    } else {
+        raw
+    };
     let fallback = if !year.is_empty() {
         year.trim_end_matches('年')
     } else if !day.is_empty() {
@@ -77,20 +101,84 @@ fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<i64> {
     } else {
         manual.get(..4).unwrap_or("")
     };
-    let (y, m) = match parts.as_slice() {
-        [ym] if ym.len() == 6 || ym.len() == 5 => ym.split_at(4),
-        [y, m, ..] if y.len() == 4 => (*y, *m),
-        [m] if m.len() <= 2 => (fallback, *m),
-        [] if !day.is_empty() => (&day[..4], &day[5..7]),
-        [] if manual.len() == 6 && manual.is_ascii() => manual.split_at(4),
-        _ => bail!("请指定会计期间，格式如 202612"),
+    let (yr, tail) = match raw.get(..4) {
+        Some(y) if raw.len() > 4 && matches!(y.parse::<i64>(), Ok(1900..=2199)) => {
+            let tail = &raw[4..];
+            let tail = if tail.starts_with("年末") {
+                tail
+            } else {
+                tail.strip_prefix(['年', '-', '/', '.', ' '])
+                    .unwrap_or(tail)
+            };
+            (y, tail)
+        }
+        _ => (fallback, raw),
     };
-    let (y, m) = (y.parse::<i64>()?, m.parse::<i64>()?);
+    let y = yr
+        .parse::<i64>()
+        .context("请指定会计年度和期间，如 2026-AA")?;
     ensure!(
-        (1900..=2199).contains(&y) && (1..=99).contains(&m),
+        (1900..=2199).contains(&y) && (year.is_empty() || year.trim_end_matches('年') == yr),
         "请核实年度、期间"
     );
-    Ok(y * 100 + m)
+    let tail = tail.trim();
+    if tail.contains(['月', '/', '-', '.']) && tail.starts_with(|c: char| c.is_ascii_digit()) {
+        if let Ok(date) = NaiveDate::parse_from_str(
+            &raw.trim_end_matches('日')
+                .replace(['年', '月', '/', '.'], "-"),
+            "%Y-%m-%d",
+        ) {
+            let p = date.format("%Y%m").to_string();
+            return Ok((p.parse()?, p));
+        }
+    }
+    let number = tail
+        .trim_start_matches('第')
+        .trim_end_matches(['月', '期'])
+        .trim();
+    ensure!(
+        !tail.is_empty()
+            && tail.chars().any(char::is_alphanumeric)
+            && !tail.chars().any(char::is_control),
+        "请核实期间标识"
+    );
+    if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        let digits = number.trim_start_matches('0');
+        ensure!(!digits.is_empty(), "请核实年度、期间");
+        if digits.len() <= 2 {
+            let p = y * 100 + digits.parse::<i64>()?;
+            return Ok((p, p.to_string()));
+        }
+        return Ok((y * 100 + 99, format!("{y}-{digits}")));
+    }
+    let tag = tail
+        .strip_suffix('期')
+        .filter(|v| v.is_ascii() && !v.is_empty())
+        .unwrap_or(tail);
+    Ok((y * 100 + 99, format!("{y}-{tag}")))
+}
+
+fn coverage(p: i64, text: &str) -> Result<(i64, String)> {
+    let text = text.trim();
+    if matches!(text, "" | "0") {
+        return Ok((0, "[]".into()));
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for token in text
+        .split([',', '，', '、', ';', '；', ' '])
+        .filter(|v| !v.is_empty())
+    {
+        let (n, key) = period(token, &(p / 100).to_string(), "", "")?;
+        ensure!(n >= p && n / 100 == p / 100, "调整期覆盖不正确");
+        if n != p {
+            keys.insert(key);
+        }
+    }
+    ensure!(
+        text == "12" || !keys.is_empty(),
+        "请填写 12 或已含的调整期标识"
+    );
+    Ok((p, serde_json::to_string(&keys)?))
 }
 pub fn single(dst: &mut String, v: &str) -> Result<()> {
     if v.is_empty() {
@@ -215,8 +303,8 @@ pub fn stage(
     );
     single(org, &card.org)?;
     single(book, &card.book)?;
-    let mut insert=c.prepare("INSERT INTO stage(k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,enabled,src,line,ref,main,party,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
-    let mut bad = c.prepare("INSERT OR IGNORE INTO excluded VALUES(?,?,?,?,?)")?;
+    let mut insert=c.prepare("INSERT INTO stage(k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,enabled,src,line,ref,main,party,extra,rawp,included) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+    let mut bad = c.prepare("INSERT OR IGNORE INTO excluded VALUES(?,?,?,?,?,?)")?;
     let mut merged = HashMap::new();
     for &(r, j, b, k) in &s.merges {
         if j == k
@@ -315,28 +403,26 @@ pub fn stage(
                 }
                 ensure!(!code.is_empty(), "缺少科目编码");
                 let day = date(get("日期"))?;
-                let p = period(get("期间"), get("年度"), &day, &card.period)?;
+                let (p, rawp) = period(get("期间"), get("年度"), &day, &card.period)?;
                 ensure!(
                     day.is_empty() || day[..4].parse::<i64>()? == p / 100,
                     "记账日期与会计年度不一致，请核实期间列"
                 );
                 let month = p % 100;
-                let mut cover = p;
-                if !detail && month == 12 {
-                    cover = match card.cover.as_str() {
-                        "" | "0" => 0,
-                        x => {
-                            let n = x.parse::<i64>()?;
-                            ensure!((12..=99).contains(&n), "调整期覆盖不正确");
-                            p - 12 + n
-                        }
-                    }
-                }
+                let (cover, included) = if !detail && month == 12 {
+                    coverage(p, &card.cover)?
+                } else {
+                    (p, "[]".to_owned())
+                };
                 let word = get("凭证字");
                 let no = get("凭证号");
                 ensure!(!detail || !no.is_empty(), "缺少凭证号，无法确认续行归属");
                 let v = if detail {
-                    serde_json::to_string(&(p, word, no))?
+                    if rawp.contains('-') {
+                        serde_json::to_string(&(&rawp, word, no))?
+                    } else {
+                        serde_json::to_string(&(p, word, no))?
+                    }
                 } else {
                     String::new()
                 };
@@ -345,7 +431,7 @@ pub fn stage(
                     let label = &card.labels[j];
                     if let Some(reason) = ["作废", "未过账", "暂存", "未记账", "草稿"]
                         .into_iter()
-                        .find(|x| st.contains(x) && !st.contains("未作废"))
+                        .find(|x| st.contains(x) && (*x != "作废" || !st.contains("未作废")))
                         .or_else(|| {
                             if label.contains("作废") && matches!(st, "是" | "1" | "Y") {
                                 Some("作废")
@@ -452,6 +538,8 @@ pub fn stage(
                     get("启用辅助"),
                     get("分录号"),
                     excluded,
+                    rawp,
+                    included,
                 ));
                 Ok(code.to_string())
             };
@@ -502,10 +590,12 @@ pub fn stage(
                 enabled,
                 reference,
                 excluded,
+                rawp,
+                included,
             ) in parsed
             {
                 if let Some(reason) = excluded {
-                    bad.execute(params![v, reason, src, i + 1, p])?;
+                    bad.execute(params![v, reason, src, i + 1, p, rawp])?;
                 }
                 insert.execute(params![
                     k,
@@ -534,7 +624,9 @@ pub fn stage(
                     reference,
                     "",
                     "",
-                    ""
+                    "",
+                    rawp,
+                    included
                 ])?;
             }
         }

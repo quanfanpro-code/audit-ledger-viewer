@@ -136,7 +136,7 @@ impl Table {
         }
         let ids = &self.ids[start..end];
         let mut st=c.prepare_cached("SELECT e.day,e.word,e.no,e.code,e.name,e.memo,e.dims,e.dr,e.cr,e.p,e.main,e.party,e.qty,e.unit,e.price,e.fx,s.file,s.sheet,e.line,e.id,e.v,e.src,e.extra,e.link,
- EXISTS(SELECT 1 FROM marks WHERE kind='分录' AND key=CAST(coalesce(e.link,e.id) AS TEXT)),EXISTS(SELECT 1 FROM marks WHERE kind='凭证' AND key=e.v) FROM entries e JOIN sources s ON s.id=e.src WHERE e.id=?")?;
+ EXISTS(SELECT 1 FROM marks WHERE kind='分录' AND key=CAST(coalesce(e.link,e.id) AS TEXT)),EXISTS(SELECT 1 FROM marks WHERE kind='凭证' AND key=e.v),e.rawp FROM entries e JOIN sources s ON s.id=e.src WHERE e.id=?")?;
         let mut out = Vec::with_capacity(ids.len());
         for (id, run) in ids {
             let mut row = st.query_row([id], |r| {
@@ -173,7 +173,7 @@ impl Table {
                     amount(8)?,
                     balance::dir(*run),
                     balance::abs(*run),
-                    p.to_string(),
+                    t(26)?,
                     t(10)?,
                     t(11)?,
                     t(12)?,
@@ -206,14 +206,14 @@ impl Table {
     }
 }
 pub fn candidates(c: &Connection, no: &str, key: &str, step: i64) -> Result<Vec<Vec<String>>> {
-    let mut sql = "SELECT v,p,word,no,day FROM entries WHERE k='J'".to_owned();
+    let mut sql = "SELECT v,rawp,word,no,day FROM entries WHERE k='J'".to_owned();
     if !key.is_empty() && step != 0 {
         let sign = if step < 0 { "<" } else { ">" };
         let order = if step < 0 { "DESC" } else { "ASC" };
-        sql+=&format!(" AND (p,word,no) {sign} (SELECT p,word,no FROM entries WHERE k='J' AND v={} LIMIT 1) ORDER BY p {order},word {order},no {order} LIMIT 1",quote(key));
+        sql+=&format!(" AND (p,rawp,word,no) {sign} (SELECT p,rawp,word,no FROM entries WHERE k='J' AND v={} LIMIT 1) ORDER BY p {order},rawp {order},word {order},no {order} LIMIT 1",quote(key));
     } else {
         sql += &format!(
-            " AND (no={0} OR word||'-'||no={0}) GROUP BY v ORDER BY p,word,no",
+            " AND (no={0} OR word||'-'||no={0}) GROUP BY v ORDER BY p,rawp,word,no",
             quote(no)
         );
     }
@@ -239,7 +239,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         let mut t = Table::small(
             "原始期间|检查项目|结果与差异|科目编码|凭证标识|源表号|行号|来源文件|工作表",
         );
-        t.rows=sets(c,&format!("SELECT p,item,result,code,v,src,line,s.file,s.sheet FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
+        t.rows=sets(c,&format!("SELECT rawp,item,result,code,v,src,line,s.file,s.sheet FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
         t.rows.extend(sets(
             c,
             "SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','' FROM pending",
@@ -292,45 +292,51 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         base.zero = false;
         base.idle = false;
         base.sort.clear();
-        let balances = if c.query_row(
+        let (from, to) = balance::bounds(c, &base)?;
+        let has_balance = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE k=? LIMIT 1)",
             [if is_aux { "H" } else { "B" }],
             |r| r.get::<_, bool>(0),
-        )? {
-            balance::build(c, &base, is_aux)?
-        } else {
-            Table::default()
-        };
-        let mut begin = Some(0i64);
-        let mut any = false;
-        for (i, r) in balances.rows.iter().enumerate() {
-            if !is_aux
-                && balances
-                    .rows
-                    .get(i + 1)
-                    .is_some_and(|b| b[0].starts_with(&r[0]))
-            {
-                continue;
-            }
-            any = true;
-            let val =
-                crate::importer::parse::amount(&r[5])?.map(|x| if r[4] == "贷" { -x } else { x });
-            begin = begin.and_then(|b| b.checked_add(val?));
-        }
-        if any {
-            t.opening = begin
-        }
-        if let Some(mut v) = t.opening {
-            let mut st = c.prepare(&format!(
-                "SELECT id,dr,cr FROM entries WHERE {scope} ORDER BY p,day,id"
-            ))?;
-            let mut rows = st.query([])?;
-            while let Some(r) = rows.next()? {
-                v = v
-                    .checked_add(r.get::<_, Option<i64>>(1)?.unwrap_or(0))
-                    .and_then(|a| a.checked_sub(r.get::<_, Option<i64>>(2).ok()?.unwrap_or(0)))
-                    .ok_or_else(|| anyhow::anyhow!("余额超限"))?;
-                running.insert(r.get::<_, i64>(0)?, v);
+        )?;
+        if has_balance {
+            // 跨年按每年原账独立起算，不能把上年衔接差异带进下年。
+            for year in from / 100..=to / 100 {
+                base.from = from.max(year * 100 + 1);
+                base.to = to.min(year * 100 + 12);
+                let balances = balance::build(c, &base, is_aux)?;
+                let mut begin = (!balances.rows.is_empty()).then_some(0i64);
+                for (i, row) in balances.rows.iter().enumerate() {
+                    if !is_aux
+                        && balances
+                            .rows
+                            .get(i + 1)
+                            .is_some_and(|b| b[0].starts_with(&row[0]))
+                    {
+                        continue;
+                    }
+                    let val = crate::reports::signed(row, 4)?;
+                    begin = begin.and_then(|b| b.checked_add(val?));
+                }
+                if base.from == from {
+                    t.opening = begin;
+                }
+                let Some(mut v) = begin else {
+                    t.note = "缺少有效期初，对应年度逐笔余额留空".into();
+                    continue;
+                };
+                let mut st = c.prepare(&format!(
+                    "SELECT id,dr,cr FROM entries WHERE {scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"
+                ))?;
+                let mut rows = st.query([year * 100 + 1, year * 100 + 99])?;
+                while let Some(r) = rows.next()? {
+                    let dr = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
+                    let cr = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+                    v = v
+                        .checked_add(dr)
+                        .and_then(|x| x.checked_sub(cr))
+                        .ok_or_else(|| anyhow::anyhow!("余额超限"))?;
+                    running.insert(r.get::<_, i64>(0)?, v);
+                }
             }
         } else {
             t.note = "缺少有效期初，逐笔余额留空".into()
@@ -379,7 +385,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         } else {
             "SELECT key FROM marks WHERE kind='凭证' UNION SELECT v FROM entries WHERE id IN (SELECT CAST(key AS INTEGER) FROM marks WHERE kind='分录')"
         };
-        let sql=format!("SELECT day,CASE WHEN word='' THEN no ELSE word||'-'||no END,p,CASE WHEN v IN (SELECT key FROM marks WHERE kind='凭证') THEN '直接勾选' ELSE '涉及分录' END,group_concat(memo,' / '),count(*),coalesce(sum(dr),0),coalesce(sum(cr),0),v,(SELECT value FROM config WHERE key='单位'),(SELECT value FROM config WHERE key='账簿') FROM entries WHERE k='J' AND v IN (SELECT v FROM entries WHERE v IN ({marked}) AND {}) GROUP BY v ORDER BY p,day,min(id)",rules.join(" AND "));
+        let sql=format!("SELECT day,CASE WHEN word='' THEN no ELSE word||'-'||no END,rawp,CASE WHEN v IN (SELECT key FROM marks WHERE kind='凭证') THEN '直接勾选' ELSE '涉及分录' END,group_concat(memo,' / '),count(*),coalesce(sum(dr),0),coalesce(sum(cr),0),v,(SELECT value FROM config WHERE key='单位'),(SELECT value FROM config WHERE key='账簿') FROM entries WHERE k='J' AND v IN (SELECT v FROM entries WHERE v IN ({marked}) AND {}) GROUP BY v ORDER BY p,day,min(id)",rules.join(" AND "));
         list.rows = sets(c, &sql)?;
         for r in &mut list.rows {
             for j in [6, 7] {
@@ -420,11 +426,15 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     let mut order = vec![];
     for &(j, desc) in &q.sort {
         if let Some(s) = cols.get(j).filter(|s| !s.is_empty()) {
-            order.push(format!("{s} {}", if desc { "DESC" } else { "ASC" }))
+            let direction = if desc { "DESC" } else { "ASC" };
+            order.push(format!("{s} {direction}"));
+            if *s == "p" {
+                order.push(format!("rawp {direction}"))
+            }
         }
     }
     if detail && order.is_empty() {
-        order.push("p,day".into())
+        order.push("p,rawp,day".into())
     }
     order.push("id".into());
     let hint = if q.code.is_empty()
@@ -441,6 +451,12 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         && !detail
         && !q.sort.is_empty()
         && q.sort.iter().all(|(j, _)| matches!(j, 0 | 6 | 7 | 10))
+        && (!q.sort.iter().any(|(j, _)| *j == 10)
+            || !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM flows WHERE p%100=99)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?)
     {
         let n = super::resources::budget().workers;
         let max = c.query_row("SELECT ifnull(max(id),0) FROM entries", [], |r| {

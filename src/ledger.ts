@@ -87,7 +87,12 @@ export async function copySelection(
   )
 }
 
-export async function writeTable(text: string) {
+export async function writeTable(data: string | string[][]) {
+  const text = typeof data === 'string' ? data : data
+    .map(row => row.map(v => v.replace(/[\r\n\t]/g, ' ')).join('\t'))
+    .join('\r\n')
+  const formula = (v: string) =>
+    /^\s*[=+@＝＋－＠-]/.test(v) && !/^-?\d+(\.\d+)?$/.test(v)
   const html =
     '<table>' +
     text
@@ -99,7 +104,8 @@ export async function writeTable(text: string) {
             .split('\t')
             .map((value) => {
               const protect =
-                /^0\d|^[=+@]|^\d{16,}$/.test(value) ||
+                formula(value) ||
+                /^0\d|^\d{16,}$/.test(value) ||
                 (/^-?\d+(\.\d+)?$/.test(value) &&
                   value.replace(/[-.]/g, '').replace(/^0+|0+$/g, '').length >
                     15)
@@ -123,7 +129,9 @@ export async function writeTable(text: string) {
   await navigator.clipboard.write([
     new ClipboardItem({
       'text/html': new Blob([html], { type: 'text/html' }),
-      'text/plain': new Blob([text], { type: 'text/plain' }),
+      'text/plain': new Blob([
+        text.replace(/[^\r\n\t]+/g, v => formula(v) ? "'" + v : v),
+      ], { type: 'text/plain' }),
     }),
   ])
 }

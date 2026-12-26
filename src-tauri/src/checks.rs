@@ -1,6 +1,8 @@
 use super::*;
 #[path="business_tests.rs"]
 mod business;
+#[path="任意调整期测试.rs"]
+mod adjustments;
 use db::{
     audit::{mark, sets},
     query::{query, Query},
@@ -19,9 +21,12 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 fn path(ext: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     PathBuf::from(format!(
-        "target/实测-{}-{}.{}",
+        "target/实测-{}-{}-{}.{}",
         std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -77,7 +82,7 @@ fn 性能06_快照固定与版本迁移() {
     legacy.execute_batch("CREATE TABLE schema_version(id INTEGER PRIMARY KEY,version INTEGER);INSERT INTO schema_version VALUES(1,1);").unwrap();
     drop(legacy);
     let mut c = db::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 3);
+    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 4);
     save(&mut c, vec![journal(202612, 100)]);
     let tbl = Arc::new(query(&c, &q("序时账")).unwrap());
     let sel = exporter::Selection::new(&c, tbl, &[], "全部筛选结果").unwrap();
@@ -781,3 +786,5 @@ fn 导入07_重复分录减少不转移勾选() {
 mod stage4;
 #[path="阶段三测试.rs"]
 mod stage3;
+#[path="验收复核.rs"]
+mod review;

@@ -537,7 +537,7 @@ function StageView({
     }
   } else if (pairs) {
     headers =
-      '期间 凭证 原行ID 来源行 编码 科目 摘要 辅助 对方科目 对方ID 借方金额 贷方金额 结转净额 依据'.split(
+      '原始期间 凭证 原行ID 来源行 编码 科目 摘要 辅助 对方科目 对方ID 借方金额 贷方金额 结转净额 依据'.split(
         ' ',
       )
     if (!tags) headers.push('对方来源行')
@@ -738,7 +738,9 @@ function StageView({
       : cfg?.enabled
         ? '仅调整往来原值，不自动重算坏账准备'
         : '原账口径',
-    monthly && months.some((r) => r[11].includes('含调整期'))
+    (monthly
+      ? monthlyData.some((r) => r[11].includes('含调整期'))
+      : res?.coverage.label.includes('含调整期数据'))
       ? '含调整期数据'
       : '',
     monthly || comp ? '变动率＝变动额÷|上期数|，上期为零或缺失时留空' : '',
@@ -796,9 +798,7 @@ function StageView({
     }
     const clean = data.map((r) => r.slice(0, headers.length))
     if (copy) {
-      await writeTable(
-        [headers, ...clean].map((r) => r.join('\t')).join('\r\n'),
-      )
+      await writeTable([headers, ...clean])
       msg('已复制 ' + clean.length + ' 行')
     } else {
       const path = await saveSnapshot({

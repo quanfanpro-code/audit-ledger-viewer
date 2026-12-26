@@ -63,7 +63,7 @@ impl Period {
         })
     }
 }
-pub fn periods(a: &Value, months: &Set<i64>) -> Result<Vec<Period>> {
+pub fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Period>> {
     let f = a["from"].as_i64().context("选择起始月")?;
     let t = a["to"].as_i64().context("选择截止月")?;
     Period::new(f, t, months, false)?;
@@ -112,7 +112,7 @@ pub fn periods(a: &Value, months: &Set<i64>) -> Result<Vec<Period>> {
     ensure!(!bounds.is_empty(), "期间内没有数据");
     let mut out: Vec<Period> = vec![];
     for (f, t) in bounds {
-        let mut p = Period::new(f, t, months, a["annual"] == true)?;
+        let mut p = Period::new(f, t, flows, a["annual"] == true)?;
         p.prior = if mode == "自定义期间" {
             out.len().checked_sub(1)
         } else if continuous {

@@ -229,6 +229,13 @@ pub fn reverse(c: &Connection, r: &[Line], ms: u64) -> Result<Vec<Edge>> {
     Ok(out)
 }
 pub fn store(c: &Connection, v: &str, r: &[Line], pairs: &[Edge], manual: bool) -> Result<()> {
+    // 同期更新会整批替换分录，自增行号可识别后台计算时读取的旧凭证。
+    let first = r.first().context("原凭证已不存在")?;
+    ensure!(
+        c.prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE id=? AND k='J' AND v=?)")?
+            .query_row(params![first.id, v], |row| row.get::<_, bool>(0))?,
+        "原凭证已更新，请重新拆分"
+    );
     if !manual
         && c.prepare_cached("SELECT EXISTS(SELECT 1 FROM allocation WHERE v=? AND manual=1)")?
             .query_row([v], |row| row.get::<_, bool>(0))?
@@ -314,11 +321,11 @@ fn pair_sql(a: &Value) -> (String, String, String) {
 pub fn export_table(c: &Connection, a: &Value) -> Result<db::query::Table> {
     let (sql, dr, cr) = pair_sql(a);
     let extra = if a["tags"] == true { "" } else { ",f.line" };
-    let mut t=db::query::Table::small("期间|凭证|原行ID|来源行|编码|科目|摘要|辅助|对方科目|对方ID|借方金额|贷方金额|结转净额|依据");
+    let mut t=db::query::Table::small("原始期间|凭证|原行ID|来源行|编码|科目|摘要|辅助|对方科目|对方ID|借方金额|贷方金额|结转净额|依据");
     if !extra.is_empty() {
         t.cols.push("对方来源行".into())
     }
-    c.execute_batch(&format!("CREATE TEMP TABLE export_pairs AS SELECT e.p,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why{extra} {sql} ORDER BY e.id,f.id"))?;
+    c.execute_batch(&format!("CREATE TEMP TABLE export_pairs AS SELECT e.rawp,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why{extra} {sql} ORDER BY e.id,f.id"))?;
     t.pairs = Some(c.query_row("SELECT count(*) FROM export_pairs", [], |r| r.get(0))?);
     Ok(t)
 }
@@ -326,7 +333,7 @@ pub fn list(c: &Connection, a: &Value) -> Result<Value> {
     let (sql, dr, cr) = pair_sql(a);
     let sum = sets(c, &format!("SELECT count(*),sum({dr}),sum({cr}) {sql}"))?;
     let offset = a["offset"].as_u64().unwrap_or(0);
-    let mut rows=sets(c,&format!("SELECT e.p,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why,e.v,f.line {sql} ORDER BY e.id,f.id LIMIT 500 OFFSET {offset}"))?;
+    let mut rows=sets(c,&format!("SELECT e.rawp,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why,e.v,f.line {sql} ORDER BY e.id,f.id LIMIT 500 OFFSET {offset}"))?;
     for row in &mut rows {
         for k in 10..13 {
             row[k] = money(row[k].parse()?)

@@ -310,22 +310,23 @@ pub fn before(c: &Connection) -> Result<()> {
     c.execute_batch(&format!("
  CREATE TEMP TABLE IF NOT EXISTS previous_close(v TEXT,sig TEXT,amt INTEGER,unique_old INTEGER);
  DELETE FROM previous_close;
- INSERT INTO previous_close SELECT v,{ident},amt,0 FROM closing z JOIN entries e ON e.id=z.id WHERE e.k='J' AND e.p IN(SELECT p FROM scope WHERE k='J') AND z.manual=1;
+ INSERT INTO previous_close SELECT v,{ident},amt,0 FROM closing z JOIN entries e ON e.id=z.id WHERE e.k='J' AND e.rawp IN(SELECT rawp FROM scope WHERE k IN ('J','A')) AND z.manual=1;
  UPDATE previous_close AS t SET unique_old=(SELECT count(*)=1 FROM entries WHERE k='J' AND v=t.v AND {ident}=t.sig);
- DELETE FROM closing WHERE id IN (SELECT e.id FROM entries e JOIN scope s ON s.k=e.k AND s.p=e.p WHERE e.k='J');
+ DELETE FROM closing WHERE id IN (SELECT e.id FROM entries e JOIN scope s ON s.k IN ('J','A') AND s.rawp=e.rawp WHERE e.k='J');
  CREATE TEMP TABLE IF NOT EXISTS previous_pair(v TEXT,l TEXT,r TEXT,a INTEGER,b INTEGER,unique_old INTEGER);
  DELETE FROM previous_pair;
- INSERT INTO previous_pair SELECT x.v,(SELECT {ident} FROM entries WHERE id=x.i),(SELECT {ident} FROM entries WHERE id=x.j),a,b,0 FROM allocation x WHERE manual=1 AND EXISTS(SELECT 1 FROM entries e JOIN scope s ON s.p=e.p AND s.k=e.k WHERE e.id=x.i);
+ INSERT INTO previous_pair SELECT x.v,(SELECT {ident} FROM entries WHERE id=x.i),(SELECT {ident} FROM entries WHERE id=x.j),a,b,0 FROM allocation x WHERE manual=1 AND EXISTS(SELECT 1 FROM entries e JOIN scope s ON s.rawp=e.rawp AND s.k IN ('J','A') WHERE e.id=x.i);
  UPDATE previous_pair AS t SET unique_old=(SELECT count(*)=1 FROM entries WHERE k='J' AND v=t.v AND {ident}=t.l) AND (SELECT count(*)=1 FROM entries WHERE k='J' AND v=t.v AND {ident}=t.r);
- DELETE FROM allocation WHERE v IN (SELECT v FROM entries WHERE k='J' AND p IN (SELECT p FROM scope WHERE k='J'));"))?;
+ DELETE FROM allocation WHERE v IN (SELECT v FROM entries WHERE k='J' AND rawp IN (SELECT rawp FROM scope WHERE k='J'));
+DELETE FROM allocation WHERE v IN (SELECT v FROM previous_pair);"))?;
     if c.query_row("SELECT EXISTS(SELECT 1 FROM adjustments)", [], |r| {
         r.get::<_, bool>(0)
     })? {
-        // 仅核对本次覆盖的同科目、同往来对象。13期及后续调整影响12月末。
+        // 仅核对本次覆盖的同科目、同往来对象。各原始调整期影响12月末。
         c.execute_batch(&format!("CREATE TEMP TABLE IF NOT EXISTS stale_move(id INTEGER PRIMARY KEY);DELETE FROM stale_move;
  WITH versions AS (
- SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp) sig,1 n FROM entries WHERE (k,p) IN(SELECT k,p FROM revised) AND code IN(SELECT code FROM adjustments)
- UNION ALL SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp),-1 FROM stage WHERE (k,p) IN(SELECT k,p FROM revised) AND code IN(SELECT code FROM adjustments)
+ SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp) sig,1 n FROM entries WHERE (k,rawp) IN(SELECT k,rawp FROM revised) AND code IN(SELECT code FROM adjustments)
+ UNION ALL SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp),-1 FROM stage WHERE (k,rawp) IN(SELECT k,rawp FROM revised) AND code IN(SELECT code FROM adjustments)
  ),delta AS(SELECT k,p,code,dims,firstp,sig FROM versions GROUP BY k,p,code,sig HAVING sum(n)<>0)
  INSERT OR IGNORE INTO stale_move SELECT z.rowid FROM adjustments z JOIN delta d ON d.code=z.code AND d.p/100=z.yr
  WHERE (min(d.p,z.yr*100+12)<=z.point OR d.k IN ('B','H') AND d.firstp=z.point+1)
@@ -336,7 +337,7 @@ pub fn before(c: &Connection) -> Result<()> {
     Ok(())
 }
 pub fn after(c: &Connection) -> Result<()> {
-    scan(c, "p IN (SELECT p FROM scope WHERE k='J')")?;
+    scan(c, "rawp IN (SELECT rawp FROM scope WHERE k IN ('J','A'))")?;
     let ident = crate::db::audit::IDENTITY;
     c.execute_batch(&format!("
  INSERT OR REPLACE INTO closing SELECT min(e.id),t.amt,'人工确认',1 FROM previous_close t JOIN entries e USING(v) WHERE e.k='J' AND t.unique_old=1 AND {ident}=t.sig GROUP BY t.rowid HAVING count(*)=1;
@@ -345,7 +346,9 @@ pub fn after(c: &Connection) -> Result<()> {
  CREATE TEMP TABLE IF NOT EXISTS restored_pair(v TEXT,i INTEGER,j INTEGER,a INTEGER,b INTEGER);
  DELETE FROM restored_pair;
  INSERT INTO restored_pair SELECT t.v,(SELECT min(id) FROM entries WHERE v=t.v AND k='J' AND {ident}=t.l HAVING count(*)=1),(SELECT min(id) FROM entries WHERE v=t.v AND k='J' AND {ident}=t.r HAVING count(*)=1),a,b FROM previous_pair t WHERE unique_old=1;
- INSERT INTO allocation SELECT v,i,j,a,b,'人工拆分',1 FROM restored_pair WHERE v IN(SELECT v FROM restored_pair GROUP BY v HAVING count(i)=count(*) AND count(j)=count(*) AND count(*)=(SELECT count(*) FROM previous_pair p WHERE p.v=restored_pair.v));
+ INSERT INTO allocation SELECT v,i,j,a,b,'人工拆分',1 FROM restored_pair WHERE v IN(SELECT v FROM restored_pair GROUP BY v HAVING count(i)=count(*) AND count(j)=count(*) AND count(*)=(SELECT count(*) FROM previous_pair p WHERE p.v=restored_pair.v)
+AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.k='J' AND e.v=restored_pair.v
+AND NOT EXISTS(SELECT 1 FROM restored_pair p WHERE p.v=e.v AND e.id IN (p.i,p.j))));
  INSERT INTO pending SELECT '人工拆分',json_array(v,l,r,a,b),'原行变化或不唯一，待核实' FROM previous_pair p WHERE NOT EXISTS(SELECT 1 FROM allocation x WHERE x.v=p.v);
  DELETE FROM previous_pair;DELETE FROM restored_pair;"))?;
     Ok(())
