@@ -194,6 +194,25 @@ static RULES: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("科目规则.json")).unwrap());
 pub fn primary(code: &str, name: &str, dims: &str, rule: &str, types: usize) -> (String, String) {
     let pairs: Vec<_> = dims.split('；').filter_map(|x| x.split_once(':')).collect();
+    choose(code, name, &pairs, rule, types)
+}
+
+// 预览用维度名代替对象值，避免客户和项目同名时反推错列。
+pub(super) fn automatic(code: &str, name: &str, dims: &str, types: usize) -> String {
+    let keys: Vec<_> = dims
+        .split('；')
+        .filter_map(|x| x.split_once(':').map(|(k, _)| (k, k)))
+        .collect();
+    choose(code, name, &keys, "", types).0
+}
+
+fn choose(
+    code: &str,
+    name: &str,
+    pairs: &[(&str, &str)],
+    rule: &str,
+    types: usize,
+) -> (String, String) {
     if pairs.is_empty() {
         return Default::default();
     }
@@ -234,7 +253,7 @@ pub fn primary(code: &str, name: &str, dims: &str, rule: &str, types: usize) -> 
     };
     let mut hits = vec![];
     let mut parties = vec![];
-    for (k, v) in &pairs {
+    for (k, v) in pairs {
         if party(k) {
             parties.push(*v)
         }
@@ -247,7 +266,10 @@ pub fn primary(code: &str, name: &str, dims: &str, rule: &str, types: usize) -> 
             hits.push(*v)
         }
     }
-    let chosen = if types <= 1 && pairs.len() == 1 {
+    let exact = pairs.iter().find(|(k, _)| !rule.is_empty() && *k == rule);
+    let chosen = if let Some((_, value)) = exact {
+        (*value).into()
+    } else if types <= 1 && pairs.len() == 1 {
         pairs[0].1.into()
     } else if hits.len() == 1 || !hits.is_empty() && nature.contains("银行账户") {
         hits.join(" ")

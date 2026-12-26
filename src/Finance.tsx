@@ -1172,7 +1172,7 @@ export function Finance({
             <button disabled={!page} onClick={() => skip(page - 80)}>
               上一页
             </button>
-            {page + 1}–{Math.min(page + 80, ids.length)}
+            {ids.length ? page + 1 : 0}–{Math.min(page + 80, ids.length)}
             <button
               disabled={page + 80 >= ids.length}
               onClick={() => skip(page + 80)}

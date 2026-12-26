@@ -11,7 +11,7 @@ use mapping::{identify, Card};
 use read::Sheet;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MIX: &str = "本软件仅支持单体账套，请先拆分或选定单一主体、单一账簿后再导入";
 #[derive(Default)]
@@ -20,10 +20,21 @@ pub struct Batch {
     pub sheets: Vec<Sheet>,
     pub cards: Vec<Card>,
     pub summary: Value,
+    dimensions: BTreeMap<String, Dimension>,
     pub org: String,
     pub book: String,
 }
-pub fn dimensions(c: &Connection, table: &str) -> Result<()> {
+#[derive(serde::Serialize)]
+pub struct Dimension {
+    name: String,
+    dims: BTreeSet<String>,
+    auto: String,
+    rule: String,
+    attention: bool,
+}
+
+pub fn dimensions(c: &Connection, table: &str) -> Result<BTreeMap<String, Dimension>> {
+    let mut review = BTreeMap::new();
     let mut kinds: HashMap<_, HashSet<String>> = HashMap::new();
     let mut stmt = c.prepare(&format!(
         "SELECT DISTINCT rawp,code,dims FROM {table} WHERE dims!=''"
@@ -38,7 +49,7 @@ pub fn dimensions(c: &Connection, table: &str) -> Result<()> {
         );
     }
     if kinds.is_empty() {
-        return Ok(());
+        return Ok(review);
     }
     let rules = sets(
         c,
@@ -55,16 +66,37 @@ pub fn dimensions(c: &Connection, table: &str) -> Result<()> {
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let key = (r.get::<_, String>(1)?, r.get::<_, String>(2)?);
-        let (a, b) = parse::primary(
-            &key.1,
-            &r.get::<_, String>(3)?,
-            &r.get::<_, String>(4)?,
-            rules.get(&key.1).map_or("", String::as_str),
-            kinds[&key].len(),
-        );
+        let name: String = r.get(3)?;
+        let dims: String = r.get(4)?;
+        let rule = rules.get(&key.1).map_or("", String::as_str);
+        let types = &kinds[&key];
+        let (a, b) = parse::primary(&key.1, &name, &dims, rule, types.len());
+        if table == "stage" {
+            let auto = parse::automatic(&key.1, &name, &dims, types.len());
+            let item = review.entry(key.1).or_insert_with(|| Dimension {
+                name: name.clone(),
+                dims: BTreeSet::new(),
+                auto: auto.clone(),
+                rule: rule.to_owned(),
+                attention: false,
+            });
+            if item.name.is_empty() {
+                item.name = name;
+            }
+            if item.auto != auto {
+                item.auto = "待核".into();
+            }
+            item.attention |= a == "待核" || item.auto == "待核" || !rule.is_empty();
+        }
         update.execute(params![a, b, r.get::<_, i64>(0)?])?;
     }
-    Ok(())
+    for ((_, code), types) in kinds {
+        if let Some(item) = review.get_mut(&code) {
+            item.dims.extend(types);
+            item.attention |= item.dims.len() > 1;
+        }
+    }
+    Ok(review)
 }
 pub fn raw(c: &Connection, id: i64) -> Result<(Sheet, Card)> {
     let (blob, card): (Vec<u8>, String) =
@@ -187,7 +219,7 @@ impl Batch {
  DELETE FROM stage WHERE v IN (SELECT v FROM excluded);
  CREATE INDEX temp.sv ON stage(v);",
         )?;
-        dimensions(&tx, "stage")?;
+        self.dimensions = dimensions(&tx, "stage")?;
         let same = sets(
             &tx,
             "SELECT rawp,v FROM stage WHERE k='J' GROUP BY rawp,v HAVING min(src)!=max(src) LIMIT 1",
@@ -254,9 +286,20 @@ impl Batch {
             && uncertain == 0;
         tx.commit()?;
         self.summary = json!({"org":self.org,"book":self.book,"overlap":overlap,"changes":changes,"cumulative":cumulative,"totals":totals,"checks":issues,"failed":failed,"excluded":excluded,"direct":direct,"uncertain":uncertain});
-        Ok(self.summary.clone())
+        let mut preview = self.summary.clone();
+        preview["dimensions"] = json!(self.dimensions);
+        Ok(preview)
     }
+    #[cfg(test)]
     pub fn commit(&self, c: &mut Connection, mode: &str) -> Result<Value> {
+        self.commit_with_rules(c, mode, &BTreeMap::new())
+    }
+    pub fn commit_with_rules(
+        &self,
+        c: &mut Connection,
+        mode: &str,
+        rules: &BTreeMap<String, String>,
+    ) -> Result<Value> {
         ensure!(
             !self.summary.is_null() && matches!(mode, "补新" | "更新"),
             "请先重新试算并确认更新范围"
@@ -293,6 +336,22 @@ impl Batch {
         ensure!(!affected.is_empty(), "没有可补入的新期间，原账未变");
         db::put(&tx, "单位", &self.org)?;
         db::put(&tx, "账簿", &self.book)?;
+        for (code, dim) in rules {
+            let item = self
+                .dimensions
+                .get(code)
+                .context("科目不在本批辅助核算范围内")?;
+            ensure!(
+                dim.is_empty() || item.dims.contains(dim),
+                "请核对科目 {code} 的辅助维度"
+            );
+            let key = format!("rule:{code}");
+            ensure!(
+                db::setting(&tx, &key)? == item.rule,
+                "主维度已改变，请重新试算"
+            );
+            db::put(&tx, &key, dim)?;
+        }
         for (i, (s, card)) in self.sheets.iter().zip(&self.cards).enumerate() {
             if card.kind.is_empty() {
                 continue;
@@ -335,6 +394,17 @@ impl Batch {
  DELETE FROM flows WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');
  INSERT INTO flows SELECT * FROM monthly WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');")?;
         for row in sets(&tx,"SELECT DISTINCT p FROM entries WHERE k='B' AND EXISTS(SELECT 1 FROM scope WHERE scope.k='J' AND scope.p BETWEEN entries.firstp AND max(entries.p,entries.cover))")?{affected.insert(row[0].parse()?);}
+        if !rules.is_empty() {
+            dimensions(&tx, "entries")?;
+            // 规则按账套保存，同科目的旧月份也要同步刷新辅助待核提示。
+            let mut periods =
+                tx.prepare("SELECT DISTINCT p FROM entries WHERE code=? AND dims!=''")?;
+            for code in rules.keys() {
+                for p in periods.query_map([code], |row| row.get::<_, i64>(0))? {
+                    affected.insert(p?);
+                }
+            }
+        }
         audit::refresh(&tx, &affected)?;
         // 人工记录的来源签名含独立辅助明细，必须先恢复主辅关联。
         crate::closing::after(&tx)?;
@@ -342,7 +412,10 @@ impl Batch {
             audit::restore(&tx)?;
         }
         let mut result = self.summary.clone();
-        result["saved"] = json!(sets(&tx, "SELECT k,rawp,count(*) FROM stage GROUP BY k,rawp")?);
+        result["saved"] = json!(sets(
+            &tx,
+            "SELECT k,rawp,count(*) FROM stage GROUP BY k,rawp"
+        )?);
         result["pending"] =
             json!(tx.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?);
         tx.execute(

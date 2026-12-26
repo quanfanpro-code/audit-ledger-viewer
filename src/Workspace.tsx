@@ -1,5 +1,5 @@
 import { Display, useSettings, amountText } from './偏好'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { Grid, type Position } from './Grid'
 import { writeTable, type Rect, type Sort } from './ledger'
@@ -114,6 +114,75 @@ const menu = [
   ['已勾选清单', '分录清单', '凭证清单'],
   ['复核', '体检'],
 ]
+const help = {
+  导入前强制预览:
+    '第一次导账会自动弹出识别确认卡，不必点这里。同格式的表再导入时，软件会记住列规则，没发现异常就直接导入。想每次都先看一眼确认卡，就从这里选文件。',
+  导入结构映射:
+    '第一次导账用不到。导完才发现把本年累计当成了本月发生，或借贷列选反了？在这里改好列规则，重导账套里保存的原表，不用删账套。',
+  单位与辅助维度:
+    '在这里改公司或账簿名称。一个科目同时挂客户、项目等多个标签时，也能改按哪个标签归集往来。软件通常会自动判断，第一次导账在确认卡上就能改。',
+}
+
+function HelpButton({
+  label,
+  onClick,
+}: {
+  label: keyof typeof help
+  onClick: () => void
+}) {
+  const [visible, show] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const tip = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!visible) return
+    const place = () => {
+      const box = button.current!.getBoundingClientRect()
+      const card = tip.current!
+      card.style.left =
+        Math.max(
+          8,
+          Math.min(box.right + 16, innerWidth - card.offsetWidth - 8),
+        ) + 'px'
+      card.style.top =
+        Math.max(8, Math.min(box.top, innerHeight - card.offsetHeight - 8)) +
+        'px'
+    }
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [visible])
+  return (
+    <>
+      <button
+        ref={button}
+        aria-describedby={visible ? label : undefined}
+        onMouseEnter={() => show(true)}
+        onMouseLeave={() => show(false)}
+        onFocus={() => show(true)}
+        onBlur={() => show(false)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') show(false)
+        }}
+        onClick={() => {
+          show(false)
+          onClick()
+        }}
+      >
+        {label}
+      </button>
+      {visible && (
+        <div className="nav-help" role="tooltip" id={label} ref={tip}>
+          {help[label]}
+        </div>
+      )}
+    </>
+  )
+}
+
 function NewBook({
   create,
   cancel,
@@ -198,6 +267,7 @@ function NewBook({
 export function Workspace({ demo }: { demo: () => void }) {
   const [small, collapse] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [guide, setGuide] = useState(false)
   const { prefs, dialog, show } = useSettings()
   const fmt = (x?: number | null) => (x == null ? '—' : amountText(x, prefs))
   const [override, adjust] = useState<boolean>()
@@ -311,7 +381,6 @@ export function Workspace({ demo }: { demo: () => void }) {
     if (op === 'new') {
       setCreating(false)
       collapse(false)
-      msg('已新建空白账套，下一步请点击左侧‘导入账簿’选择科目余额表、序时账或辅助账。')
     }
   }
   useEffect(() => {
@@ -337,8 +406,12 @@ export function Workspace({ demo }: { demo: () => void }) {
       clearTimeout(id)
     }
   }, [rects, epoch])
-  async function finish(key: string, auto?: boolean) {
-    const t = await call<Trial>('commit', { key, auto })
+  async function finish(
+    key: string,
+    auto?: boolean,
+    rules?: Record<string, string>,
+  ) {
+    const t = await call<Trial>('commit', { key, auto, rules })
     showCards(undefined)
     setTrial(undefined)
     templates(undefined)
@@ -351,10 +424,15 @@ export function Workspace({ demo }: { demo: () => void }) {
     if (!list) return
     templates(undefined)
     setTrial(undefined)
+    try {
+      const t = await call<Trial>('preview', { cards: list })
+      if (t.direct && !force && !ids) return await finish('更新')
+      setTrial(t)
+    } catch (e) {
+      showCards(list)
+      throw e
+    }
     showCards(list)
-    const t = await call<Trial>('preview', { cards: list })
-    setTrial(t)
-    if (t.direct && !force && !ids) await finish('更新')
   }
   async function getTemplates() {
     templates(await call<History>('history'))
@@ -534,18 +612,17 @@ export function Workspace({ demo }: { demo: () => void }) {
             {book && (
               <>
                 <section>
-                  <button
-                    className="import"
-                    onClick={() => run(() => pick(), '读取账表并核对…')}
-                  >
+                  <button className="import" onClick={() => setGuide(true)}>
                     导入账簿
                   </button>
-                  <button onClick={() => run(() => pick(true))}>
-                    导入前强制预览
-                  </button>
-                  <button onClick={() => run(getTemplates)}>
-                    导入结构映射
-                  </button>
+                  <HelpButton
+                    label="导入前强制预览"
+                    onClick={() => run(() => pick(true))}
+                  />
+                  <HelpButton
+                    label="导入结构映射"
+                    onClick={() => run(getTemplates)}
+                  />
                 </section>
                 <section>
                   <div className="group">报表与分析</div>
@@ -558,6 +635,7 @@ export function Workspace({ demo }: { demo: () => void }) {
                   ].map((n) => (
                     <button
                       className={stage === n ? 'current' : ''}
+                      disabled={!book.periods.length}
                       key={n}
                       onClick={() => {
                         setResume('')
@@ -574,7 +652,8 @@ export function Workspace({ demo }: { demo: () => void }) {
                     {items.map((name) => (
                       <button
                         key={name}
-                        className={!stage && page === name ? 'current' : ''}
+                        disabled={!book.periods.length}
+                        className={book.periods.length && !stage && page === name ? 'current' : ''}
                         onClick={() => navigate(name)}
                       >
                         {pages[name]}
@@ -588,7 +667,8 @@ export function Workspace({ demo }: { demo: () => void }) {
               <div className="group">设置</div>
               <button onClick={() => show(true)}>显示偏好</button>
               {book && (
-                <button
+                <HelpButton
+                  label="单位与辅助维度"
                   onClick={() =>
                     run(async () => {
                       const h = await call<History>('history')
@@ -596,9 +676,7 @@ export function Workspace({ demo }: { demo: () => void }) {
                       configure(true)
                     })
                   }
-                >
-                  单位与辅助维度
-                </button>
+                />
               )}
               <button
                 onClick={() =>
@@ -651,7 +729,7 @@ export function Workspace({ demo }: { demo: () => void }) {
               <p>
                 第一步：点击“新建账套”，先选定空账套的存储目录并起名。
                 <br />
-                第二步：建好账套后，再点左侧“导入账簿”，选择客户的科目余额表、序时账和辅助账。
+                第二步：建好账套后，点“导入账簿”，选择客户的科目余额表和序时账。辅助账可稍后补导。
                 <br />
                 已有 .auditbook 账套文件可直接点击“打开账套”，接续上次的勾选记录。
               </p>
@@ -659,6 +737,17 @@ export function Workspace({ demo }: { demo: () => void }) {
                 新建账套
               </button>
               {button('打开账套', 'open')}
+            </div>
+          ) : !book.periods.length ? (
+            <div className="welcome empty-book">
+              <h1>当前账套还是空的</h1>
+              <p>
+                下一步请导入客户的科目余额表和序时账。辅助账可以一起导入，也可以稍后补导。
+              </p>
+              <button className="primary" onClick={() => setGuide(true)}>
+                导入账簿
+              </button>
+              {message && <p role="status">{message}</p>}
             </div>
           ) : stage ? (
             <Panel
@@ -1010,9 +1099,11 @@ export function Workspace({ demo }: { demo: () => void }) {
                         {message ||
                           (prefs.操作提示 === '关闭'
                             ? ''
-                            : isBalance
-                              ? '双击级次展开，双击金额查对应方向明细'
-                              : '双击凭证字号查看整张凭证，双击科目反查，Shift 追加排序')}
+                            : page === '体检'
+                              ? '双击科目编码查明细，双击凭证标识看整张凭证，有来源行号时可双击查看原表。'
+                              : isBalance
+                                ? '双击级次展开，双击金额查对应方向明细'
+                                : '双击凭证字号查看整张凭证，双击科目反查，Shift 追加排序')}
                       </small>
                     )}
                   </div>
@@ -1049,6 +1140,40 @@ export function Workspace({ demo }: { demo: () => void }) {
             cancel={() => setCreating(false)}
           />
         )}
+        {guide && (
+          <dialog
+            ref={(el) => el?.showModal()}
+            className="pop new-book"
+            aria-labelledby="guide-title"
+            onCancel={() => setGuide(false)}
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                setGuide(false)
+                run(() => pick(), '读取账表并核对…')
+              }}
+            >
+              <strong id="guide-title">导入账簿</strong>
+              <p>
+                请选择<b>同一家公司、同一本账</b>的表格。
+              </p>
+              <p>
+                按住 Ctrl 可同时选中<b>科目余额表</b>和<b>序时账</b>。
+                如果客户还给了辅助余额表或辅助明细账，也可以一起选。没给就先导前两张，以后随时可以补导。
+              </p>
+              <small>
+                支持 Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
+              </small>
+              <div>
+                <button type="button" onClick={() => setGuide(false)}>
+                  取消
+                </button>
+                <button className="primary" autoFocus>选择账簿文件</button>
+              </div>
+            </form>
+          </dialog>
+        )}
         {cards && (
           <div className="veil">
             <ImportPanel
@@ -1081,11 +1206,13 @@ export function Workspace({ demo }: { demo: () => void }) {
         )}
         {report && (
           <div className="veil">
-            <div className="dialog">
+            <div className="dialog" role="dialog" aria-label="导入完成">
               <div className="tools">
                 <strong>导入完成</strong>
                 <div className="spacer" />
                 <button
+                  className="primary"
+                  autoFocus
                   onClick={() => {
                     result(undefined)
                     navigate('体检')
@@ -1093,8 +1220,8 @@ export function Workspace({ demo }: { demo: () => void }) {
                 >
                   查看勾稽体检
                 </button>
-                <button className="primary" onClick={() => result(undefined)}>
-                  开始查账
+                <button aria-label="开始查账" onClick={() => result(undefined)}>
+                  直接开始查账
                 </button>
               </div>
               <div className="scroll">

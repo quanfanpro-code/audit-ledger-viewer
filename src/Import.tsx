@@ -22,6 +22,16 @@ export interface Card {
   sig: string
 }
 export interface Trial {
+  dimensions?: Record<
+    string,
+    {
+      name: string
+      dims: string[]
+      auto: string
+      rule: string
+      attention: boolean
+    }
+  >
   org: string
   book: string
   failed: number
@@ -52,7 +62,7 @@ export function Report({ t }: { t: Trial }) {
   return (
     <div className="trial">
       <b>
-        {t.org || '单位待确认'}　{t.book || '账簿待确认'}　
+        {t.org || '单位待确认'}　{t.book || '账簿待确认'} · {t.saved && '导入前'}
         {t.failed ? '试算差异或缺项 ' + t.failed + ' 项' : '试算未发现差异'}
       </b>
       {!!t.uncertain && (
@@ -111,7 +121,11 @@ export function ImportPanel({
   initial: Card[]
   trial?: Trial
   run: Run
-  finish: (mode: string, auto?: boolean) => Promise<void>
+  finish: (
+    mode: string,
+    auto?: boolean,
+    rules?: Record<string, string>,
+  ) => Promise<void>
   close: () => void
 }) {
   const [cards, set] = useState(initial),
@@ -119,6 +133,24 @@ export function ImportPanel({
     [index, pick] = useState(0)
   const c = cards[index]
   const [auto, setAuto] = useState<boolean>()
+  const [rules, setRules] = useState<Record<string, string>>({})
+  const dimensions = Object.entries(t?.dimensions ?? {}).sort(
+    ([, a], [, b]) => Number(b.attention) - Number(a.attention),
+  )
+  const attention = dimensions.some(([, d]) => d.attention)
+  function submit(mode: string) {
+    const changes = Object.fromEntries(
+      dimensions.flatMap(([code, d]) => {
+        const value = rules[code]
+        return value !== undefined &&
+          value !== d.rule &&
+          (!value || d.dims.includes(value))
+          ? [[code, value]]
+          : []
+      }),
+    )
+    run(() => finish(mode, auto, changes))
+  }
   useEffect(() => {
     void call<boolean>('splitOption').then(setAuto)
   }, [])
@@ -138,7 +170,7 @@ export function ImportPanel({
             checked={!!auto}
             onChange={(e) => setAuto(e.target.checked)}
           />
-          导入后后台拆分
+          导入后后台拆分对方科目
         </label>
         <small>选择工作表核对列名和样例。留空的列仍随账套保存。</small>
         <div className="spacer" />
@@ -155,14 +187,9 @@ export function ImportPanel({
         ) : (
           <>
             {overlap && (
-              <button onClick={() => run(() => finish('补新', auto))}>
-                只补新月份
-              </button>
+              <button onClick={() => submit('补新')}>只补新月份</button>
             )}
-            <button
-              className="primary"
-              onClick={() => run(() => finish('更新', auto))}
-            >
+            <button className="primary" onClick={() => submit('更新')}>
               {overlap ? '更新重叠月份并补新' : '确认导入'}
             </button>
           </>
@@ -278,8 +305,7 @@ export function ImportPanel({
             />
           </label>
           <small>
-            {c.known ? '已复用模板' : '请核对下列映射'}
-            　自定义辅助列填“维度:类别名”
+            {c.known ? '已复用模板' : '请核对原表各列的含义'}。自定义辅助列填“维度:类别名”。
           </small>
           <b className="warn">{!t && c.warning}</b>
         </div>
@@ -307,6 +333,75 @@ export function ImportPanel({
             </label>
           ))}
         </div>
+        {t &&
+          (dimensions.length ? (
+            <details className="dimensions" open={attention}>
+              <summary>
+                主往来维度核对 · {dimensions.length} 个科目
+                {!attention && '（本批未发现多维辅助核算，无需手动指定主维度）'}
+              </summary>
+              <p>
+                同一笔应收款既挂客户又挂项目，想按客户归集就选“客户”。通常保留自动判断即可。改动对本账套该科目的所有月份生效。
+              </p>
+              <div>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>科目</th>
+                      <th>本批出现的辅助维度</th>
+                      <th>自动识别</th>
+                      <th>按哪个维度归集</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {dimensions.map(([code, d]) => {
+                      const selected = rules[code]
+                      return (
+                        <tr key={code}>
+                          <td>
+                            {code}　{d.name}
+                          </td>
+                          <td>{d.dims.join('、')}</td>
+                          <td>
+                            {d.auto === '待核' ? (
+                              <span className="warn">待核</span>
+                            ) : (
+                              d.auto
+                            )}
+                          </td>
+                          <td>
+                            <select
+                              aria-label={code + ' 主往来维度'}
+                              value={
+                                selected === '' || d.dims.includes(selected)
+                                  ? selected
+                                  : d.rule
+                              }
+                              onChange={(e) =>
+                                setRules({ ...rules, [code]: e.target.value })
+                              }
+                            >
+                              <option value="">自动判断</option>
+                              {d.rule && !d.dims.includes(d.rule) && (
+                                <option value={d.rule}>
+                                  原指定：{d.rule}（本批未出现）
+                                </option>
+                              )}
+                              {d.dims.map((dim) => (
+                                <option key={dim}>{dim}</option>
+                              ))}
+                            </select>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          ) : (
+            <small>本批未发现多维辅助核算，无需手动指定主维度。</small>
+          ))}
         {t ? (
           <Report t={t} />
         ) : (
@@ -357,7 +452,9 @@ export function Templates({
       </div>
       <div className="scroll">
         <p>
-          点击模板查看对应列和受影响批次。保存后可勾选包内原表重导，替换范围以试算结果为准。
+          {data.batches.length
+            ? '点击模板查看列规则和受影响的批次。保存模板后，还要勾选账套里的原表重新导入，账里的数据才会更新。'
+            : '还没有导入记录。请先点左侧“导入账簿”，导完后可以在这里改列规则、重导原表。'}
         </p>
         <div className="sheet-tabs">
           {data.templates.map(([s, m], i) => (

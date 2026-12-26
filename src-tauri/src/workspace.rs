@@ -303,7 +303,13 @@ impl Session {
             "commit" => {
                 job.fetch_add(1, SeqCst);
                 self.analysis.stop();
-                let value = self.batch.commit(c, key)?;
+                let rules = a
+                    .get("rules")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                let value = self.batch.commit_with_rules(c, key, &rules)?;
                 if let Some(on) = a["auto"].as_bool() {
                     db::put(c, "自动拆分", if on { "1" } else { "0" })?;
                 }
@@ -508,6 +514,88 @@ fn save_snapshot(
 #[cfg(test)]
 mod stage3 {
     use super::*;
+    #[test]
+    fn 确认卡预览指定主维度并恢复自动() {
+        let path = std::env::temp_dir().join(format!(
+            "主维度-{}-{}.auditbook",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut s = Session {
+            db: Some(db::open(&path).unwrap()),
+            ..Default::default()
+        };
+        let job = AtomicU64::new(0);
+        for (p, old, rule, expected) in [
+            ("202501", "", "项目", "工程"),
+            ("202502", "项目", "", "甲方"),
+        ] {
+            let c = s.db.as_ref().unwrap();
+            let text = format!("公司,账簿,期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额,客户,项目\n甲,主,{p},2025-{}-01,记,1,1122,应收账款,销售,100,,甲方,工程\n甲,主,{p},2025-{}-01,记,1,6001,主营业务收入,销售,,100,,", &p[4..], &p[4..]);
+            s.batch = Batch::new(
+                c,
+                vec![read::Sheet {
+                    file: "序时账.csv".into(),
+                    sheet: "序时账".into(),
+                    rows: text
+                        .lines()
+                        .map(|l| l.split(',').map(String::from).collect())
+                        .collect(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            let preview = s
+                .act("preview", json!({"cards":s.batch.cards}), &job)
+                .unwrap();
+            assert_eq!(
+                preview["dimensions"],
+                json!({"1122":{
+                    "name":"应收账款","dims":["客户","项目"],"auto":"客户","rule":old,"attention":true
+                }})
+            );
+            assert!(s
+                .act(
+                    "commit",
+                    json!({"key":"补新","rules":{"1122":rule,"9999":"客户"}}),
+                    &job
+                )
+                .is_err());
+            assert_eq!(
+                db::setting(s.db.as_ref().unwrap(), "rule:1122").unwrap(),
+                old
+            );
+            s.act("commit", json!({"key":"补新","rules":{"1122":rule}}), &job)
+                .unwrap();
+            let c = s.db.as_ref().unwrap();
+            assert_eq!(db::setting(c, "rule:1122").unwrap(), rule);
+            assert_eq!(
+                audit::sets(
+                    c,
+                    "SELECT DISTINCT main,party FROM entries WHERE code='1122'"
+                )
+                .unwrap(),
+                vec![vec![expected, "甲方"]]
+            );
+        }
+    }
+
+    #[test]
+    fn 同列客户与供应商自动待核且可以明确指定() {
+        let dims = "客户:甲；供应商:乙";
+        assert_eq!(
+            importer::parse::primary("1122", "应收账款", dims, "", 2).0,
+            "待核"
+        );
+        assert_eq!(
+            importer::parse::primary("1122", "应收账款", dims, "供应商", 2).0,
+            "乙"
+        );
+    }
+
     #[test]
     fn 新建空白账套并拦截同名文件() {
         let dir = std::env::temp_dir();

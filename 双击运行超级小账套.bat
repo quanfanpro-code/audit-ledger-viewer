@@ -18,12 +18,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
     "New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null;" ^
     "if ((Test-Path -LiteralPath 'node_modules\.msvc' -PathType Container) -and (Test-Path -LiteralPath 'scripts\本机构建环境.ps1' -PathType Leaf)) {" ^
     "    . .\scripts\本机构建环境.ps1;" ^
-    "    Write-Host '正在同步本机编译工具，避免源码目录的低权限影响编译。';" ^
     "    $bin = Join-Path $env:CARGO_TARGET_DIR 'tools';" ^
-    "    foreach ($part in ((Join-Path $vc 'bin\Hostx64\x64'), (Split-Path $env:RC))) {" ^
+    "    foreach ($tool in ((Join-Path $vc 'bin\Hostx64\x64\cl.exe'), $env:RC)) {" ^
+    "        $source = Get-Item -LiteralPath $tool;" ^
+    "        $part = $source.DirectoryName;" ^
     "        $dest = Join-Path $bin (Split-Path (Split-Path $part) -Leaf);" ^
-    "        & (Join-Path $env:SystemRoot 'System32\robocopy.exe') $part $dest /E /R:1 /W:1 /NJH /NJS /NFL /NDL /NP;" ^
-    "        if ($LASTEXITCODE -ge 8) { throw '复制本机编译工具失败' };" ^
+    "        $cached = Get-Item -LiteralPath (Join-Path $dest $source.Name) -ErrorAction SilentlyContinue;" ^
+    "        if (!$cached -or $cached.Length -ne $source.Length -or $cached.LastWriteTimeUtc -ne $source.LastWriteTimeUtc) {" ^
+    "            Write-Host ('正在同步本机编译工具 ' + $source.Name);" ^
+    "            & (Join-Path $env:SystemRoot 'System32\robocopy.exe') $part $dest /E /R:1 /W:1 /NJH /NJS /NFL /NDL /NP;" ^
+    "            if ($LASTEXITCODE -ge 8) { throw '复制本机编译工具失败' }" ^
+    "        } else { Write-Host ('复用本机编译工具 ' + $source.Name) };" ^
     "        $env:PATH = $dest + ';' + $env:PATH" ^
     "    };" ^
     "    $env:RC = Join-Path $dest 'rc.exe';" ^

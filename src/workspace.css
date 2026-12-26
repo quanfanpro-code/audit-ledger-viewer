@@ -6,6 +6,24 @@
 }
 .real nav button {
   padding-left: 17px;
+  height: auto;
+  min-height: 34px;
+}
+.nav-help {
+  position: fixed;
+  z-index: 5;
+  width: min(350px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  padding: 14px 16px;
+  border: 1px solid #d5e1f0;
+  border-radius: 9px;
+  box-shadow: 0 6px 24px #18385c24;
+  background: white;
+  color: #25415f;
+  font-size: max(14px, 1em);
+  line-height: 1.7;
+  pointer-events: none;
+  overflow-wrap: anywhere;
 }
 .real .group {
   font-size: 12px;
@@ -118,6 +136,41 @@
   height: 40px;
   margin-right: 12px;
   padding: 0 24px;
+}
+.empty-book {
+  max-width: 85%;
+  margin: auto;
+  overflow: auto;
+}
+.empty-book p {
+  overflow-wrap: anywhere;
+}
+.dimensions {
+  border: 1px solid #dbe5f2;
+  border-radius: 6px;
+  margin: 8px 0;
+}
+.dimensions summary {
+  display: list-item;
+  background: #eef5ff;
+  color: #214c81;
+  font-weight: 600;
+}
+.dimensions p {
+  margin: 8px 12px;
+  line-height: 1.6;
+}
+.dimensions > div {
+  max-height: 25vh;
+  overflow: auto;
+}
+.dimensions :is(td, th) {
+  text-align: left;
+  overflow-wrap: anywhere;
+  padding: 4px 12px;
+}
+.dimensions select {
+  max-width: 240px;
 }
 .veil {
   position: fixed;
