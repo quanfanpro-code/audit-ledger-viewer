@@ -37,7 +37,27 @@ struct Session {
     copy: Option<Selection>,
 }
 fn dialog() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter("审计账套", &["auditbook"])
+    rfd::FileDialog::new().add_filter("超级小账套文件", &["auditbook"])
+}
+fn new_book_path(dir: &str, name: &str) -> Result<PathBuf> {
+    ensure!(!dir.trim().is_empty(), "请选择账套存储目录");
+    let dir = PathBuf::from(dir);
+    ensure!(dir.is_dir(), "账套存储目录不存在，请重新选择文件夹");
+    let name = name.trim();
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("auditbook") => stem,
+        _ => name,
+    };
+    ensure!(!stem.is_empty(), "请输入账套名称");
+    ensure!(
+        !stem.ends_with([' ', '.']),
+        "账套名称不能以空格或句点结尾"
+    );
+    ensure!(
+        !stem.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c)),
+        r#"账套名称不能包含 \ / : * ? " < > | 或控制字符"#
+    );
+    Ok(dir.join(format!("{stem}.auditbook")))
 }
 fn rects(a: &Value) -> Result<Vec<Rect>> {
     Ok(serde_json::from_value(a["rects"].clone())?)
@@ -87,10 +107,22 @@ impl Session {
         let index = a["index"].as_u64().unwrap_or(0) as usize;
         let id = a["id"].as_i64().unwrap_or_default();
         let key = a["key"].as_str().unwrap_or_default();
+        if op == "pickDir" {
+            return Ok(json!(rfd::FileDialog::new()
+                .set_title("请选择新账套的存储目录")
+                .pick_folder()));
+        }
         if matches!(op, "open" | "new" | "close" | "startup") {
             let path = match op {
-                "open" => dialog().pick_file(),
-                "new" => dialog().set_file_name("新建账套.auditbook").save_file(),
+                "open" => dialog().set_title("打开已有账套（.auditbook）").pick_file(),
+                "new" if a.get("dir").is_some() || a.get("name").is_some() => Some(new_book_path(
+                    a["dir"].as_str().unwrap_or_default(),
+                    a["name"].as_str().unwrap_or_default(),
+                )?),
+                "new" => dialog()
+                    .set_title("新建账套：请选择账套存储目录并命名（非导入客户Excel）")
+                    .set_file_name("新建账套.auditbook")
+                    .save_file(),
                 "startup" => std::env::args_os().nth(1).map(PathBuf::from).filter(|p| {
                     p.is_file()
                         && p.extension()
@@ -102,14 +134,14 @@ impl Session {
                 return self.summary();
             }
             let db = if let Some(p) = &path {
-                ensure!(
-                    if op == "new" {
-                        !p.exists()
-                    } else {
-                        p.is_file()
-                    },
-                    "文件不存在或名称已使用"
-                );
+                if op == "new" {
+                    ensure!(
+                        !p.try_exists()?,
+                        "该目录下已存在同名账套，请换一个账套名称"
+                    );
+                } else {
+                    ensure!(p.is_file(), "账套文件不存在，请重新选择");
+                }
                 Some(db::open(p).map_err(anyhow::Error::msg)?)
             } else {
                 None
@@ -217,6 +249,7 @@ impl Session {
                 let mut old = vec![];
                 if op == "pick" {
                     let Some(paths) = rfd::FileDialog::new()
+                        .set_title("选择要导入的客户账簿（科目余额表/序时账/辅助账）")
                         .add_filter("账表", &["xlsx", "xlsm", "xlsb", "xls", "csv"])
                         .pick_files()
                     else {
@@ -475,6 +508,51 @@ fn save_snapshot(
 #[cfg(test)]
 mod stage3 {
     use super::*;
+    #[test]
+    fn 新建空白账套并拦截同名文件() {
+        let dir = std::env::temp_dir();
+        let name = format!("新建测试-{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let path = dir.join(format!("{name}.auditbook"));
+        let mut session = Session::default();
+        let job = AtomicU64::new(0);
+        let args = json!({"dir":dir, "name":name});
+        let book = session.act("new", args.clone(), &job).unwrap();
+        assert_eq!(book["path"], json!(path));
+        assert!(path.is_file() && session.db.is_some());
+        assert_eq!(
+            session.act("new", args, &job).unwrap_err().to_string(),
+            "该目录下已存在同名账套，请换一个账套名称"
+        );
+    }
+
+    #[test]
+    fn 账套名称自动补齐或统一后缀() {
+        for name in ["明川", " 明川.AuDiTbOoK ", "明川.auditbook"] {
+            assert_eq!(
+                new_book_path("tests", name).unwrap(),
+                PathBuf::from("tests").join("明川.auditbook")
+            );
+        }
+    }
+
+    #[test]
+    fn 拦截非法账套名称() {
+        for name in [" ", ".auditbook", ".", "..", "账.", "账 .auditbook", "账..auditbook"] {
+            assert!(new_book_path("tests", name).is_err(), "{name}");
+        }
+        for c in "\\/:*?\"<>|\x00\n\x7f".chars() {
+            assert!(new_book_path("tests", &format!("甲{c}乙")).is_err());
+        }
+    }
+
+    #[test]
+    fn 拦截空目录路径及不存在的目录和普通文件() {
+        for dir in ["", "  ", "Cargo.toml", "Cargo.toml/不存在"] {
+            assert!(new_book_path(dir, "明川").is_err());
+        }
+    }
+
     #[test]
     fn 勾选导入自动拆分并中途取消() {
         let path = PathBuf::from(format!(

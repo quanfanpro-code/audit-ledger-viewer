@@ -242,6 +242,42 @@ summary {
 .pop button {
   margin: 4px;
 }
+.new-book {
+  width: 540px;
+  color: inherit;
+  border: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.new-book::backdrop {
+  background: #152e4866;
+}
+.new-book form {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.new-book strong {
+  font-size: 19px;
+}
+.new-book p,
+.new-book small {
+  margin: 0 0 6px;
+  color: #53647a;
+}
+.new-book form > div {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.new-book input {
+  min-width: 0;
+  flex: 1;
+}
+.new-book button {
+  margin: 0;
+}
 .busy,
 .error {
   position: fixed;

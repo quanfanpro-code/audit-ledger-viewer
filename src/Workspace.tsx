@@ -114,8 +114,90 @@ const menu = [
   ['已勾选清单', '分录清单', '凭证清单'],
   ['复核', '体检'],
 ]
+function NewBook({
+  create,
+  cancel,
+}: {
+  create: (dir: string, name: string) => Promise<void>
+  cancel: () => void
+}) {
+  const [dir, setDir] = useState('')
+  const [name, setName] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const stem = name.trim().replace(/\.auditbook$/i, '')
+  const preview = dir && stem && dir.replace(/\\$/, '') + '\\' + stem + '.auditbook'
+
+  async function submit() {
+    if (!dir) return setError('请选择账套存储目录')
+    if (!stem) return setError('请输入账套名称')
+    if (/[ .]$/.test(stem)) return setError('账套名称不能以空格或句点结尾')
+    if (/[\\/:*?"<>|\p{Cc}]/u.test(stem))
+      return setError('账套名称不能包含 \\ / : * ? " < > | 或控制字符')
+    await create(dir, name)
+  }
+  async function pickDir() {
+    const folder = await call<string | null>('pickDir')
+    if (folder) setDir(folder)
+  }
+  async function run(action: () => Promise<void>) {
+    setBusy(true)
+    setError('')
+    try {
+      await action()
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <dialog
+      ref={(el) => el?.showModal()}
+      className="pop new-book"
+      aria-labelledby="new-title"
+      onCancel={(e) => (busy ? e.preventDefault() : cancel())}
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          void run(submit)
+        }}
+      >
+        <strong id="new-title">新建账套</strong>
+        <p>这一步只用来选定空白账套文件（.auditbook）存在哪里、叫什么名字；建好后再导入客户的科目余额表和序时账。</p>
+        <label htmlFor="book-dir">1. 账套存储目录</label>
+        <div>
+          <input id="book-dir" readOnly value={dir} title={dir} placeholder="请选择文件夹" />
+          <button type="button" disabled={busy} onClick={() => run(pickDir)}>
+            选择文件夹
+          </button>
+        </div>
+        <label htmlFor="book-name">2. 账套名称</label>
+        <input
+          id="book-name"
+          value={name}
+          disabled={busy}
+          placeholder="例如：明川商贸2025年账套"
+          onChange={(e) => {
+            setName(e.target.value)
+            setError('')
+          }}
+        />
+        <small>{preview ? '将保存到 ' + preview : '自动补上 .auditbook 后缀'}</small>
+        {error && <span role="alert" className="warn">{error}</span>}
+        <div>
+          <button type="button" disabled={busy} onClick={cancel}>取消</button>
+          <button className="primary" disabled={busy}>确定新建</button>
+        </div>
+      </form>
+    </dialog>
+  )
+}
+
 export function Workspace({ demo }: { demo: () => void }) {
   const [small, collapse] = useState(false)
+  const [creating, setCreating] = useState(false)
   const { prefs, dialog, show } = useSettings()
   const fmt = (x?: number | null) => (x == null ? '—' : amountText(x, prefs))
   const [override, adjust] = useState<boolean>()
@@ -207,8 +289,8 @@ export function Workspace({ demo }: { demo: () => void }) {
       go(last)
     }
   }
-  async function manage(op: string) {
-    const b = await call<Book | null>(op)
+  async function manage(op: string, args?: object) {
+    const b = await call<Book | null>(op, args)
     if (!b && op !== 'close') return
     clearTimeout(timer.current)
     ticket.current++
@@ -226,6 +308,11 @@ export function Workspace({ demo }: { demo: () => void }) {
     setView(fresh(blank))
     selection.current = []
     if (b) await load(fresh(blank))
+    if (op === 'new') {
+      setCreating(false)
+      collapse(false)
+      msg('已新建空白账套，下一步请点击左侧‘导入账簿’选择科目余额表、序时账或辅助账。')
+    }
   }
   useEffect(() => {
     run(() => manage('startup'))
@@ -535,7 +622,7 @@ export function Workspace({ demo }: { demo: () => void }) {
                   {book.org || book.path.split('\\').at(-1)}　{book.book}
                 </strong>
                 <div className="spacer" />
-                {button('新建', 'new')}
+                <button onClick={() => setCreating(true)}>新建</button>
                 {button('切换账套', 'open')}
                 <button
                   onClick={() =>
@@ -562,14 +649,13 @@ export function Workspace({ demo }: { demo: () => void }) {
               <div className="eyebrow">单体账套　/　离线复核</div>
               <h1>打开账套，开始查账</h1>
               <p>
-                首次使用请新建账套，再选择科目余额表、序时账和辅助账。
+                第一步：点击“新建账套”，先选定空账套的存储目录并起名。
                 <br />
-                已有 .auditbook 文件可直接打开，接续上次的勾选记录。
+                第二步：建好账套后，再点左侧“导入账簿”，选择客户的科目余额表、序时账和辅助账。
+                <br />
+                已有 .auditbook 账套文件可直接点击“打开账套”，接续上次的勾选记录。
               </p>
-              <button
-                className="primary"
-                onClick={() => run(() => manage('new'))}
-              >
+              <button className="primary" onClick={() => setCreating(true)}>
                 新建账套
               </button>
               {button('打开账套', 'open')}
@@ -957,6 +1043,12 @@ export function Workspace({ demo }: { demo: () => void }) {
             </>
           )}
         </main>
+        {creating && (
+          <NewBook
+            create={(dir, name) => manage('new', { dir, name })}
+            cancel={() => setCreating(false)}
+          />
+        )}
         {cards && (
           <div className="veil">
             <ImportPanel
