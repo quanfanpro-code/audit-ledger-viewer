@@ -639,7 +639,11 @@ pub fn stage(
             ) in parsed
             {
                 if let Some(totals) = probe.as_deref_mut() {
-                    let target = if k == "H" { &mut auxiliary } else { totals };
+                    let target = if k == "H" && !ds.is_empty() {
+                        &mut auxiliary
+                    } else {
+                        totals
+                    };
                     super::matching::add(target, code, dr.unwrap_or(0), cr.unwrap_or(0));
                     continue;
                 }
@@ -683,7 +687,16 @@ pub fn stage(
     // 配期时同码科目行已包含辅助明细，只有缺少科目行才用明细合计，不能覆盖明确的零。
     if let Some(totals) = probe {
         for (code, amount) in auxiliary {
-            totals.entry(code).or_insert(amount);
+            // 独立辅助表里空维度的行也可能是真实发生。未核平时照原表相加。
+            if card.kind == "H" {
+                let subtotal = totals.entry(code).or_default();
+                if *subtotal != amount {
+                    subtotal.0 += amount.0;
+                    subtotal.1 += amount.1;
+                }
+            } else {
+                totals.entry(code).or_insert(amount);
+            }
         }
     }
     ensure!(count > 0, "没有可导入的有效行，请核对工作表、期间和表头");

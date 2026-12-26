@@ -133,6 +133,21 @@ pub fn clear(c: &Connection) -> Result<()> {
     c.execute_batch("DROP TABLE IF EXISTS temp.stage;DROP TABLE IF EXISTS temp.excluded;DROP TABLE IF EXISTS temp.trial;DROP TABLE IF EXISTS temp.scope;DROP TABLE IF EXISTS temp.revised;")?;
     Ok(())
 }
+// 行数按原表保留，合计只取末级科目，独立辅助表排除已由明细核平的合计行。
+fn preview_amounts(table: &str) -> String {
+    let subtotal = db::balance::aux_subtotal(table);
+    let eligible = format!(
+        "NOT {subtotal} AND NOT (h.k='B' AND EXISTS(
+        SELECT 1 FROM {table} d WHERE d.k='B' AND d.p=h.p AND d.rawp=h.rawp
+        AND d.code>h.code AND d.code<h.code||char(1114111)))"
+    );
+    ["dr", "cr", "closing"]
+        .map(|col| {
+            format!("printf('%.4f',coalesce(sum(h.{col}) FILTER (WHERE {eligible}),0)/10000.0)")
+        })
+        .join(",")
+}
+
 impl Batch {
     fn revision(c: &Connection) -> Result<i64> {
         Ok(c.query_row("SELECT coalesce(max(id),0) FROM history", [], |r| r.get(0))?)
@@ -307,7 +322,7 @@ impl Batch {
         for r in &periods {
             audit::run(&tx, true, r[0].parse().ok().context("账表期间无效")?)?;
         }
-        let overlap=sets(&tx,"SELECT s.k,s.rawp,count(*),printf('%.4f',coalesce(sum(dr),0)/10000.0),printf('%.4f',coalesce(sum(cr),0)/10000.0),printf('%.4f',coalesce(sum(closing),0)/10000.0) FROM scope s JOIN entries e ON e.k=s.k AND e.rawp=s.rawp GROUP BY s.k,s.rawp")?;
+        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{} FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp GROUP BY s.k,s.rawp",preview_amounts("entries")))?;
         let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.rawp,e.rawp FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp WHERE s.firstp<s.p AND s.p%100<=12 AND s.k IN ('B','H')")?;
         let changes = if overlap.is_empty() {
             vec![]
@@ -320,7 +335,13 @@ impl Batch {
             ), delta AS (SELECT k,rawp,value,sum(n) AS d FROM versions GROUP BY k,rawp,value)
             SELECT k,rawp,sum(max(d,0)),sum(max(-d,0)) FROM delta GROUP BY k,rawp"))?
         };
-        let totals=sets(&tx,"SELECT k,rawp,count(*),printf('%.4f',coalesce(sum(dr),0)/10000.0),printf('%.4f',coalesce(sum(cr),0)/10000.0),printf('%.4f',coalesce(sum(closing),0)/10000.0),-src FROM stage GROUP BY k,rawp,src ORDER BY p")?;
+        let totals = sets(
+            &tx,
+            &format!(
+                "SELECT k,rawp,count(*),{},-src FROM stage h GROUP BY k,rawp,src ORDER BY p",
+                preview_amounts("stage")
+            ),
+        )?;
         let issues = sets(
             &tx,
             "SELECT rawp,item,result,code,v,-src,line FROM trial ORDER BY result='相符',p LIMIT 150",

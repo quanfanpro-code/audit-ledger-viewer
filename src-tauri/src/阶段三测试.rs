@@ -366,3 +366,269 @@ fn 导出06_文本精度红字日期() {
         1
     );
 }
+
+#[test]
+fn 防重_客户汇总与项目明细不叠加() {
+    let mut c = fresh();
+    let b = sheet("科目余额表", "期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,,0,100,20,80\n202601,1122,应收账款,甲,0,100,0,100\n202601,1122,应收账款,乙,0,0,20,-20\n202601,6001,主营业务收入,,0,0,80,-80");
+    let j = sheet("序时账", "日期,凭证号,科目编码,科目名称,客户,项目,借方,贷方\n20260101,1,1122,应收账款,甲,东,60,\n20260101,1,1122,应收账款,甲,西,40,\n20260101,1,1122,应收账款,乙,东,,20\n20260101,1,6001,主营业务收入,,,,80");
+    save(&mut c, vec![b, j]);
+    for estimate in ["", "1"] {
+        db::put(&c, db::balance::OPTION, estimate).unwrap();
+        let t = query(&c, &q("辅助余额")).unwrap();
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(
+            t.rows
+                .iter()
+                .map(|r| reports::val(&r[6]).unwrap())
+                .sum::<i64>(),
+            1000000
+        );
+        assert_eq!(
+            query(
+                &c,
+                &Query {
+                    aux: "西".into(),
+                    ..q("辅助明细")
+                }
+            )
+            .unwrap()
+            .dr,
+            400000
+        );
+        let a = json!({"from":202601,"to":202601,"reclass":true,"readOnly":true,"kind":7,"rank":"借方发生"});
+        let r = reports::run(&mut c, &a).unwrap();
+        let bs = r["balance"].as_array().unwrap();
+        for (item, expected) in [("应收账款", "100.00"), ("预收账款", "20.00")] {
+            assert_eq!(bs.iter().find(|x| x[0] == item).unwrap()[2], expected);
+        }
+        let s = Suite::build(&mut c, &a).unwrap();
+        let t = &s.sheets[0];
+        assert_eq!(s.graph.0[t.rows[0][0]].value, Some(100.));
+        assert_eq!(s.graph.0[t.rows[0][5]].value, Some(100.));
+        let m =
+            crate::monthly::read(&c, &json!({"from":202601,"to":202601,"aux":"客户:甲"})).unwrap();
+        assert_eq!(m.as_array().unwrap().len(), 1);
+        assert_eq!(m[0][6], "100.00");
+        let by_project =
+            crate::monthly::read(&c, &json!({"from":202601,"to":202601,"aux":"项目:西"})).unwrap();
+        assert_eq!(by_project[0][6], "40.00");
+    }
+}
+
+#[test]
+fn 防重_同凭证多行未逐行关联不重复取数() {
+    let mut c = fresh();
+    let header = "日期,凭证号,科目编码,科目名称,客户,借方,贷方";
+    let j=sheet("序时账",&format!("{header}\n20260101,1,1122,应收账款,甲,60,\n20260101,1,1122,应收账款,乙,40,\n20260101,1,6001,主营业务收入,,,100"));
+    let a = sheet(
+        "辅助明细",
+        &format!("{header}\n20260101,1,1122,应收账款,甲,60,\n20260101,1,1122,应收账款,乙,40,"),
+    );
+    save(&mut c, vec![j, a]);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='A' AND link IS NULL"
+        ),
+        2
+    );
+    assert_eq!(query(&c, &q("辅助明细")).unwrap().dr, 1000000);
+    assert_eq!(
+        query(&c, &q("辅助余额"))
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| reports::val(&r[6]).unwrap())
+            .sum::<i64>(),
+        1000000
+    );
+}
+
+#[test]
+fn 防重_独立辅助余额同表含合计行() {
+    let mut c = fresh();
+    let b=sheet("辅助余额表","期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,,0,100,0,100\n202601,1122,应收账款,甲,0,60,0,60\n202601,1122,应收账款,乙,0,40,0,40");
+    let summary=sheet("科目余额表","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,0,100,0,100");
+    let batch = preview(&mut c, vec![b, summary]);
+    let totals = batch.summary["totals"].as_array().unwrap();
+    assert_eq!(totals.iter().find(|v| v[0] == "H").unwrap()[3], "100.0000");
+    batch.commit(&mut c, "更新").unwrap();
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM issues WHERE item='辅助余额核对' AND result='相符'"
+        ),
+        1
+    );
+    let t = query(&c, &q("辅助余额")).unwrap();
+    assert_eq!(
+        t.rows
+            .iter()
+            .map(|r| reports::val(&r[6]).unwrap())
+            .sum::<i64>(),
+        1000000
+    );
+}
+
+#[test]
+fn 防重_辅助余额比凭证更细时不能再加凭证汇总() {
+    let mut c = fresh();
+    save(&mut c,vec![
+        sheet("辅助余额","期间,科目编码,科目名称,客户,项目,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,甲,东,0,60,0,60\n202601,1122,应收账款,甲,西,0,40,0,40"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,客户,借方,贷方\n20260101,1,1122,应收账款,甲,100,\n20260101,1,6001,主营业务收入,,,100")
+    ]);
+    for estimate in ["", "1"] {
+        db::put(&c, db::balance::OPTION, estimate).unwrap();
+        let t = query(&c, &q("辅助余额")).unwrap();
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(
+            t.rows
+                .iter()
+                .map(|r| reports::val(&r[6]).unwrap())
+                .sum::<i64>(),
+            1000000
+        );
+        assert_eq!(
+            t.rows
+                .iter()
+                .map(|r| reports::signed(r, 8).unwrap().unwrap())
+                .sum::<i64>(),
+            1000000
+        );
+    }
+}
+
+#[test]
+fn 防重_不能因同额误并不同客户或吞掉未列户() {
+    let mut c = fresh();
+    save(&mut c,vec![
+        sheet("辅助余额","期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,甲,0,60,0,60"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,客户,项目,借方,贷方\n20260101,1,1122,应收账款,甲乙,东,60,\n20260101,1,6001,主营业务收入,,,,60")
+    ]);
+    let t = query(&c, &q("辅助余额")).unwrap();
+    assert_eq!(t.rows.len(), 2);
+    assert!(t
+        .rows
+        .iter()
+        .any(|r| r[3].contains("甲乙") && r[6] == "60.00"));
+}
+
+#[test]
+fn 防重_部分辅助明细不能重复加到未关联的主账上() {
+    let mut c = fresh();
+    let header = "日期,凭证号,科目编码,科目名称,客户,借方,贷方";
+    save(&mut c,vec![
+       sheet("序时账",&format!("{header}\n20260101,1,1122,应收账款,甲,60,\n20260101,1,1122,应收账款,乙,40,\n20260101,1,6001,主营业务收入,,,100")),
+       sheet("辅助明细",&format!("{header}\n20260101,1,1122,应收账款,甲,60,"))
+    ]);
+    assert_eq!(query(&c, &q("辅助明细")).unwrap().dr, 1000000);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM entries WHERE k='A'"), 1);
+}
+
+#[test]
+fn 防重_财务报表和十类分析同源不叠加() {
+    let mut c = fresh();
+    let main="期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,1002,银行存款,200,0,50,150\n202601,1122,应收账款,0,100,0,100\n202601,4001,实收资本,-200,0,0,-200\n202601,6001,主营业务收入,0,0,100,-100\n202601,6401,主营业务成本,0,40,0,40\n202601,6602,管理费用,0,10,0,10";
+    let aux="期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额,客户\n202601,1122,应收账款,0,100,0,100,甲\n202601,6001,主营业务收入,0,0,100,-100,甲\n202601,6401,主营业务成本,0,40,0,40,甲\n202601,6602,管理费用,0,10,0,10,甲";
+    let journal="日期,凭证号,科目编码,科目名称,客户,项目,借方,贷方\n20260101,1,1122,应收账款,甲,东,100,\n20260101,1,6001,主营业务收入,甲,东,,100\n20260101,2,6401,主营业务成本,甲,东,40,\n20260101,2,6602,管理费用,甲,东,10,\n20260101,2,1002,银行存款,,,,50";
+    save(
+        &mut c,
+        vec![
+            sheet("科目余额", main),
+            sheet("辅助余额", aux),
+            sheet("序时账", journal),
+        ],
+    );
+    let a = json!({"from":202601,"to":202601,"batch":true,"rank":"借方发生","readOnly":true});
+    let r = reports::run(&mut c, &a).unwrap();
+    for (key, name, expected) in [
+        ("balance", "资产合计", "250.00"),
+        ("income", "营业收入", "100.00"),
+        ("income", "净利润", "50.00"),
+    ] {
+        let item = r[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x[0] == name)
+            .unwrap();
+        assert_eq!(item.as_array().unwrap().last().unwrap(), expected);
+    }
+    let s = Suite::build(&mut c, &a).unwrap();
+    let checks = [
+        ("资产合计", 250.),
+        ("毛利", 60.),
+        ("期间费用合计", 10.),
+        ("销售净利率", 0.5),
+        ("资产合计", 250.),
+        ("应收账款周转率", 2.),
+        ("净利润", 50.),
+        ("甲", 100.),
+        ("营业收入", 100.),
+        ("净资产收益率", 50. / 225.),
+    ];
+    for (i, (key, expected)) in checks.into_iter().enumerate() {
+        let t = &s.sheets[i];
+        let row = t
+            .names
+            .iter()
+            .position(|x| x.starts_with(key) || i == 7 && x.contains(key))
+            .unwrap_or_else(|| panic!("{} 缺少 {key}", t.title));
+        let n = s.graph.0[t.rows[row][0]].value.unwrap();
+        assert!((n - expected).abs() < 1e-8, "{} {key} {n}", t.title);
+    }
+}
+
+#[test]
+fn 防重_新旧导入预览只汇总末级而保留原行数() {
+    let mut c = fresh();
+    let sample = || {
+        sheet("科目余额表","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,0,100,0,100\n202601,112201,应收甲,0,60,0,60\n202601,112202,应收乙,0,40,0,40")
+    };
+    save(&mut c, vec![sample()]);
+    let b = preview(&mut c, vec![sample()]);
+    for key in ["totals", "overlap"] {
+        let row = &b.summary[key][0];
+        assert_eq!(row[2], "3");
+        assert_eq!(row[3], "100.0000");
+        assert_eq!(row[5], "100.0000");
+    }
+}
+
+#[test]
+fn 防重_累计辅助表不能冲掉单月凭证() {
+    let mut c = fresh();
+    let mut b=Batch::new(&c,vec![
+        sheet("辅助余额","期间,科目编码,科目名称,客户,项目,期初余额,累计借方,累计贷方,期末余额\n202602,1122,应收账款,甲,东,0,60,0,60\n202602,1122,应收账款,甲,西,0,40,0,40"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,客户,借方,贷方\n20260101,1,1122,应收账款,甲,60,\n20260101,1,6001,主营业务收入,,,60\n20260201,2,1122,应收账款,甲,40,\n20260201,2,6001,主营业务收入,,,40")
+    ]).unwrap();
+    b.cards[0].cumulative = true;
+    b.preview(&mut c).unwrap();
+    b.commit(&mut c, "更新").unwrap();
+    for mode in ["", "1"] {
+        db::put(&c, db::balance::OPTION, mode).unwrap();
+        for (from, want) in [(202602, 400000), (202601, 1000000)] {
+            let t = query(
+                &c,
+                &Query {
+                    from,
+                    to: 202602,
+                    ..q("辅助余额")
+                },
+            )
+            .unwrap();
+            let amount = t
+                .rows
+                .iter()
+                .map(|r| reports::val(&r[6]).unwrap())
+                .sum::<i64>();
+            let end = t
+                .rows
+                .iter()
+                .filter_map(|r| reports::signed(r, 8).unwrap())
+                .sum::<i64>();
+            assert_eq!((amount, end), (want, 1000000));
+        }
+    }
+}

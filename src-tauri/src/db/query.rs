@@ -273,7 +273,11 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     }
     let is_aux = q.page == "辅助明细";
     let detail = is_aux || q.page == "明细";
-    rules.push(if is_aux{"(k='A' OR k='J' AND dims!='' AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.link=entries.id))"}else{"k='J'"}.into());
+    rules.push(if is_aux {
+        balance::aux_flows(c)?
+    } else {
+        "k='J'".into()
+    });
     if !q.code.is_empty() {
         let prefix = format!("code>{0} AND code<{0}||char(1114111)", quote(&q.code));
         if !is_aux

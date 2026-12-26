@@ -30,6 +30,8 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
         let q = Query {
             from: p,
             to: p,
+            page: "月间".into(),
+            aux: aux.into(),
             level: usize::MAX,
             full: true,
             ..Default::default()
@@ -47,7 +49,6 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
             }
             if codes.is_empty() && aux.is_empty() && r[2] != "1"
                 || !codes.is_empty() && !codes.iter().any(|&v| v == r[0] || r[1].ends_with(v))
-                || !aux.is_empty() && !aux.split([',', '，']).any(|x| r[3].contains(x))
             {
                 continue;
             }
