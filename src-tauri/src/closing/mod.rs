@@ -1,0 +1,370 @@
+use crate::{
+    counterpart::{lines, Line, RULES},
+    db::audit::sets,
+    importer::parse::amount,
+};
+use anyhow::{ensure, Context, Result};
+use regex::Regex;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+pub fn clean(name: &str) -> &str {
+    static PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d+(?:[.-]\d+)*[\s.、:：_／/\\—－-]*").unwrap());
+    let n = PREFIX.replace(name.trim(), "");
+    let s = &name.trim()[name.trim().len() - n.len()..];
+    if let Some(rest) = s.strip_prefix("利润分配") {
+        if rest.trim_matches([
+            ' ', '/', '—', '-', '_', '（', '）', '(', ')', '.', '：', ':', '－', '\\', '、',
+        ]) == "未分配利润"
+        {
+            return "未分配利润";
+        }
+    }
+    s
+}
+pub fn root(s: &str) -> &str {
+    clean(s)
+        .split(['—', '/', '-', '_', '\\', '（', '('])
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+pub fn equity(s: &str) -> bool {
+    matches!(
+        clean(s),
+        "本年利润"
+            | "未分配利润"
+            | "利润分配"
+            | "本年收益"
+            | "收益分配"
+            | "未分配收益"
+            | "限定性净资产"
+            | "非限定性净资产"
+    )
+}
+fn enterprise_income(n: &str) -> bool {
+    static EXTRA: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+        crate::reports::VERSIONS
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|t| !matches!(t[2].as_str(), Some("农集" | "民非")))
+            .flat_map(|t| t[6].as_str().unwrap().split_whitespace())
+            .collect()
+    });
+    RULES.income.contains(n) || EXTRA.contains(n)
+}
+pub fn income(s: &str) -> bool {
+    let n = root(s);
+    enterprise_income(n)||"经营收入 发包及上交收入 补助收入 其他收入 经营支出 公益支出 其他支出 捐赠收入 会费收入 提供服务收入 政府补助收入 商品销售收入 业务活动成本 筹资费用 其他费用".split_whitespace().any(|x|x==n)
+}
+fn compatible(a: &str, b: &str) -> bool {
+    let n = root(b);
+    match clean(a) {
+        "本年收益" | "收益分配" | "未分配收益" => crate::reports::VERSIONS
+            ["农村集体经济组织"][6]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .any(|x| x == n),
+        "限定性净资产" | "非限定性净资产" => {
+            crate::reports::VERSIONS["民非·2026新制度"][6]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .any(|x| x == n)
+                && (!b.contains("限定性") || a.contains("非限定性") == b.contains("非限定性"))
+        }
+        _ => enterprise_income(n),
+    }
+}
+pub fn detect(r: &[Line], ms: u64) -> Vec<(i64, &'static str)> {
+    let until = Instant::now()
+        .checked_add(Duration::from_millis(ms))
+        .unwrap_or_else(Instant::now);
+    let mut out = vec![(0, "普通业务"); r.len()];
+    let mut eq = vec![];
+    let mut pl = vec![];
+    for (i, x) in r.iter().enumerate() {
+        if equity(&x.name) {
+            eq.push(i);
+            out[i] = (0, "权益变动待核")
+        } else if income(&x.name) {
+            pl.push(i);
+            out[i] = (0, "损益待核")
+        }
+    }
+    if eq.is_empty() {
+        return vec![(0, "普通业务"); r.len()];
+    }
+    let mut groups = vec![];
+    let mut seen = BTreeSet::new();
+    for &i in &eq {
+        if Instant::now() >= until {
+            break;
+        }
+        if !r[i].memo.is_empty() && seen.insert(&r[i].memo) {
+            groups.push(Some(&r[i].memo))
+        }
+    }
+    // 同张凭证可先结转损益，再将剩余两条权益行作年度转账。
+    groups.extend([None, None]);
+    for memo in groups {
+        if Instant::now() >= until {
+            break;
+        }
+        let free = |i: &&usize| {
+            out[**i].1.contains("待核") && memo.is_none_or(|m| m == &r[**i].memo) && r[**i].valid()
+        };
+        let es: Vec<_> = eq.iter().filter(free).copied().collect();
+        let mut ps: Vec<_> = pl.iter().filter(free).copied().collect();
+        if es.is_empty() {
+            continue;
+        }
+        let sum = |v: &[usize]| v.iter().map(|&i| r[i].net() as i128).sum::<i128>();
+        if es.len() == 2 && sum(&es) == 0 && ps.is_empty() {
+            let pair = es.iter().map(|&i| clean(&r[i].name)).collect::<Vec<_>>();
+            let why = if pair.contains(&"非限定性净资产") && pair.contains(&"限定性净资产")
+            {
+                "净资产转换"
+            } else if pair.contains(&"本年利润")
+                && pair.iter().any(|n| matches!(*n, "利润分配" | "未分配利润"))
+                || pair.contains(&"本年收益")
+                    && pair.iter().any(|n| matches!(*n, "收益分配" | "未分配收益"))
+            {
+                "年度权益转账"
+            } else {
+                continue;
+            };
+            for i in es {
+                out[i] = (0, why)
+            }
+            continue;
+        }
+        // 先锁定能独立配平的权益与损益，不能用费用互抵推断整组结转。
+        let mut unrelated = BTreeSet::new();
+        for x in r
+            .iter()
+            .filter(|x| !equity(&x.name) && !income(&x.name) && x.valid())
+        {
+            if Instant::now() >= until {
+                break;
+            }
+            let hits = ps
+                .iter()
+                .filter(|&&i| {
+                    r[i].net() == -x.net()
+                        && (r[i].memo == x.memo || r[i].memo.is_empty() || x.memo.is_empty())
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            if hits.len() == 1 {
+                unrelated.insert(hits[0]);
+            } else if x.cr > 0 && matches!(root(&x.name), "银行存款" | "库存现金") {
+                let expenses = hits
+                    .into_iter()
+                    .filter(|&i| r[i].dr > 0 && root(&r[i].name).ends_with("费用"))
+                    .collect::<Vec<_>>();
+                if expenses.len() == 1 {
+                    unrelated.insert(expenses[0]);
+                }
+            }
+        }
+        ps.retain(|i| !unrelated.contains(i));
+        if es.len() > 1 && !ps.is_empty() {
+            let mut sides = vec![];
+            for dr in [true, false] {
+                let e = es
+                    .iter()
+                    .copied()
+                    .filter(|&i| (r[i].dr != 0) == dr)
+                    .collect::<Vec<_>>();
+                let d = ps
+                    .iter()
+                    .copied()
+                    .filter(|&i| (r[i].dr != 0) != dr)
+                    .collect::<Vec<_>>();
+                if !e.is_empty()
+                    && !d.is_empty()
+                    && sum(&e) + sum(&d) == 0
+                    && d.iter().all(|&i| compatible(&r[e[0]].name, &r[i].name))
+                    && e.iter().all(|&i| clean(&r[e[0]].name) == clean(&r[i].name))
+                {
+                    sides.extend(e);
+                    sides.extend(d)
+                }
+            }
+            if sides.len() == es.len() + ps.len() {
+                for i in sides {
+                    out[i] = (r[i].net(), "双向损益结转核对")
+                }
+                continue;
+            }
+        }
+        for &i in &es {
+            if Instant::now() >= until {
+                break;
+            }
+            let hits: Vec<_> = ps
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    out[j].0 == 0
+                        && compatible(&r[i].name, &r[j].name)
+                        && r[j].net().checked_neg() == Some(r[i].net())
+                })
+                .take(2)
+                .collect();
+            if hits.len() == 1 {
+                let j = hits[0];
+                out[i] = (r[i].net(), "权益与损益独立配平");
+                out[j] = (r[j].net(), "权益与损益独立配平")
+            }
+        }
+        let es: Vec<_> = es.into_iter().filter(|&i| out[i].0 == 0).collect();
+        if es.is_empty() {
+            continue;
+        }
+        let ps: Vec<_> = ps
+            .into_iter()
+            .filter(|&i| out[i].0 == 0 && es.iter().any(|&j| compatible(&r[j].name, &r[i].name)))
+            .collect();
+        if ps.is_empty()
+            || sum(&es) + sum(&ps) != 0
+            || es
+                .iter()
+                .any(|&j| !ps.iter().any(|&i| compatible(&r[j].name, &r[i].name)))
+        {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut running = 0i128;
+        seen.insert(0);
+        let amounts = ps
+            .iter()
+            .map(|&i| r[i].net() as i128)
+            .collect::<BTreeSet<_>>();
+        if ps.iter().any(|&i| {
+            let v = r[i].net() as i128;
+            running += v;
+            amounts.contains(&-v) || !seen.insert(running)
+        }) {
+            continue;
+        }
+        // 非相邻多行也可能独立配平。仅对借贷混合组检查，组合太多则保留待核。
+        if amounts.iter().any(|&n| n > 0) && amounts.iter().any(|&n| n < 0) {
+            let mut sums = BTreeSet::from([0i128]);
+            if ps.iter().any(|&i| {
+                let value = r[i].net() as i128;
+                if sums.len() > 4096 || Instant::now() >= until || sums.contains(&-value) {
+                    return true;
+                }
+                let next = sums.iter().map(|n| n + value).collect::<Vec<_>>();
+                sums.extend(next);
+                false
+            }) {
+                continue;
+            }
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        for i in es.into_iter().chain(ps) {
+            out[i] = (r[i].net(), "权益与损益组配平")
+        }
+    }
+    if Instant::now() >= until {
+        for v in &mut out {
+            if v.1.contains("待核") {
+                v.1 = "轻量识别超时待核"
+            }
+        }
+    }
+    out
+}
+pub const SCHEMA:&str="
+CREATE TABLE IF NOT EXISTS closing(id INTEGER PRIMARY KEY,amt INTEGER,why TEXT,manual INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS allocation(v TEXT,i INTEGER,j INTEGER,a INTEGER,b INTEGER,why TEXT,manual INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS alloc_v ON allocation(v);
+CREATE TABLE IF NOT EXISTS adjustments(yr INTEGER,version TEXT,point INTEGER,code TEXT,object TEXT,data TEXT,PRIMARY KEY(yr,version,point,code,object));
+";
+pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
+    let sql=format!("SELECT DISTINCT v FROM entries WHERE k='J' AND {where_p} AND (name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%') ORDER BY v");
+    let mut ins = c.prepare("INSERT OR IGNORE INTO closing(id,amt,why) VALUES(?,?,?)")?;
+    for row in sets(c, &sql)? {
+        let r = lines(c, &row[0])?;
+        for (x, (n, why)) in r.iter().zip(detect(&r, 20)) {
+            ins.execute(params![x.id, n, why])?;
+        }
+    }
+    Ok(())
+}
+pub fn before(c: &Connection) -> Result<()> {
+    let ident = crate::db::audit::IDENTITY;
+    c.execute_batch(&format!("
+ CREATE TEMP TABLE IF NOT EXISTS previous_close(v TEXT,sig TEXT,amt INTEGER,unique_old INTEGER);
+ DELETE FROM previous_close;
+ INSERT INTO previous_close SELECT v,{ident},amt,0 FROM closing z JOIN entries e ON e.id=z.id WHERE e.k='J' AND e.p IN(SELECT p FROM scope WHERE k='J') AND z.manual=1;
+ UPDATE previous_close AS t SET unique_old=(SELECT count(*)=1 FROM entries WHERE k='J' AND v=t.v AND {ident}=t.sig);
+ DELETE FROM closing WHERE id IN (SELECT e.id FROM entries e JOIN scope s ON s.k=e.k AND s.p=e.p WHERE e.k='J');
+ CREATE TEMP TABLE IF NOT EXISTS previous_pair(v TEXT,l TEXT,r TEXT,a INTEGER,b INTEGER,unique_old INTEGER);
+ DELETE FROM previous_pair;
+ INSERT INTO previous_pair SELECT x.v,(SELECT {ident} FROM entries WHERE id=x.i),(SELECT {ident} FROM entries WHERE id=x.j),a,b,0 FROM allocation x WHERE manual=1 AND EXISTS(SELECT 1 FROM entries e JOIN scope s ON s.p=e.p AND s.k=e.k WHERE e.id=x.i);
+ UPDATE previous_pair AS t SET unique_old=(SELECT count(*)=1 FROM entries WHERE k='J' AND v=t.v AND {ident}=t.l) AND (SELECT count(*)=1 FROM entries WHERE k='J' AND v=t.v AND {ident}=t.r);
+ DELETE FROM allocation WHERE v IN (SELECT v FROM entries WHERE k='J' AND p IN (SELECT p FROM scope WHERE k='J'));"))?;
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM adjustments)", [], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        // 仅核对本次覆盖的同科目、同往来对象。13期及后续调整影响12月末。
+        c.execute_batch(&format!("CREATE TEMP TABLE IF NOT EXISTS stale_move(id INTEGER PRIMARY KEY);DELETE FROM stale_move;
+ WITH versions AS (
+ SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp) sig,1 n FROM entries WHERE (k,p) IN(SELECT k,p FROM revised) AND code IN(SELECT code FROM adjustments)
+ UNION ALL SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp),-1 FROM stage WHERE (k,p) IN(SELECT k,p FROM revised) AND code IN(SELECT code FROM adjustments)
+ ),delta AS(SELECT k,p,code,dims,firstp,sig FROM versions GROUP BY k,p,code,sig HAVING sum(n)<>0)
+ INSERT OR IGNORE INTO stale_move SELECT z.rowid FROM adjustments z JOIN delta d ON d.code=z.code AND d.p/100=z.yr
+ WHERE (min(d.p,z.yr*100+12)<=z.point OR d.k IN ('B','H') AND d.firstp=z.point+1)
+ AND (z.object='' OR d.dims='' OR instr(d.dims,CASE WHEN instr(z.object,' / ')>0 THEN substr(z.object,instr(z.object,' / ')+3) ELSE z.object END)>0);
+ INSERT INTO pending SELECT '重分类',json_array(point,code,object,data),'原记录变动，重新核对' FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);
+ DELETE FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);"))?;
+    }
+    Ok(())
+}
+pub fn after(c: &Connection) -> Result<()> {
+    scan(c, "p IN (SELECT p FROM scope WHERE k='J')")?;
+    let ident = crate::db::audit::IDENTITY;
+    c.execute_batch(&format!("
+ INSERT OR REPLACE INTO closing SELECT min(e.id),t.amt,'人工确认',1 FROM previous_close t JOIN entries e USING(v) WHERE e.k='J' AND t.unique_old=1 AND {ident}=t.sig GROUP BY t.rowid HAVING count(*)=1;
+ INSERT INTO pending SELECT '人工结转',json_array(sig,amt),'来源已变或不唯一，待核实' FROM previous_close t WHERE NOT unique_old OR (SELECT count(*) FROM entries WHERE k='J' AND v=t.v AND {ident}=t.sig)!=1;
+ DELETE FROM previous_close;
+ CREATE TEMP TABLE IF NOT EXISTS restored_pair(v TEXT,i INTEGER,j INTEGER,a INTEGER,b INTEGER);
+ DELETE FROM restored_pair;
+ INSERT INTO restored_pair SELECT t.v,(SELECT min(id) FROM entries WHERE v=t.v AND k='J' AND {ident}=t.l HAVING count(*)=1),(SELECT min(id) FROM entries WHERE v=t.v AND k='J' AND {ident}=t.r HAVING count(*)=1),a,b FROM previous_pair t WHERE unique_old=1;
+ INSERT INTO allocation SELECT v,i,j,a,b,'人工拆分',1 FROM restored_pair WHERE v IN(SELECT v FROM restored_pair GROUP BY v HAVING count(i)=count(*) AND count(j)=count(*) AND count(*)=(SELECT count(*) FROM previous_pair p WHERE p.v=restored_pair.v));
+ INSERT INTO pending SELECT '人工拆分',json_array(v,l,r,a,b),'原行变化或不唯一，待核实' FROM previous_pair p WHERE NOT EXISTS(SELECT 1 FROM allocation x WHERE x.v=p.v);
+ DELETE FROM previous_pair;DELETE FROM restored_pair;"))?;
+    Ok(())
+}
+pub fn edit(c: &Connection, a: &Value) -> Result<Value> {
+    let id = a["id"].as_i64().context("请选择原行")?;
+    let (net, name): (i64, String) = c.query_row(
+        "SELECT coalesce(dr,0)-coalesce(cr,0),name FROM entries WHERE k='J' AND id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let n = amount(a["amount"].as_str().unwrap_or(""))?.context("确认金额不能为空")?;
+    ensure!(
+        (income(&name) || equity(&name)) && n >= 0 && n <= net.abs(),
+        "只允许确认原行范围内的损益或权益金额"
+    );
+    c.execute(
+        "INSERT OR REPLACE INTO closing VALUES(?,?,'人工确认',1)",
+        params![id, n * net.signum()],
+    )?;
+    Ok(json!(true))
+}

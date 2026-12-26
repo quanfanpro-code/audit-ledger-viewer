@@ -1,0 +1,12 @@
+﻿超级小账套 1.0.0
+Copyright (C) 2026 quanfanpro-code
+
+本项目按 GNU Affero General Public License 第 3 版（AGPL-3.0）发布，全文见根目录 LICENSE。
+
+对方科目模块复用了 quanfanpro-code/kemu-counterpart-generator 的借贷关系规则及测试样例。
+上游提交为 6ba498defca17d933904d15d95cc993f67373b6a。
+https://github.com/quanfanpro-code/kemu-counterpart-generator/tree/6ba498defca17d933904d15d95cc993f67373b6a
+
+2026 年 12 月 26 日，本项目将相关逻辑移植到 Rust，调整了金额精度和结转配对规则。
+复用部分继续遵循原 GNU General Public License 第 3 版（GPL-3.0）。
+原许可全文保留在 src-tauri/tests/fixtures/counterpart_golden/LICENSE。

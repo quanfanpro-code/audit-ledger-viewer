@@ -1,0 +1,544 @@
+use super::{mapping::Card, read::Sheet, MIX};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::NaiveDate;
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::LazyLock,
+};
+
+pub fn amount(v: &str) -> Result<Option<i64>> {
+    let v = v.trim();
+    if matches!(v, "" | "-" | "—") {
+        return Ok(None);
+    }
+    let raw = v.replace([',', '，', '￥', ' '], "").replace('−', "-");
+    let negative = raw.starts_with(['(', '（', '-']) || raw.ends_with('-');
+    let num = raw.trim_matches(['(', ')', '（', '）', '-', '+']);
+    let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
+    ensure!(
+        !num.is_empty() && frac.bytes().all(|c| c.is_ascii_digit()),
+        "无法识别金额 {v}"
+    );
+    let mut n = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<i128>()?
+    }
+    .checked_mul(10000)
+    .context("金额超限")?;
+    let f = format!("{frac}00000");
+    n = n.checked_add(f[..4].parse::<i128>()?).context("金额超限")?;
+    if f.as_bytes()[4] > b'5'
+        || f.as_bytes()[4] == b'5' && (n % 2 != 0 || f[5..].bytes().any(|b| b != b'0'))
+    {
+        n += 1
+    }
+    ensure!(n <= i64::MAX as i128, "金额超限");
+    Ok(Some(if negative { -(n as i64) } else { n as i64 }))
+}
+fn date(s: &str) -> Result<String> {
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let t = s
+        .trim_end_matches('日')
+        .replace(['年', '月', '/', '.'], "-");
+    let v = t.split([' ', 'T']).next().unwrap_or("");
+    let d = NaiveDate::parse_from_str(
+        v,
+        if v.contains('-') {
+            "%Y-%m-%d"
+        } else {
+            "%Y%m%d"
+        },
+    )
+    .or_else(|_| {
+        v.parse::<i64>()
+            .ok()
+            .filter(|i| (10000..90000).contains(i))
+            .and_then(|i| {
+                NaiveDate::from_ymd_opt(1899, 12, 30)?.checked_add_days(chrono::Days::new(i as u64))
+            })
+            .context("日期无法识别")
+    })?;
+    Ok(d.to_string())
+}
+fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<i64> {
+    let parts: Vec<_> = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let fallback = if !year.is_empty() {
+        year.trim_end_matches('年')
+    } else if !day.is_empty() {
+        &day[..4]
+    } else {
+        manual.get(..4).unwrap_or("")
+    };
+    let (y, m) = match parts.as_slice() {
+        [ym] if ym.len() == 6 || ym.len() == 5 => ym.split_at(4),
+        [y, m, ..] if y.len() == 4 => (*y, *m),
+        [m] if m.len() <= 2 => (fallback, *m),
+        [] if !day.is_empty() => (&day[..4], &day[5..7]),
+        [] if manual.len() == 6 && manual.is_ascii() => manual.split_at(4),
+        _ => bail!("请指定会计期间，格式如 202612"),
+    };
+    let (y, m) = (y.parse::<i64>()?, m.parse::<i64>()?);
+    ensure!(
+        (1900..=2199).contains(&y) && (1..=99).contains(&m),
+        "请核实年度、期间"
+    );
+    Ok(y * 100 + m)
+}
+pub fn single(dst: &mut String, v: &str) -> Result<()> {
+    if v.is_empty() {
+        return Ok(());
+    }
+    ensure!(dst.is_empty() || dst == v, "{MIX}");
+    if dst.is_empty() {
+        *dst = v.to_owned()
+    }
+    Ok(())
+}
+static RULES: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(include_str!("科目规则.json")).unwrap());
+pub fn primary(code: &str, name: &str, dims: &str, rule: &str, types: usize) -> (String, String) {
+    let pairs: Vec<_> = dims.split('；').filter_map(|x| x.split_once(':')).collect();
+    if pairs.is_empty() {
+        return Default::default();
+    }
+    let spec = &RULES[code];
+    let party = |s: &str| {
+        [
+            "客户",
+            "供应商",
+            "个人",
+            "员工",
+            "职员",
+            "往来单位",
+            "客商",
+            "往来对象",
+            "往来个人",
+        ]
+        .iter()
+        .any(|k| s.contains(k))
+    };
+    let nature = if !rule.is_empty() {
+        rule
+    } else if let Some(k) = spec[1].as_str() {
+        k
+    } else if ["应收", "应付", "预收", "预付", "往来"]
+        .iter()
+        .any(|k| name.contains(k))
+        || ["1122", "1123", "1221", "2202", "2203", "2241"]
+            .iter()
+            .any(|s| code.starts_with(s))
+    {
+        "往来单位或个人"
+    } else if name.contains("银行存款") || code.starts_with("1002") {
+        "银行账户"
+    } else if name.contains("长期借款") || code.starts_with("2501") {
+        "贷款行"
+    } else {
+        ""
+    };
+    let mut hits = vec![];
+    let mut parties = vec![];
+    for (k, v) in &pairs {
+        if party(k) {
+            parties.push(*v)
+        }
+        if nature == *k
+            || party(nature) && party(k)
+            || nature.contains("银行账户") && matches!(*k, "开户行" | "账号" | "银行账户")
+            || nature.contains("项目") && k.contains("项目")
+            || spec[2] == 8 && party(k) && rule.is_empty()
+        {
+            hits.push(*v)
+        }
+    }
+    let chosen = if types <= 1 && pairs.len() == 1 {
+        pairs[0].1.into()
+    } else if hits.len() == 1 || !hits.is_empty() && nature.contains("银行账户") {
+        hits.join(" ")
+    } else {
+        "待核".into()
+    };
+    let obj = if parties.len() == 1 {
+        parties[0].into()
+    } else {
+        String::new()
+    };
+    (chosen, obj)
+}
+pub fn stage(
+    c: &Connection,
+    s: &Sheet,
+    card: &Card,
+    src: i64,
+    org: &mut String,
+    book: &mut String,
+) -> Result<()> {
+    let mut map = HashMap::new();
+    let mut dims = vec![];
+    let mut status = vec![];
+    for (i, key) in card.fields.iter().enumerate() {
+        if let Some(k) = key.strip_prefix("维度:") {
+            dims.push((k, i))
+        } else if key == "状态" {
+            status.push(i)
+        } else if !key.is_empty() {
+            let old = map.insert(key.as_str(), i);
+            ensure!(
+                old.is_none() || matches!(key.as_str(), "公司" | "账簿" | "辅助"),
+                "多个{key}列，请只保留一个对应列"
+            )
+        }
+    }
+    let detail = matches!(card.kind.as_str(), "J" | "A");
+    ensure!(
+        map.contains_key("科目编码") && (!detail || map.contains_key("凭证号")),
+        "缺少科目编码或凭证号"
+    );
+    ensure!(
+        if detail {
+            map.contains_key("借")
+                || map.contains_key("贷")
+                || map.contains_key("金额") && map.contains_key("方向")
+        } else {
+            map.keys()
+                .any(|s| s.starts_with(['期', '年', '累']) || matches!(*s, "借" | "贷"))
+        },
+        "请指定本位币借贷金额或方向和金额"
+    );
+    single(org, &card.org)?;
+    single(book, &card.book)?;
+    let mut insert=c.prepare("INSERT INTO stage(k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,enabled,src,line,ref,main,party,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+    let mut bad = c.prepare("INSERT OR IGNORE INTO excluded VALUES(?,?,?,?,?)")?;
+    let mut merged = HashMap::new();
+    for &(r, j, b, k) in &s.merges {
+        if j == k
+            && r + 1 >= card.header + card.depth
+            && card.fields.get(j).is_some_and(|f| {
+                matches!(
+                    f.as_str(),
+                    "日期" | "凭证号" | "凭证字" | "年度" | "期间" | "科目编码" | "科目名称"
+                )
+            })
+        {
+            for y in r + 1..=b.min(s.rows.len().saturating_sub(1)) {
+                merged.insert((y, j), r);
+            }
+        }
+    }
+    let start = card.header + card.depth - 1;
+    let parse_rows = |indices: &[usize]| -> Result<_> {
+        let mut found = String::new();
+        let mut ledger = String::new();
+        let mut parsed = Vec::with_capacity(indices.len());
+        let mut last_code = String::new();
+        for &i in indices {
+            let row = &s.rows[i];
+            let cell = |j: usize| {
+                let raw = row.get(j).map(|v| v.trim()).unwrap_or("");
+                if !raw.is_empty() || merged.is_empty() {
+                    return raw;
+                }
+                merged
+                    .get(&(i, j))
+                    .and_then(|r| s.rows.get(*r)?.get(j))
+                    .map(|v| v.trim())
+                    .unwrap_or("")
+            };
+            let get = |key: &str| map.get(key).map(|&j| cell(j)).unwrap_or("");
+            if super::mapping::skip(s, card, i) {
+                continue;
+            }
+            let mut code = get("科目编码");
+            for (j, key) in card.fields.iter().enumerate() {
+                if key == "公司" {
+                    single(&mut found, cell(j))?
+                }
+                if key == "账簿" {
+                    single(&mut ledger, cell(j))?
+                }
+            }
+            let mut parse = || -> Result<String> {
+                let mut excluded = None;
+                let mut values = BTreeMap::<String, String>::new();
+                for (k, j) in &dims {
+                    let v = cell(*j);
+                    if !v.is_empty() {
+                        let x = values.entry(k.to_string()).or_default();
+                        if !x.is_empty() {
+                            x.push(' ')
+                        }
+                        x.push_str(v)
+                    }
+                }
+                for (j, _) in card.fields.iter().enumerate().filter(|(_, f)| *f == "辅助") {
+                    for part in cell(j)
+                        .split([';', '；', '|', '\n', '，', ','])
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let (k, val) = part.split_once([':', '：', '=']).unwrap_or((
+                            if get("类别").is_empty() {
+                                "未拆分"
+                            } else {
+                                get("类别")
+                            },
+                            part,
+                        ));
+                        let k = k.trim().trim_matches(['[', ']', '【', '】']);
+                        let val = val.trim();
+                        if let Some(old) = values.get(k) {
+                            if old != val {
+                                values.insert(format!("原文{k}"), val.into());
+                            }
+                        } else {
+                            values.insert(k.into(), val.into());
+                        }
+                    }
+                }
+                if code.is_empty() && !detail && !values.is_empty() {
+                    code = &last_code
+                }
+                if code.is_empty()
+                    && ["借", "贷", "金额", "期末金额", "期初金额", "凭证号"]
+                        .iter()
+                        .all(|k| get(k).is_empty())
+                {
+                    return Ok(Default::default());
+                }
+                ensure!(!code.is_empty(), "缺少科目编码");
+                let day = date(get("日期"))?;
+                let p = period(get("期间"), get("年度"), &day, &card.period)?;
+                ensure!(
+                    day.is_empty() || day[..4].parse::<i64>()? == p / 100,
+                    "记账日期与会计年度不一致，请核实期间列"
+                );
+                let month = p % 100;
+                let mut cover = p;
+                if !detail && month == 12 {
+                    cover = match card.cover.as_str() {
+                        "" | "0" => 0,
+                        x => {
+                            let n = x.parse::<i64>()?;
+                            ensure!((12..=99).contains(&n), "调整期覆盖不正确");
+                            p - 12 + n
+                        }
+                    }
+                }
+                let word = get("凭证字");
+                let no = get("凭证号");
+                ensure!(!detail || !no.is_empty(), "缺少凭证号，无法确认续行归属");
+                let v = if detail {
+                    serde_json::to_string(&(p, word, no))?
+                } else {
+                    String::new()
+                };
+                for &j in &status {
+                    let st = cell(j);
+                    let label = &card.labels[j];
+                    if let Some(reason) = ["作废", "未过账", "暂存", "未记账", "草稿"]
+                        .into_iter()
+                        .find(|x| st.contains(x) && !st.contains("未作废"))
+                        .or_else(|| {
+                            if label.contains("作废") && matches!(st, "是" | "1" | "Y") {
+                                Some("作废")
+                            } else if label.contains("过账") && matches!(st, "否" | "0" | "N") {
+                                Some("未过账")
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        if detail {
+                            excluded.get_or_insert(reason);
+                        }
+                    }
+                }
+                let amt = |key: &str| amount(get(key));
+                let pair = |l: &str, r: &str| -> Result<_> { Ok((amt(l)?, amt(r)?)) };
+                let (mut dr, mut cr) = if card.cumulative && map.contains_key("累计借") {
+                    pair("累计借", "累计贷")?
+                } else {
+                    pair("借", "贷")?
+                };
+                if dr.is_none() && cr.is_none() {
+                    if let Some(a) = amt("金额")? {
+                        match get("方向") {
+                            "借" | "借方" | "D" | "S" => dr = Some(a),
+                            "贷" | "贷方" | "C" | "H" => cr = Some(a),
+                            _ => bail!("金额缺少明确借贷方向"),
+                        }
+                    }
+                }
+                let bal = |prefix: &str| -> Result<Option<i64>> {
+                    let (a, b) = pair(&format!("{prefix}借"), &format!("{prefix}贷"))?;
+                    if a.is_some() || b.is_some() {
+                        return Ok(Some(
+                            a.unwrap_or(0)
+                                .checked_sub(b.unwrap_or(0))
+                                .context("余额超限")?,
+                        ));
+                    }
+                    let dir = get(&format!("{prefix}方向"));
+                    let sign = if dir.starts_with('贷')
+                        || dir.is_empty() && get("方向").starts_with('贷')
+                    {
+                        -1
+                    } else {
+                        1
+                    };
+                    Ok(amt(&format!("{prefix}金额"))?.map(|v| v * sign))
+                };
+                let opening = if card.cumulative {
+                    bal("年初")?.or(bal("期初")?)
+                } else {
+                    bal("期初")?.or(if month == 1 { bal("年初")? } else { None })
+                };
+                let closing = bal("期末")?;
+                if detail
+                    && dr.is_none()
+                    && cr.is_none()
+                    && get("数量").is_empty()
+                    && status.is_empty()
+                {
+                    bail!("本位币借贷金额为空，请检查映射或补录明确的零值")
+                }
+                let k = if card.kind == "B" && !values.is_empty() {
+                    "H"
+                } else {
+                    &card.kind
+                };
+                let first = if card.cumulative { p - month + 1 } else { p };
+                let fx = ["币种", "原币借", "原币贷", "汇率"]
+                    .into_iter()
+                    .filter(|k| !get(k).is_empty())
+                    .map(|k| format!("{k}:{}", get(k)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ds = values
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                parsed.push((
+                    i,
+                    k,
+                    p,
+                    first,
+                    cover,
+                    day,
+                    word,
+                    no,
+                    v,
+                    code.to_owned(),
+                    get("科目名称"),
+                    get("摘要"),
+                    dr,
+                    cr,
+                    opening,
+                    closing,
+                    ds,
+                    get("数量"),
+                    get("单位"),
+                    get("单价"),
+                    fx,
+                    get("启用辅助"),
+                    get("分录号"),
+                    excluded,
+                ));
+                Ok(code.to_string())
+            };
+            let used = parse().with_context(|| format!("第 {} 行", i + 1))?;
+            if !used.is_empty() {
+                last_code = used;
+            }
+        }
+        Ok((found, ledger, parsed))
+    };
+    let workers = crate::db::resources::budget().workers;
+    let mut count = 0;
+    // 余额表的辅助行可沿用前一科目，必须连续解析。凭证行分块解析后按来源顺序单线程写入。
+    let step = if detail { workers * 4096 } else { s.rows.len() };
+    for first in (start..s.rows.len()).step_by(step) {
+        let ids = (first..(first + step).min(s.rows.len())).collect::<Vec<_>>();
+        let parts = if detail {
+            crate::db::resources::chunks(&ids, 2048, parse_rows)?
+        } else {
+            vec![parse_rows(&ids)?]
+        };
+        for (found, ledger, parsed) in parts {
+            single(org, &found)?;
+            single(book, &ledger)?;
+            count += parsed.len();
+            for (
+                i,
+                k,
+                p,
+                first,
+                cover,
+                day,
+                word,
+                no,
+                v,
+                code,
+                name,
+                memo,
+                dr,
+                cr,
+                opening,
+                closing,
+                ds,
+                qty,
+                unit,
+                price,
+                fx,
+                enabled,
+                reference,
+                excluded,
+            ) in parsed
+            {
+                if let Some(reason) = excluded {
+                    bad.execute(params![v, reason, src, i + 1, p])?;
+                }
+                insert.execute(params![
+                    k,
+                    p,
+                    first,
+                    cover,
+                    day,
+                    word,
+                    no,
+                    v,
+                    code,
+                    name,
+                    memo,
+                    dr,
+                    cr,
+                    opening,
+                    closing,
+                    ds,
+                    qty,
+                    unit,
+                    price,
+                    fx,
+                    enabled,
+                    src,
+                    i + 1,
+                    reference,
+                    "",
+                    "",
+                    ""
+                ])?;
+            }
+        }
+    }
+    ensure!(count > 0, "没有可导入的有效行，请核对工作表、期间和表头");
+    Ok(())
+}

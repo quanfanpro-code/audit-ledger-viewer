@@ -1,0 +1,368 @@
+use super::*;
+use crate::analysis::{excel, Suite};
+use serde_json::json;
+fn sample() -> Connection {
+    let mut c = fresh();
+    for y in 2021..=2025 {
+        let mut s = String::from("期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额");
+        let mut list = vec![
+            ("001", "银行存款", 5300000, 1000000, 1600000),
+            ("1122", "应收账款", 100000, 0, 0),
+            ("1405", "库存商品", 1200000, 0, 0),
+            ("1601", "固定资产", 800000, 0, 0),
+            ("1701", "无形资产", 3200000, 0, 0),
+            ("4001", "实收资本", -10600000, 0, 0),
+            ("6001", "主营业务收入", 0, 0, 1000000),
+            ("6401", "主营业务成本", 0, 600000, 0),
+            ("660201", "管理费用—工资", 0, 800000, 0),
+        ];
+        if y == 2023 {
+            list.extend([
+                ("660206", "管理费用—甲", 0, 120000, 0),
+                ("660207", "管理费用—乙", 0, 80000, 0),
+            ])
+        } else {
+            list.push((
+                if y < 2023 { "660205" } else { "660208" },
+                "管理费用—业务招待费",
+                0,
+                200000,
+                0,
+            ))
+        }
+        for (code, name, o, d, t) in list {
+            s += &format!("\n{y}01,{code},{name},{o},{d},{t},{}", o + d - t)
+        }
+        save(&mut c, vec![sheet("余额", &s)]);
+        let aux=format!("期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n{y}01,1122,应收账款,001 甲客户,80000,0,0,80000\n{y}01,1122,应收账款,002 乙客户,20000,0,0,20000");
+        save(&mut c, vec![sheet("辅助余额", &aux)]);
+    }
+    c
+}
+#[test]
+fn 分析_跨年对照结构与公式实测() {
+    let mut c = sample();
+    let mut a = json!({"from":202501,"to":202501,"kind":0,"batch":true,"bases":["流动资产合计","资产合计","非流动资产合计"],"align":[{"year":2023,"code":"660206","name":"业务招待费"},{"year":2023,"code":"660207","name":"业务招待费"}]});
+    let suite = Suite::build(&mut c, &a).unwrap();
+    assert_eq!(suite.sheets.len(), 10);
+    let firms = &suite.sheets[7];
+    assert_eq!(firms.names.len(), 2);
+    assert_eq!(suite.graph.0[firms.rows[0][1]].value, Some(0.8));
+    assert_eq!(suite.graph.0[firms.rows[1][2]].value, Some(1.));
+    let s = &suite.sheets[0];
+    let get = |k: &str, j: usize| {
+        suite.graph.0[s.rows[s.names.iter().position(|n| n == k).unwrap()][j]]
+            .value
+            .unwrap()
+    };
+    assert_eq!(get("存货", 1), 0.2);
+    assert_eq!(get("存货", 2), 0.12);
+    assert_eq!(get("固定资产", 3), 0.2);
+    assert_eq!(get("固定资产", 2), 0.08);
+    let fees = &suite.sheets[2];
+    let i = fees
+        .names
+        .iter()
+        .position(|k| k.contains("业务招待费"))
+        .unwrap();
+    for j in 0..5 {
+        let col = fees.columns.iter().position(|&n| n == j).unwrap();
+        assert_eq!(suite.graph.0[fees.rows[i][col]].value, Some(200000.))
+    }
+    let dir = path("验收");
+    fs::create_dir(&dir).unwrap();
+    println!("阶段三目录 {}", dir.display());
+    let data = excel::render(&suite.graph, &suite.sheets, &json!({}), |_| Ok(())).unwrap();
+    fs::write(dir.join("十类.xlsx"), data).unwrap();
+    let out = read(&dir.join("十类.xlsx")).unwrap();
+    assert_eq!(out.len(), 11);
+    assert_eq!(out[1].rows[4][1], "400000");
+    assert_eq!(out[1].rows[5][1], "0.4");
+    a["kind"] = json!(2);
+    a["batch"] = json!(false);
+    a["bases"] = json!([]);
+    let suite = Suite::build(&mut c, &a).unwrap();
+    let s = &suite.sheets[0];
+    let idx = s
+        .names
+        .iter()
+        .position(|k| k.contains("业务招待费"))
+        .unwrap();
+    for (key, p) in [("局部", json!({"rowsSelected":[idx]})), ("整表", json!({}))] {
+        let bytes = excel::render(&suite.graph, &suite.sheets, &p, |_| Ok(())).unwrap();
+        fs::write(dir.join(format!("{key}.xlsx")), bytes).unwrap()
+    }
+    let r=reports::run(&mut c,&json!({"from":202501,"to":202501,"settings":{"forms":{"试算毛利":"营业收入-营业成本","逐步截位":"1/3*3","除零":"营业收入/0","缺失":"[缺项]+1"}}})).unwrap();
+    let mut tabs = vec![];
+    for (k, title, headers) in [
+        ("balance", "资产负债表", json!(["项目", "年初", "期末"])),
+        ("income", "利润表", json!(["项目", "本期"])),
+    ] {
+        tabs.push(json!({"title":title,"headers":headers,"rows":r[k],"settings":r["settings"],"catalog":r["catalog"],"accounts":r["accounts"],"inputs":r["inputs"]}))
+    }
+    fs::write(
+        dir.join("报表.xlsx"),
+        reports::workbook(&json!({"tables":tabs})).unwrap(),
+    )
+    .unwrap();
+    let monthly = json!({"title":"月间","headers":["年月","科目编码","科目名称","辅助项目","方向","月初余额","借方发生","贷方发生","净发生额","方向","月末余额","余额来源","净额同比","净额环比"],"rows":[["202412","001","应收账款","","平","0","0","100","-100","贷","100","余额表","",""],["202501","001","应收账款","","贷","100","50","0","50","贷","50","余额表","","150%"]]});
+    let moves = json!({"title":"重分类明细","headers":["时点","科目对","编码","转出项目","往来对象或合同","方向","可转余额","转入目标","报表项目","增值税","转入金额","状态","来源"],"rows":[["202501","往来","001","应收账款","客户","贷","100.00","@预收账款","预收账款","0","100.00","纳入","自动"]]});
+    fs::write(
+        dir.join("月间重分类.xlsx"),
+        reports::workbook(&json!({"tables":[monthly,moves]})).unwrap(),
+    )
+    .unwrap();
+    let t = query(
+        &c,
+        &Query {
+            from: 202501,
+            to: 202501,
+            ..q("余额")
+        },
+    )
+    .unwrap();
+    let sel = exporter::Selection::new(&c, Arc::new(t), &[], "整表").unwrap();
+    fs::write(
+        dir.join("余额.xlsx"),
+        sel.render(&c, false, |_| Ok(())).unwrap(),
+    )
+    .unwrap();
+    let mut demo = sample();
+    save(&mut demo,vec![sheet("序时账","期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额\n202501,2025-01-01,记,0001,001,银行存款,销售,1000000,\n202501,2025-01-01,记,0001,6001,主营业务收入,销售,,1000000")]);
+    db::pack(&demo, &dir.join("界面.auditbook")).unwrap();
+}
+
+#[test]
+fn 季度重分类两端与制度过滤() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202506,001,应收账款,0,0,100,-100\n202506,002,银行存款,0,200,0,200\n202509,001,应收账款,-100,100,0,0\n202509,002,银行存款,200,100,0,300\n202509,6001,主营业务收入,0,0,500,-500")]);
+    for (reclass, n) in [(false, 2.5), (true, 2.)] {
+        let s = Suite::build(
+            &mut c,
+            &json!({"from":202507,"to":202509,"kind":5,"reclass":reclass}),
+        )
+        .unwrap();
+        let t = &s.sheets[0];
+        let i = t.names.iter().position(|s| s == "总资产周转率").unwrap();
+        assert_eq!(s.graph.0[t.rows[i][0]].value, Some(n));
+    }
+    db::put(&c, "制度:2025", "银行·新准则").unwrap();
+    let s = Suite::build(&mut c, &json!({"from":202507,"to":202509,"batch":true})).unwrap();
+    for i in [1, 3, 4, 5] {
+        assert!(!s.sheets[i]
+            .names
+            .iter()
+            .any(|n| ["存货周转率", "毛利率", "流动比率", "速动比率"].contains(&n.as_str())))
+    }
+}
+#[test]
+fn 往来收入拆分以及归并不改原账() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("序时账",&format!("{J}\n甲,主,202501,2025-01-01,记,1,1122,应收账款,销售,113,,001 华兴商贸,,\n甲,主,202501,2025-01-01,记,1,6001,主营业务收入,销售,,100,,,\n甲,主,202501,2025-01-01,记,1,2221,应交税费,销售,,13,,,"))]);
+    save(&mut c,vec![sheet("辅助余额","期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,001 华兴商贸,0,113,0,113")]);
+    let mut a = json!({"kind":7,"from":202501,"to":202501,"aliases":[{"year":2025,"type":"客户","code":"001","name":"华兴商贸","id":"X","label":"华兴集团"}]});
+    for (rank, n) in [("余额", 113.), ("借方发生", 113.), ("销售收入", 100.)] {
+        a["rank"] = json!(rank);
+        if rank == "销售收入" {
+            let s = Suite::build(&mut c, &a).unwrap();
+            assert!(s.sheets[0].names.is_empty());
+            assert!(s.options.to_string().contains("缺少客户"));
+            let v = sets(&c, "SELECT DISTINCT v FROM entries WHERE k='J'").unwrap()[0][0].clone();
+            let rows = counterpart::lines(&c, &v).unwrap();
+            let p = counterpart::split(&rows, 200);
+            counterpart::jobs::store(&c, &v, &rows, &p, false).unwrap();
+        }
+        let s = Suite::build(&mut c, &a).unwrap();
+        let t = &s.sheets[0];
+        assert!(t.names[0].contains("华兴集团"));
+        assert_eq!(s.graph.0[t.rows[0][0]].value, Some(n));
+    }
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE dims LIKE '%华兴商贸%'"
+        ),
+        2
+    )
+}
+#[test]
+fn 连续三年辅助月间() {
+    let mut c = fresh();
+    for y in 2023..=2025 {
+        let mut text = J.to_string();
+        for m in 1..=12 {
+            let p = y * 100 + m;
+            let n = 100 + m;
+            let j = journal(p, n);
+            for r in &j.rows[1..] {
+                text += &format!("\n{}", r.join(","))
+            }
+        }
+        save(&mut c, vec![sheet("序时账", &text)]);
+    }
+    let data = monthly::read(
+        &c,
+        &json!({"from":202301,"to":202512,"code":"001","aux":"甲方"}),
+    )
+    .unwrap();
+    assert_eq!(data.as_array().unwrap().len(), 36);
+    assert_eq!(data[12][0], 202401);
+    assert_eq!(data[35][8], "112.00");
+}
+#[test]
+fn 明细快照隔离及临界值() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202501, 100)]);
+    let copy = Connection::open(c.path().unwrap()).unwrap();
+    copy.execute_batch("BEGIN;SELECT * FROM schema_version;")
+        .unwrap();
+    let sel = exporter::Selection::new(
+        &copy,
+        Arc::new(query(&copy, &q("序时账")).unwrap()),
+        &[],
+        "整表",
+    )
+    .unwrap();
+    save(&mut c, vec![journal(202501, 200)]);
+    assert!(sel.copy(&copy, 0).unwrap().contains("100.00"));
+    assert_eq!(scalar(&c, "SELECT sum(dr) FROM entries"), 2000000);
+    let bytes = sel.render(&copy, false, |_| Ok(())).unwrap();
+    let file = path("xlsx");
+    fs::write(&file, bytes).unwrap();
+    assert!(read(&file).unwrap()[0].rows[1].iter().any(|s| s == "100"));
+    for n in [490000, 500000, 500001] {
+        assert_eq!(exporter::offer_csv(n), n == 500001)
+    }
+}
+
+#[test]
+#[ignore = "指定本次性能02生成的250万行合成账套"]
+fn 导出04_四类边界和分表() {
+    let file = std::env::var("LEDGER_STAGE3_BOOK").unwrap();
+    let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    c.execute_batch("PRAGMA temp_store=MEMORY;BEGIN;").unwrap();
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM entries WHERE k='J'"),
+        2500000
+    );
+    let folder = path("分表");
+    fs::create_dir(&folder).unwrap();
+    println!("边界目录 {}", folder.display());
+    for page in ["序时账", "明细", "辅助明细", "对方"] {
+        let pairs = page == "对方";
+        let t = if pairs {
+            // 合成账每张两行，直接按已知配对构造拆分结果，验证生产导出查询。
+            c.execute_batch("CREATE TEMP VIEW allocation AS SELECT v,id i,id+1 j,dr a,-dr b,'人工拆分' why,1 manual FROM entries WHERE k='J' AND dr>0 AND p<=202412").unwrap();
+            counterpart::jobs::export_table(&c, &json!({"from":202201,"to":202412})).unwrap()
+        } else {
+            query(&c, &q(page)).unwrap()
+        };
+        let t = Arc::new(t);
+        let j = if pairs { 10 } else { 6 };
+        if page == "序时账" {
+            let s = exporter::Selection::new(
+                &c,
+                t.clone(),
+                &[[0, 1, 2499999, 1], [0, 6, 2499999, 7]],
+                "选区",
+            )
+            .unwrap();
+            let f = folder.join("分表.xlsx");
+            assert_eq!(s.count, 2500000);
+            assert!(s
+                .render(&c, false, |i| {
+                    anyhow::ensure!(i < 2048, "主动取消");
+                    Ok(())
+                })
+                .is_err());
+            fs::write(&f, s.render(&c, false, |_| Ok(())).unwrap()).unwrap();
+            println!("已导出 2500000 行 {}", f.display());
+        }
+        for n in [490000, 500000, 500001] {
+            let s =
+                exporter::Selection::new(&c, t.clone(), &[[0, j, n - 1, j + 1]], "选区").unwrap();
+            assert_eq!(s.count, n);
+            assert_eq!(exporter::offer_csv(n), n > 500000);
+            let p = folder.join(format!("{page}-{n}.xlsx"));
+            fs::write(&p, s.render(&c, false, |_| Ok(())).unwrap()).unwrap();
+            println!("{page} {n} 完成，CSV 提示 {}", exporter::offer_csv(n));
+        }
+    }
+}
+
+#[test]
+fn 十年真实入库逐月季度及缺月() {
+    let mut c = fresh();
+    for y in 2016..=2025 {
+        let mut text = J.to_string();
+        for m in 1..=12 {
+            let j = journal(y * 100 + m, 100 + m);
+            for r in &j.rows[1..] {
+                text += &format!("\n{}", r.join(","))
+            }
+        }
+        save(&mut c, vec![sheet("序时账", &text)]);
+        if y == 2020 || y == 2025 {
+            let s = Suite::build(
+                &mut c,
+                &json!({"kind":1,"from":y*100+1,"to":y*100+9,"annual":true}),
+            )
+            .unwrap();
+            assert_eq!(s.periods.len(), (y - 2015) as usize);
+            assert_eq!(s.sheets[0].headers.len(), 1 + 3 * (y as usize - 2016));
+            assert_eq!(s.graph.0[s.sheets[0].rows[0][0]].value, Some(945.));
+            assert!(s.sheets[0].headers[0].contains("已年化"))
+        }
+    }
+    for quarter in [true, false] {
+        let s = Suite::build(
+            &mut c,
+            &json!({"kind":8,"from":201601,"to":202512,"mode":"分月分季度","quarter":quarter}),
+        )
+        .unwrap();
+        let n = if quarter { 40 } else { 120 };
+        assert_eq!(s.periods.len(), n);
+        let t = &s.sheets[0];
+        let id = t.rows[0][t.columns.iter().position(|&j| j == n - 1).unwrap()];
+        assert_eq!(s.graph.0[id].value, Some(if quarter { 333. } else { 112. }));
+        let bytes = excel::render(&s.graph, &s.sheets, &json!({}), |_| Ok(())).unwrap();
+        let file = path("xlsx");
+        fs::write(&file, bytes).unwrap();
+        let w = read(&file).unwrap();
+        assert_eq!(w[0].rows[1].len(), t.headers.len() + 1);
+        println!("连续 {n} 期回读 {}", file.display())
+    }
+}
+
+#[test]
+fn 导出06_文本精度红字日期() {
+    use calamine::{Data, Reader};
+    let c = fresh();
+    let mut t = db::query::Table::small("科目编码|借方金额|贷方金额|记账日期");
+    t.rows.push(
+        [
+            "001234567890123456",
+            "-12345678901.2345",
+            "123456789012.3456",
+            "2026-01-02",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    let s = exporter::Selection::new(&c, Arc::new(t), &[], "整表").unwrap();
+    let p = path("xlsx");
+    fs::write(&p, s.render(&c, false, |_| Ok(())).unwrap()).unwrap();
+    let mut w = calamine::open_workbook_auto(&p).unwrap();
+    let data = w.worksheet_range("查账1").unwrap();
+    assert!(matches!(&data[(2,0)],Data::String(v) if v=="001234567890123456"));
+    assert!(matches!(data[(2,1)],Data::Float(v) if v== -12345678901.2345));
+    assert!(matches!(&data[(2,2)],Data::String(v) if v=="123456789012.3456"));
+    assert!(matches!(data[(2, 3)], Data::DateTime(_)));
+    assert!(
+        matches!(&data[(1,2)],Data::String(v) if v.contains("超精度")&&v.contains("123456789012.3456"))
+    );
+    assert_eq!(
+        w.worksheet_formula("查账1").unwrap().used_cells().count(),
+        1
+    );
+}

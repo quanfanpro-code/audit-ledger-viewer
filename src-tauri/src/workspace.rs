@@ -1,0 +1,556 @@
+use crate::{
+    db::{
+        self, audit,
+        query::{self, Query, Table},
+    },
+    exporter::{offer_csv, Rect, Selection},
+    importer::{self, mapping, read, Batch},
+};
+use anyhow::{ensure, Context, Result};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+};
+use tauri::State;
+#[derive(Default)]
+pub struct Desk {
+    inner: Arc<Mutex<Session>>,
+    job: Arc<AtomicU64>,
+}
+#[derive(Default)]
+struct Session {
+    finance: Option<Arc<crate::analysis::Suite>>,
+    finance_id: u64,
+    analysis: crate::counterpart::jobs::Job,
+    db: Option<Connection>,
+    path: PathBuf,
+    batch: Batch,
+    table: Arc<Table>,
+    q: Query,
+    epoch: u64,
+    copy: Option<Selection>,
+}
+fn dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new().add_filter("审计账套", &["auditbook"])
+}
+fn rects(a: &Value) -> Result<Vec<Rect>> {
+    Ok(serde_json::from_value(a["rects"].clone())?)
+}
+impl Session {
+    fn current(&self, a: &Value) -> Result<()> {
+        ensure!(
+            a["epoch"].as_u64() == Some(self.epoch),
+            "结果已更新，请重试"
+        );
+        Ok(())
+    }
+    fn summary(&self) -> Result<Value> {
+        let Some(c) = &self.db else {
+            return Ok(Value::Null);
+        };
+        let (start, end) = db::balance::bounds(c, &Query::default())?;
+        Ok(
+            json!({"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,"periods":audit::sets(c,"SELECT DISTINCT p FROM entries ORDER BY p")?}),
+        )
+    }
+    fn selection(&self, a: &Value) -> Result<Selection> {
+        self.current(a)?;
+        let mode = a["mode"].as_str().unwrap_or("选区");
+        let c = self.db.as_ref().context("请打开账套")?;
+        let t = if mode == "整表" {
+            let mut q = self.q.clone();
+            q.start.clear();
+            q.end.clear();
+            q.include.clear();
+            q.exclude.clear();
+            q.number.clear();
+            q.search.clear();
+            q.low.clear();
+            q.high.clear();
+            q.side.clear();
+            q.idle = false;
+            q.zero = false;
+            q.level = usize::MAX;
+            Arc::new(query::query(c, &q)?)
+        } else {
+            self.table.clone()
+        };
+        Selection::new(c, t, &rects(a)?, mode)
+    }
+    fn act(&mut self, op: &str, a: Value, job: &AtomicU64) -> Result<Value> {
+        let index = a["index"].as_u64().unwrap_or(0) as usize;
+        let id = a["id"].as_i64().unwrap_or_default();
+        let key = a["key"].as_str().unwrap_or_default();
+        if matches!(op, "open" | "new" | "close" | "startup") {
+            let path = match op {
+                "open" => dialog().pick_file(),
+                "new" => dialog().set_file_name("新建账套.auditbook").save_file(),
+                "startup" => std::env::args_os().nth(1).map(PathBuf::from).filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("auditbook"))
+                }),
+                _ => None,
+            };
+            if path.is_none() && op != "close" {
+                return self.summary();
+            }
+            let db = if let Some(p) = &path {
+                ensure!(
+                    if op == "new" {
+                        !p.exists()
+                    } else {
+                        p.is_file()
+                    },
+                    "文件不存在或名称已使用"
+                );
+                Some(db::open(p).map_err(anyhow::Error::msg)?)
+            } else {
+                None
+            };
+            job.fetch_add(1, SeqCst);
+            self.analysis.stop();
+            *self = Session {
+                db,
+                path: path.unwrap_or_default(),
+                epoch: self.epoch + 1,
+                ..Default::default()
+            };
+            return self.summary();
+        }
+        if op == "copyStart" {
+            let sel = self.selection(&a)?;
+            let count = sel.count;
+            self.copy = Some(sel);
+            return Ok(json!(count));
+        }
+        if matches!(op, "page" | "stats" | "mark" | "copyChunk") {
+            self.current(&a)?
+        }
+        let c = self.db.as_mut().context("请先打开账套")?;
+        match op {
+            "analysisPrefs" => crate::analysis::settings(c, &a),
+            "partyImport" => crate::analysis::import(c),
+            "finance" => {
+                let suite = crate::analysis::Suite::build(c, &a)?;
+                let mut data = suite.data();
+                self.finance_id += 1;
+                data["ticket"] = json!(self.finance_id);
+                self.finance = Some(Arc::new(suite));
+                Ok(data)
+            }
+            "explain" => {
+                ensure!(a["ticket"].as_u64() == Some(self.finance_id), "请刷新分析");
+                self.finance.as_ref().context("请刷新分析")?.explain(index)
+            }
+            "reports" => {
+                let mut result = crate::reports::run(c, &a)?;
+                result["coverage"] = json!(crate::analysis::report_period(c, &a)?);
+                Ok(result)
+            }
+            "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
+            "months" => crate::monthly::read(c, &a),
+            "tags" => crate::closing::edit(c, &a),
+            "pairs" => crate::counterpart::jobs::list(c, &a),
+            "manual" => crate::counterpart::jobs::manual(c, &a),
+            "original" => Ok(json!(crate::counterpart::lines(c, key)?
+                .into_iter()
+                .map(|r| json!([r.id, r.name, query::money(r.net())]))
+                .collect::<Vec<_>>())),
+            "split" => {
+                if let Some(auto) = a["auto"].as_bool() {
+                    db::put(c, "自动拆分", if auto { "1" } else { "0" })?;
+                }
+                if a["start"] == true {
+                    let ms = a["ms"].as_u64().unwrap_or(200);
+                    ensure!(
+                        ms >= 200 && (ms == 200 || !key.is_empty()),
+                        "调高预算时请指定一张凭证"
+                    );
+                    self.analysis.start(self.path.clone(), key.into(), ms);
+                } else if a["stop"] == true {
+                    self.analysis.stop()
+                }
+                Ok(json!(self.analysis.status()))
+            }
+
+            "info" => self.summary(),
+            "config" => {
+                let tx = c.transaction()?;
+                for field in ["单位", "账簿"] {
+                    if let Some(v) = a[field].as_str() {
+                        ensure!(!v.trim().is_empty(), "单位或账簿不能为空");
+                        db::put(&tx, field, v.trim())?
+                    }
+                }
+                if !key.is_empty() {
+                    db::put(
+                        &tx,
+                        &format!("rule:{key}"),
+                        a["rule"].as_str().unwrap_or(""),
+                    )?;
+                    importer::dimensions(&tx, "entries")?;
+                }
+                tx.commit()?;
+                self.summary()
+            }
+            "pack" => {
+                if let Some(p) = dialog()
+                    .set_title("另存完整账套")
+                    .set_file_name("复核副本.auditbook")
+                    .save_file()
+                {
+                    db::pack(c, &p)?;
+                    Ok(json!(p))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "pick" | "reload" => {
+                let mut sheets = vec![];
+                let mut old = vec![];
+                if op == "pick" {
+                    let Some(paths) = rfd::FileDialog::new()
+                        .add_filter("账表", &["xlsx", "xlsm", "xlsb", "xls", "csv"])
+                        .pick_files()
+                    else {
+                        return Ok(Value::Null);
+                    };
+                    for p in paths {
+                        sheets.extend(read::read(&p).with_context(|| p.display().to_string())?)
+                    }
+                } else {
+                    for n in serde_json::from_value::<Vec<i64>>(a["ids"].clone())? {
+                        let (s, card) = importer::raw(c, n)?;
+                        sheets.push(s);
+                        old.push(card);
+                    }
+                }
+                self.batch = Batch::new(c, sheets)?;
+                for (i, card) in old.into_iter().enumerate() {
+                    let mut current = mapping::identify(
+                        c,
+                        &self.batch.sheets[i],
+                        card.header,
+                        card.depth,
+                        false,
+                    )?;
+                    current.period = card.period;
+                    current.cover = card.cover;
+                    current.cumulative = card.cumulative;
+                    self.batch.cards[i] = current;
+                }
+                Ok(json!(self.batch.cards))
+            }
+            "recognize" => {
+                let s = self.batch.sheets.get(index).context("请先选择来源")?;
+                Ok(json!(mapping::identify(
+                    c,
+                    s,
+                    a["header"].as_u64().unwrap_or(0) as usize,
+                    a["depth"].as_u64().unwrap_or(0) as usize,
+                    true
+                )?))
+            }
+            "preview" => {
+                self.batch.cards = serde_json::from_value(a["cards"].clone())?;
+                self.batch.preview(c)
+            }
+            "discard" => {
+                self.batch = Batch::default();
+                importer::clear(c)?;
+                Ok(Value::Null)
+            }
+            "commit" => {
+                job.fetch_add(1, SeqCst);
+                self.analysis.stop();
+                let value = self.batch.commit(c, key)?;
+                if let Some(on) = a["auto"].as_bool() {
+                    db::put(c, "自动拆分", if on { "1" } else { "0" })?;
+                }
+                if db::setting(c, "自动拆分")? == "1" {
+                    self.analysis.start(self.path.clone(), String::new(), 200);
+                }
+                self.batch = Batch::default();
+                self.epoch += 1;
+                self.copy = None;
+                self.finance = None;
+                self.table = Arc::default();
+                Ok(value)
+            }
+            "history" => importer::history(c),
+            "template" => {
+                let tx = c.transaction()?;
+                if let Some(v) = a["mapping"].as_str() {
+                    let _: (String, std::collections::BTreeMap<String, String>) =
+                        serde_json::from_str(v)?;
+                    tx.execute("INSERT OR REPLACE INTO templates VALUES(?,?)", [key, v])?;
+                } else {
+                    tx.execute("DELETE FROM templates WHERE sig=?", [key])?;
+                }
+                tx.commit()?;
+                Ok(Value::Null)
+            }
+            "source" => {
+                let (s, card) = importer::raw(c, id)?;
+                Ok(
+                    json!({"labels":card.labels,"row":s.rows.get(index.saturating_sub(1)),"file":s.file,"sheet":s.sheet,"line":index}),
+                )
+            }
+            "query" => {
+                let q: Query = serde_json::from_value(a["q"].clone())?;
+                self.table = Arc::new(query::query(c, &q)?);
+                self.q = q;
+                self.epoch += 1;
+                self.copy = None;
+                let mut v = self.table.info();
+                v["epoch"] = json!(self.epoch);
+                Ok(v)
+            }
+            "page" => Ok(json!(self.table.read(c, index, 512)?)),
+            "candidates" => Ok(json!(query::candidates(
+                c,
+                a["no"].as_str().unwrap_or(""),
+                key,
+                id
+            )?)),
+            "mark" => {
+                audit::mark(c, a["kind"].as_str().unwrap_or(""), key)?;
+                Ok(Value::Null)
+            }
+            "copyChunk" => Ok(json!(self
+                .copy
+                .as_ref()
+                .context("复制已取消")?
+                .copy(c, index)?)),
+            "stats" => Selection::new(c, self.table.clone(), &rects(&a)?, "选区")?.stats(c),
+            _ => anyhow::bail!("未知操作"),
+        }
+    }
+}
+#[tauri::command]
+pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Value, String> {
+    let inner = state.inner.clone();
+    let job = state.job.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        inner
+            .lock()
+            .map_err(|_| "账套会话异常".to_string())?
+            .act(&op, a, &job)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn stop_job(state: State<'_, Desk>) {
+    state.job.fetch_add(1, SeqCst);
+}
+#[tauri::command]
+pub async fn save_table(
+    state: State<'_, Desk>,
+    a: Value,
+    progress: tauri::ipc::Channel<usize>,
+) -> Result<Value, String> {
+    let job = state.job.clone();
+    let inner = state.inner.clone();
+    let n = job.fetch_add(1, SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || save_snapshot(inner, job, n, a, progress))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+fn save_snapshot(
+    inner: Arc<Mutex<Session>>,
+    job: Arc<AtomicU64>,
+    n: u64,
+    a: Value,
+    progress: tauri::ipc::Channel<usize>,
+) -> Result<Value> {
+    let tick = |i| {
+        ensure!(n == job.load(SeqCst), "已取消导出");
+        progress.send(i)?;
+        Ok(())
+    };
+    if a["finance"] == true || a["snapshot"].is_object() {
+        let suite = if a["finance"] == true {
+            let s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
+            ensure!(a["ticket"].as_u64() == Some(s.finance_id), "请刷新分析");
+            if a["batch"] == true {
+                let mut c = Connection::open_with_flags(
+                    &s.path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                crate::db::resources::tune(&c, 1)?;
+                c.execute_batch("BEGIN;SELECT version FROM schema_version")?;
+                drop(s);
+                Some(Arc::new(crate::analysis::Suite::build(&mut c, &a)?))
+            } else {
+                Some(s.finance.clone().context("请刷新分析")?)
+            }
+        } else {
+            None
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("工作簿", &["xlsx"])
+            .set_file_name("财务分析.xlsx")
+            .save_file()
+        else {
+            return Ok(Value::Null);
+        };
+        ensure!(
+            !path.exists()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("xlsx")),
+            "请选择未使用的 XLSX 文件名"
+        );
+        let data = if let Some(suite) = suite {
+            crate::analysis::excel::render(&suite.graph, &suite.sheets, &a, tick)?
+        } else {
+            crate::analysis::excel::snapshot(&a["snapshot"], tick)?
+        };
+        ensure!(n == job.load(SeqCst), "已取消导出");
+        let mut file = std::fs::File::create_new(&path)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        return Ok(json!({"path":path}));
+    }
+    let (c, sel) = {
+        let s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
+        let sel = if a["pairs"] == true {
+            None
+        } else {
+            Some(s.selection(&a)?)
+        };
+        let c = Connection::open_with_flags(&s.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        crate::db::resources::tune(&c, 1)?;
+        c.execute_batch("BEGIN;SELECT version FROM schema_version;")?;
+        (c, sel)
+    };
+    let sel = if let Some(sel) = sel {
+        sel
+    } else {
+        let t = crate::counterpart::jobs::export_table(&c, &a)?;
+        Selection::new(&c, Arc::new(t), &[], "整表")?
+    };
+    if offer_csv(sel.count) && a["format"].is_null() {
+        return Ok(json!({"large":sel.count}));
+    }
+    let csv = a["format"] == "csv";
+    let ext = if csv { "csv" } else { "xlsx" };
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("导出账表", &[ext])
+        .set_file_name(format!("查账结果.{ext}"))
+        .save_file()
+    else {
+        return Ok(Value::Null);
+    };
+    ensure!(
+        !path.exists()
+            && path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case(ext)),
+        "请选择未使用的 .{ext} 文件名"
+    );
+    let check = || -> Result<()> {
+        ensure!(n == job.load(SeqCst), "已取消导出");
+        Ok(())
+    };
+    let data = sel.render(&c, csv, tick)?;
+    drop(c);
+    check()?;
+    let mut file = std::fs::File::create_new(&path)?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    Ok(json!({"path":path,"count":sel.count}))
+}
+
+#[cfg(test)]
+mod stage3 {
+    use super::*;
+    #[test]
+    fn 勾选导入自动拆分并中途取消() {
+        let path = PathBuf::from(format!(
+            "target/拆分{}-{}.auditbook",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut c = db::open(&path).unwrap();
+        let mut text = String::from(
+            "公司,账簿,期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额,客户",
+        );
+        for i in 1..=3000 {
+            text+=&format!("\n甲,主,202501,2025-01-01,记,{i},1122,应收账款,销售,100,,甲\n甲,主,202501,2025-01-01,记,{i},6001,主营业务收入,销售,,100,");
+        }
+        let mut batch = Batch::new(
+            &c,
+            vec![read::Sheet {
+                file: "自动拆分.csv".into(),
+                sheet: "序时账".into(),
+                rows: text
+                    .lines()
+                    .map(|l| l.split(',').map(String::from).collect())
+                    .collect(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        batch.preview(&mut c).unwrap();
+        let mut s = Session {
+            path,
+            db: Some(c),
+            batch,
+            ..Default::default()
+        };
+        let job = AtomicU64::new(0);
+        s.act("commit", json!({"key":"更新","auto":true}), &job)
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            let v = s.analysis.status();
+            if v.starts_with("拆分中")
+                && v.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+                    >= 150
+            {
+                println!("{v}");
+                break;
+            }
+            assert!(
+                start.elapsed().as_secs() < 10 && !v.contains("停止") && !v.contains("完成"),
+                "{v}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1))
+        }
+        assert_eq!(
+            s.act("split", json!({"stop":true}), &job).unwrap(),
+            "已停止"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let c = s.db.as_ref().unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM allocation", [], |r| r.get(0))
+            .unwrap();
+        assert!((128..3000).contains(&n));
+        assert_eq!(db::setting(c, "自动拆分").unwrap(), "1");
+        let t =
+            crate::counterpart::jobs::export_table(c, &json!({"from":202501,"to":202501})).unwrap();
+        assert_eq!(t.len(), 2 * n as usize);
+        let selection = Selection::new(c, Arc::new(t), &[], "整表").unwrap();
+        let bytes = selection.render(c, false, |_| Ok(())).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+    }
+}

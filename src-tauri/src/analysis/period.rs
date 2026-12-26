@@ -1,0 +1,138 @@
+use super::*;
+pub fn serial(p: i64) -> i64 {
+    p / 100 * 12 + p % 100 - 1
+}
+pub fn month(i: i64) -> i64 {
+    i / 12 * 100 + i % 12 + 1
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Period {
+    pub from: i64,
+    pub to: i64,
+    pub label: String,
+    pub factor: f64,
+    pub ok: bool,
+    pub prior: Option<usize>,
+}
+impl Period {
+    pub fn new(from: i64, to: i64, months: &Set<i64>, annual: bool) -> Result<Self> {
+        ensure!(
+            from >= 190001
+                && to <= 999912
+                && to >= from
+                && to - from < 10000
+                && (1..=12).contains(&(from % 100))
+                && (1..=12).contains(&(to % 100)),
+            "请核对期间"
+        );
+        let n = serial(to) - serial(from) + 1;
+        let gaps = (serial(from)..=serial(to))
+            .map(month)
+            .filter(|p| !months.contains(p))
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>();
+        let ok = gaps.is_empty();
+        let mut label = format!("{from}–{to}");
+        let mut factor = 1.;
+        if !ok {
+            label += &format!(
+                " 覆盖{}/{}月 缺{}，不可年化",
+                n - gaps.len() as i64,
+                n,
+                gaps.join("、")
+            )
+        } else if n > 12 {
+            label += " 超过12个月，不年化"
+        } else if annual && n < 12 {
+            label += " 已年化";
+            factor = 12. / n as f64
+        }
+        if months
+            .range(from..=if to % 100 == 12 { to + 87 } else { to })
+            .any(|m| m % 100 > 12)
+        {
+            label += " 含调整期数据"
+        }
+        Ok(Self {
+            from,
+            to,
+            label,
+            factor,
+            ok,
+            prior: None,
+        })
+    }
+}
+pub fn periods(a: &Value, months: &Set<i64>) -> Result<Vec<Period>> {
+    let f = a["from"].as_i64().context("选择起始月")?;
+    let t = a["to"].as_i64().context("选择截止月")?;
+    Period::new(f, t, months, false)?;
+    let mode = strv(&a["mode"]);
+    let years = months
+        .iter()
+        .map(|p| p / 100)
+        .filter(|&y| {
+            y >= a["first"].as_i64().unwrap_or(0) && y <= a["last"].as_i64().unwrap_or(9999)
+        })
+        .collect::<Set<_>>();
+    let step = if a["quarter"] == true { 3 } else { 1 };
+    let mut bounds = vec![];
+    let continuous = mode == "环比分析" || mode == "分月分季度" && a["same"] != true;
+    if mode == "自定义期间" {
+        bounds = serde_json::from_value(a["ranges"].clone())?
+    } else if continuous {
+        let mut m = serial(f);
+        while m <= serial(t) {
+            let end = (m + step - 1 - m % step).min(serial(t));
+            bounds.push((month(m), month(end)));
+            m = end + 1;
+        }
+    } else {
+        for y in years {
+            let (start, end) = match mode {
+                "多年度比较" => {
+                    let mut it = months
+                        .range(y * 100 + 1..y * 100 + 100)
+                        .map(|p| (*p).min(y * 100 + 12));
+                    let first = it.next().unwrap();
+                    (first, it.last().unwrap_or(first))
+                }
+                "分月分季度" => {
+                    let m = (t % 100 - 1) / step * step + 1;
+                    (y * 100 + m, y * 100 + m + step - 1)
+                }
+                _ => {
+                    ensure!(f / 100 == t / 100, "跨年请选连续或自定义期间");
+                    (y * 100 + f % 100, y * 100 + t % 100)
+                }
+            };
+            bounds.push((start, end))
+        }
+    }
+    ensure!(!bounds.is_empty(), "期间内没有数据");
+    let mut out: Vec<Period> = vec![];
+    for (f, t) in bounds {
+        let mut p = Period::new(f, t, months, a["annual"] == true)?;
+        p.prior = if mode == "自定义期间" {
+            out.len().checked_sub(1)
+        } else if continuous {
+            out.iter().rposition(|q| {
+                serial(q.to) + 1 == serial(f)
+                    && serial(q.to) - serial(q.from) == serial(t) - serial(f)
+            })
+        } else {
+            out.iter()
+                .position(|q| q.from == f - 100 && q.to == t - 100)
+        };
+        if let Some(i) = p.prior {
+            if !out[i].ok || !p.ok {
+                p.prior = None
+            }
+        }
+        if p.prior.is_none() && !out.is_empty() {
+            p.label += " 比较期缺失或不可比"
+        }
+        out.push(p)
+    }
+    Ok(out)
+}

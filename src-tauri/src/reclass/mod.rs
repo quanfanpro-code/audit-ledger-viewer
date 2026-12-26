@@ -1,0 +1,244 @@
+use crate::{
+    db::{
+        balance,
+        query::{money, Query},
+    },
+    reports::{signed, val, Catalog, Settings, Totals},
+};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Group {
+    pub group: String,
+    pub source: String,
+    pub target: String,
+    pub dir: i64,
+    pub on: bool,
+}
+pub fn defaults() -> Vec<Group> {
+    let mut rules = vec![];
+    for (a, b) in [
+        ("应收账款", "预收账款"),
+        ("预付款项", "应付账款"),
+        ("其他应收款", "其他应付款"),
+    ] {
+        for (x, y, dir) in [(a, b, -1), (b, a, 1)] {
+            rules.push(Group {
+                group: format!("{a} ↔ {b}"),
+                source: format!("@{x}"),
+                target: format!("@{y}"),
+                dir,
+                on: true,
+            })
+        }
+    }
+    rules
+}
+pub fn save(c: &Connection, y: i64, v: &str, e: &Value) -> Result<Value> {
+    let id = &e["id"];
+    let p = id[0].as_i64().context("缺少时点")?;
+    ensure!(
+        p / 100 == y && id[1].is_string() && id[2].is_string(),
+        "无效的来源"
+    );
+    c.execute(
+        "INSERT OR REPLACE INTO adjustments VALUES(?,?,?,?,?,?)",
+        params![y, v, p, id[1].as_str(), id[2].as_str(), e.to_string()],
+    )?;
+    Ok(id.clone())
+}
+fn target<'a>(name: &str, cat: &'a Catalog, local: &'a Catalog, dir: i64) -> Result<&'a str> {
+    let r = if let Some(item) = name.strip_prefix('@') {
+        cat.get(item)
+    } else {
+        local.get(name)
+    }
+    .context("找不到唯一转入科目或直接承接项目")?;
+    ensure!(
+        matches!(r.kind.as_str(), "资产" | "负债")
+            && r.side * r.show == dir
+            && cat[&r.item].side == dir,
+        "转入项目或方向不适用"
+    );
+    Ok(&r.item)
+}
+fn part<'a>(s: &'a str, keywords: &[&str]) -> Option<&'a str> {
+    s.split('；')
+        .filter_map(|x| x.split_once(':'))
+        .find(|(k, _)| keywords.iter().any(|w| k.contains(w)))
+        .map(|(_, v)| v)
+}
+pub fn apply(
+    c: &Connection,
+    p: i64,
+    q: &Query,
+    cfg: &Settings,
+    cat: &Catalog,
+    local: &Catalog,
+    raw: &Totals,
+    t: &mut Totals,
+    v: &str,
+) -> Result<Vec<Value>> {
+    let aux = balance::build(c, q, true)?.rows;
+    let mut out = vec![];
+    let mut used = BTreeSet::new();
+    let mut granularities = BTreeMap::new();
+    for g in cfg.groups.iter().filter(|g| g.on) {
+        ensure!(matches!(g.dir, -1 | 1), "请选择余额方向");
+        let dest = target(&g.target, cat, local, g.dir)?;
+        for (code, r) in local {
+            if g.source != *code && g.source != format!("@{}", r.item) {
+                continue;
+            }
+            ensure!(
+                matches!(r.kind.as_str(), "资产" | "负债")
+                    && r.item != dest
+                    && r.side * r.show == cat[&r.item].side,
+                "来源和目标须为不同且方向确定的直接项目"
+            );
+            let contract = matches!(dest, "合同资产" | "合同负债")
+                || matches!(r.item.as_str(), "合同资产" | "合同负债");
+            let main = crate::db::setting(c, &format!("rule:{code}"))?;
+            if let Some(prev) = granularities.insert((code, g.dir), contract) {
+                ensure!(
+                    prev == contract,
+                    "{p} {code} 合同与普通规则重复使用同一来源"
+                )
+            }
+            let mut objects = BTreeMap::<String, (i64, Option<i64>, bool, String)>::new();
+            let mut has_party = false;
+            let mut sum = 0;
+            let mut unknown = false;
+            for a in aux.iter().filter(|a| a[0] == *code) {
+                let dims = &a[3];
+                let (_, party) = crate::importer::parse::primary(
+                    code,
+                    &a[1],
+                    dims,
+                    &main,
+                    dims.split('；').count(),
+                );
+                let party = if !main.is_empty() && !matches!(main.as_str(), "部门" | "项目") {
+                    part(dims, &[&main]).unwrap_or(&party)
+                } else {
+                    &party
+                };
+                if party.is_empty()
+                    && part(
+                        dims,
+                        &["客户", "供应商", "个人", "往来", "客商", "员工", "职员"],
+                    )
+                    .is_some()
+                {
+                    unknown = true;
+                    has_party = true
+                }
+                has_party |= !party.is_empty();
+                let id = part(dims, &["合同"]).unwrap_or("");
+                let obj = if contract {
+                    format!("{party} / {id}")
+                } else {
+                    party.to_string()
+                };
+                let open = p % 100 == 0;
+                let b = signed(a, if open { 4 } else { 8 })?;
+                let Some(n) = b else {
+                    unknown = true;
+                    continue;
+                };
+                let row = objects.entry(obj).or_default();
+                row.0 += n;
+                sum += n;
+                row.2 |= contract && id.is_empty();
+                if let Some(tax) = part(dims, &["增值税", "税额"]) {
+                    row.1 = Some(row.1.unwrap_or(0) + val(tax)?)
+                }
+                row.3 = if contract {
+                    if id.is_empty() {
+                        party.to_owned()
+                    } else {
+                        id.into()
+                    }
+                } else {
+                    party.to_owned()
+                };
+            }
+            if !contract && !has_party || objects.is_empty() {
+                objects.clear();
+                objects.insert(
+                    String::new(),
+                    (
+                        raw[code],
+                        None,
+                        contract || unknown && has_party,
+                        String::new(),
+                    ),
+                );
+            } else if sum != raw[code] {
+                objects.entry(String::new()).or_default().0 += raw[code] - sum;
+                unknown = true
+            }
+            for (obj, (n, tax, uncertain, aux_filter)) in objects {
+                if n.signum() != g.dir {
+                    continue;
+                }
+                ensure!(
+                    used.insert((code.clone(), obj.clone())),
+                    "{p} {code} {obj} 跨组重复转出"
+                );
+                let key = json!([p, code, obj]);
+                let data:Option<String>=c.query_row("SELECT data FROM adjustments WHERE yr=? AND version=? AND point=? AND code=? AND object=?",params![p/100,v,p,code,obj],|r|r.get(0)).optional()?;
+                let edit: Value = serde_json::from_str(data.as_deref().unwrap_or("null"))?;
+                let chosen = edit["target"]
+                    .as_str()
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or(&g.target);
+                let to = target(chosen, cat, local, g.dir)?;
+                ensure!(r.item != to, "不能转回原项目");
+                let vat = if to == "合同负债" {
+                    edit["tax"]
+                        .as_str()
+                        .filter(|x| !x.is_empty())
+                        .map(val)
+                        .transpose()?
+                        .or(tax)
+                } else {
+                    Some(0)
+                };
+                let tax = vat.unwrap_or(0);
+                ensure!(tax >= 0 && tax <= n.abs(), "税额超出可转余额");
+                let explicit = edit["amount"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(val)
+                    .transpose()?;
+                let pending = (uncertain
+                    || unknown
+                    || has_party && obj.is_empty()
+                    || vat.is_none()
+                    || to == "合同负债" && !contract)
+                    && explicit.is_none();
+                let amt = explicit.unwrap_or(n.abs() - tax);
+                ensure!(
+                    amt >= 0 && amt <= n.abs() - tax,
+                    "{code} {obj} 累计转出超过原可转余额"
+                );
+                let included = !pending && edit["include"].as_bool().unwrap_or(true);
+                let source=c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (p<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?;
+                if included {
+                    *t.entry(r.item.clone()).or_default() -=
+                        (amt + tax) * g.dir * cat[&r.item].side;
+                    *t.entry(to.into()).or_default() += amt;
+                    if tax != 0 {
+                        *t.entry("其他流动负债".into()).or_default() += tax;
+                    }
+                }
+                out.push(json!({"id":key,"point":p,"group":g.group,"code":code,"source":r.item,"object":obj,"aux":aux_filter,"target":chosen,"item":to,"dir":g.dir,"available":money(n.abs()),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
+            }
+        }
+    }
+    Ok(out)
+}

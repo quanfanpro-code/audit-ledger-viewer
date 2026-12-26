@@ -1,0 +1,970 @@
+pub mod formula;
+#[cfg(test)]
+pub fn workbook(a: &Value) -> Result<Vec<u8>> {
+    crate::analysis::excel::legacy(a)
+}
+use crate::{
+    closing::root,
+    db::{
+        self,
+        audit::sets,
+        balance,
+        query::{money, Query},
+    },
+    importer::parse::amount,
+    reclass,
+};
+use anyhow::{ensure, Context, Result};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
+pub static VERSIONS: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(include_str!("versions.json")).unwrap());
+pub const SUBTOTALS: &[(&str, &[(&str, i64)])] = &[
+    (
+        "经营收益",
+        &[
+            ("经营收入", 1),
+            ("发包及上交收入", 1),
+            ("投资收益", 1),
+            ("补助收入", 1),
+            ("经营支出", -1),
+            ("税金及附加", -1),
+            ("管理费用", -1),
+        ],
+    ),
+    (
+        "收益总额",
+        &[
+            ("经营收益", 1),
+            ("其他收入", 1),
+            ("公益支出", -1),
+            ("其他支出", -1),
+        ],
+    ),
+    (
+        "净资产变动额",
+        &[
+            ("收支净额", 1),
+            ("限定性净资产·内部转换", 1),
+            ("非限定性净资产·内部转换", 1),
+            ("限定性净资产·以前年度净资产调整", 1),
+            ("非限定性净资产·以前年度净资产调整", 1),
+            ("限定性净资产·其他直接变动", 1),
+            ("非限定性净资产·其他直接变动", 1),
+        ],
+    ),
+    (
+        "已赚保费",
+        &[
+            ("保费收入", 1),
+            ("分保费收入", 1),
+            ("分出保费", -1),
+            ("提取未到期责任准备金", -1),
+        ],
+    ),
+    (
+        "保险服务业绩",
+        &[
+            ("保险服务收入", 1),
+            ("保险服务费用", -1),
+            ("保险合同赔付和费用", -1),
+            ("亏损保险合同损益", 1),
+            ("分出保费的分摊", -1),
+            ("摊回保险服务费用", 1),
+        ],
+    ),
+];
+pub fn validate(version: &str, year: i64) -> Result<()> {
+    let t = &VERSIONS[version];
+    ensure!(
+        t.is_array() && year >= t[0].as_i64().unwrap() && year <= t[1].as_i64().unwrap(),
+        "制度或年度不适用，政府双轨不在范围内"
+    );
+    Ok(())
+}
+pub fn val(s: &str) -> Result<i64> {
+    Ok(amount(s)?.unwrap_or(0))
+}
+pub fn signed(r: &[String], i: usize) -> Result<Option<i64>> {
+    Ok(amount(&r[i + 1])?.map(|n| if r[i] == "贷" { -n } else { n }))
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Rule {
+    pub item: String,
+    pub side: i64,
+    pub show: i64,
+    pub add: i64,
+    pub kind: String,
+}
+impl Rule {
+    pub fn new(item: &str, kind: &str) -> Self {
+        let credit = matches!(kind, "负债" | "权益" | "收入" | "其中收入");
+        let loss = matches!(item, "信用减值损失" | "资产减值损失" | "亏损保险合同损益");
+        Self {
+            item: item.into(),
+            kind: kind.into(),
+            side: if credit { -1 } else { 1 },
+            show: if loss { -1 } else { 1 },
+            add: if kind == "收入" || loss {
+                1
+            } else if kind == "费用" {
+                -1
+            } else {
+                0
+            },
+        }
+    }
+    pub fn profit(&self) -> bool {
+        matches!(self.kind.as_str(), "收入" | "费用")
+    }
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub maps: BTreeMap<String, Rule>,
+    pub forms: BTreeMap<String, String>,
+    pub groups: Vec<reclass::Group>,
+    pub enabled: bool,
+    pub disclosures: BTreeMap<String, String>,
+}
+pub type Totals = BTreeMap<String, i64>;
+pub type Catalog = BTreeMap<String, Rule>;
+fn catalog(v: &str) -> Catalog {
+    let t = &VERSIONS[v];
+    let mut m = Catalog::new();
+    for (k,s)in [
+ ("资产","货币资金 应收票据 应收账款 应收款项融资 预付款项 其他应收款 存货 其他流动资产 一年内到期的非流动资产 交易性金融资产 长期应收款 长期股权投资 投资性房地产 固定资产 在建工程 工程物资 无形资产 开发支出 商誉 长期待摊费用 递延所得税资产 其他非流动资产 买入返售金融资产"),
+ ("负债","短期借款 应付票据 应付账款 预收账款 应付职工薪酬 应交税费 其他应付款 一年内到期的非流动负债 其他流动负债 长期借款 应付债券 长期应付款 预计负债 递延收益 递延所得税负债 其他非流动负债 卖出回购金融资产款"),
+ ("资产",t[4].as_str().unwrap()),("负债",t[5].as_str().unwrap())]{
+ for n in s.split_whitespace(){m.insert(n.into(),Rule::new(n,k));}}
+    let equity = match t[2].as_str().unwrap() {
+        "民非" => "限定性净资产 非限定性净资产",
+        "农集" => "资本 公积公益金 未分配收益",
+        _ => {
+            "实收资本 资本公积 其他权益工具 其他综合收益 专项储备 盈余公积 未分配利润 一般风险准备"
+        }
+    };
+    for n in equity.split_whitespace() {
+        m.insert(n.into(), Rule::new(n, "权益"));
+    }
+    let common = if t[2] == "农集" || t[2] == "民非" {
+        ""
+    } else {
+        "营业收入 营业成本 税金及附加 销售费用 管理费用 研发费用 财务费用 其他收益 投资收益 公允价值变动收益 资产减值损失 营业外收入 营业外支出 所得税费用 汇兑损益 勘探费用 净敞口套期损益 套期损益"
+    };
+    for n in common
+        .split_whitespace()
+        .chain(t[6].as_str().unwrap().split_whitespace())
+    {
+        let k = if n.ends_with("收入")
+            || n.ends_with("收益")
+            || n.ends_with("损益") && !n.starts_with("亏损")
+            || n.starts_with("摊回")
+        {
+            "收入"
+        } else {
+            "费用"
+        };
+        let mut rule = Rule::new(n, k);
+        if t[2] == "民非" && n == "资产减值损失" {
+            rule.show = 1;
+            rule.add = -1;
+        }
+        m.insert(n.into(), rule);
+    }
+    m
+}
+fn default_rule(m: &Catalog, s: &str, v: &str) -> Option<Rule> {
+    let n = root(s);
+    let name = match n {
+        "银行存款" | "库存现金" | "现金" | "其他货币资金" => "货币资金",
+        "预付账款" => "预付款项",
+        "应收款" if !m.contains_key(n) => "应收账款",
+        "坏账准备" => "应收账款",
+        "库存商品" | "原材料" | "周转材料" | "生产成本" | "在产品" | "存货跌价准备"
+        | "材料采购" | "发出商品" | "生产" => "存货",
+        "累计折旧" | "固定资产减值准备" | "固定资产清理" => "固定资产",
+        "累计摊销" | "无形资产减值准备" => "无形资产",
+        "利润分配" | "本年利润" => "未分配利润",
+        "本年收益" | "收益分配" => "未分配收益",
+        "以前年度损益调整" if !v.starts_with("小企业") => return None,
+        "保险业务收入" if v == "保险·旧准则" => "保费收入",
+        "主营业务收入" | "其他业务收入" | "收入" => "营业收入",
+        "主营业务成本" | "其他业务成本" | "其他业务支出" => "营业成本",
+        "营业费用" => "销售费用",
+        "所得税" => "所得税费用",
+        "主营业务税金及附加" => "税金及附加",
+        "资产处置损益" => "资产处置收益",
+        "公允价值变动损益" => "公允价值变动收益",
+        "股本" => "实收资本",
+        "以前年度损益调整" if v.starts_with("小企业") => "管理费用",
+        "利息收入" | "利息费用" if !m.contains_key(n) => "财务费用",
+        "以前年度净资产调整" if v.starts_with("民非·2026") => {
+            if restricted(s) {
+                "限定性净资产"
+            } else {
+                "非限定性净资产"
+            }
+        }
+        _ => n,
+    };
+    m.get(name).cloned()
+}
+fn restricted(s: &str) -> bool {
+    s.contains("限定性") && !s.contains("非限定性")
+}
+fn by_code(m: &Catalog, code: &str, v: &str) -> Option<Rule> {
+    if v.starts_with("民非") || v.starts_with("农村") {
+        return None;
+    }
+    let n = match code.get(..4)? {
+        "1001" | "1002" | "1012" => "货币资金",
+        "1121" => "应收票据",
+        "1122" => "应收账款",
+        "1123" => "预付款项",
+        "1221" => "其他应收款",
+        "1401" | "1402" | "1403" | "1405" | "1406" | "1408" => "存货",
+        "1601" | "1602" => "固定资产",
+        "1701" | "1702" => "无形资产",
+        "2001" => "短期借款",
+        "2201" => "应付票据",
+        "2202" => "应付账款",
+        "2203" => "预收账款",
+        "2211" => "应付职工薪酬",
+        "2221" => "应交税费",
+        "2241" => "其他应付款",
+        "2501" => "长期借款",
+        "4001" => "实收资本",
+        "4002" => "资本公积",
+        "4101" => "盈余公积",
+        "4103" | "4104" => "未分配利润",
+        "6001" | "6051" => "营业收入",
+        "6401" | "6402" => "营业成本",
+        "6601" => "销售费用",
+        "6602" => "管理费用",
+        "6603" => "财务费用",
+        "6801" => "所得税费用",
+        _ => return None,
+    };
+    m.get(n).cloned()
+}
+pub fn config(c: &Connection, y: i64, v: &str) -> Result<Settings> {
+    let key = format!("表样:{v}:");
+    let s = db::setting(c, &format!("{key}{y}"))?;
+    if !s.is_empty() {
+        return Ok(serde_json::from_str(&s)?);
+    }
+    let previous: Option<String> = c.query_row(
+        "SELECT max(key) FROM config WHERE key LIKE ? AND key<?",
+        rusqlite::params![format!("{key}%"), format!("{key}{y}")],
+        |r| r.get(0),
+    )?;
+    let mut cfg = Settings {
+        groups: reclass::defaults(),
+        ..Default::default()
+    };
+    if let Some(p) = previous {
+        let old: Settings = serde_json::from_str(&db::setting(c, &p)?)?;
+        cfg.maps = old.maps;
+        cfg.forms = old.forms;
+        cfg.groups = old.groups;
+        cfg.disclosures = old.disclosures
+    }
+    Ok(cfg)
+}
+fn put(t: &mut Totals, key: &str, n: i64) -> Result<()> {
+    let v = t.entry(key.into()).or_default();
+    *v = v.checked_add(n).context("汇总金额超限")?;
+    Ok(())
+}
+fn displayed(n: i64) -> String {
+    money(n)
+}
+pub fn current(k: &str) -> bool {
+    matches!(
+        k,
+        "货币资金"
+            | "应收票据"
+            | "应收账款"
+            | "应收款项融资"
+            | "预付款项"
+            | "其他应收款"
+            | "存货"
+            | "其他流动资产"
+            | "一年内到期的非流动资产"
+            | "交易性金融资产"
+            | "合同资产"
+            | "短期投资"
+            | "应收利息"
+            | "应收股利"
+            | "应付利息"
+            | "应付股利"
+            | "应付利润"
+            | "持有待售资产"
+            | "持有待售负债"
+            | "交易性金融负债"
+            | "衍生金融资产"
+            | "衍生金融负债"
+            | "买入返售金融资产"
+            | "短期借款"
+            | "应付票据"
+            | "应付账款"
+            | "预收账款"
+            | "应付职工薪酬"
+            | "应交税费"
+            | "其他应付款"
+            | "一年内到期的非流动负债"
+            | "其他流动负债"
+            | "合同负债"
+            | "卖出回购金融资产款"
+    )
+}
+fn category_totals(t: &mut Totals, m: &Catalog) -> Result<()> {
+    for k in ["资产", "负债", "权益"] {
+        let n = t
+            .iter()
+            .filter(|(item, _)| m.get(*item).is_some_and(|r| r.kind == k))
+            .map(|(_, n)| *n as i128)
+            .sum::<i128>();
+        t.insert(format!("{k}合计"), n.try_into()?);
+    }
+    t.insert(
+        "平衡差额".into(),
+        t["资产合计"] - t["负债合计"] - t["权益合计"],
+    );
+    Ok(())
+}
+fn get(t: &Totals, k: &str) -> i64 {
+    t.get(k).copied().unwrap_or(0)
+}
+pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
+    let from = a["from"].as_i64().context("缺少起始月份")?;
+    let to = a["to"].as_i64().context("缺少截止月份")?;
+    let y = from / 100;
+    ensure!(
+        from <= to && to / 100 == y && (1..=12).contains(&(from % 100)) && to % 100 <= 12,
+        "报表请选择同一年度内有效月份"
+    );
+    let saved = db::setting(c, &format!("制度:{y}"))?;
+    let v = a["version"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if saved.is_empty() {
+            if y >= 2017 {
+                "一般企业·新准则"
+            } else {
+                "一般企业·旧准则"
+            }
+        } else {
+            &saved
+        });
+    validate(v, y)?;
+    let tx = c.savepoint()?;
+    let c = &*tx;
+    let cfg: Settings = if a["settings"].is_object() {
+        serde_json::from_value(a["settings"].clone())?
+    } else {
+        config(c, y, v)?
+    };
+    let mut cfg = cfg;
+    if let Some(on) = a["reclass"].as_bool() {
+        cfg.enabled = on;
+    }
+    let cat = catalog(v);
+    let nonprofit = v.starts_with("民非");
+    let farm = v.starts_with("农村");
+    let retained = if farm {
+        "未分配收益"
+    } else {
+        "未分配利润"
+    };
+    let profit = if farm {
+        "本年净收益"
+    } else if nonprofit {
+        "收支净额"
+    } else {
+        "净利润"
+    };
+    let year = y * 100;
+    let mut points = BTreeSet::from([year, from - 1, to]);
+    if let Some(extra) = a["points"].as_array() {
+        for p in extra {
+            let p = p.as_i64().context("时点错误")?;
+            ensure!(p >= year && p <= to, "取样点不在本年度");
+            points.insert(p);
+        }
+    }
+    let mut totals: BTreeMap<i64, Totals> = BTreeMap::new();
+    let mut income = Totals::new();
+    let mut changes = Totals::new();
+    let mut trace = vec![];
+    let mut opening_trace = vec![];
+    let mut warnings = BTreeSet::new();
+    let mut detail = vec![];
+    let mut accounts = Catalog::new();
+    let mut names = BTreeMap::new();
+    let mut overrides = vec![];
+    let end = if to % 100 == 12 { to + 87 } else { to };
+    let tags=sets(c,&format!("SELECT code,sum(amt),sum(CASE WHEN why LIKE '%待核%' THEN ifnull(dr,0)-ifnull(cr,0) ELSE 0 END) FROM closing z CROSS JOIN entries e ON e.id=z.id WHERE p BETWEEN {from} AND {end} GROUP BY code"))?;
+    let mut excluded = BTreeMap::new();
+    for r in tags {
+        excluded.insert(r[0].clone(), (r[1].parse::<i64>()?, r[2].parse::<i64>()?));
+    }
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM closing z CROSS JOIN entries e ON e.id=z.id WHERE p BETWEEN ? AND ? AND why LIKE '%待核%')",[from,end],|r|r.get::<_,bool>(0))?{warnings.insert("部分结转待核，请到对方科目分析查看原行".into());}
+    let mut direct = Totals::new();
+    for row in sets(c,&format!("SELECT name,z.why,sum(ifnull(cr,0)-ifnull(dr,0)+ifnull(z.amt,0)) FROM entries e LEFT JOIN closing z ON e.id=z.id WHERE k='J' AND p BETWEEN {from} AND {end} AND (name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%本年利润%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%' OR name LIKE '%限定性净资产%' OR name LIKE '%以前年度净资产调整%') GROUP BY name,z.why"))?{
+ let n=row[2].parse::<i64>()?;
+ let key=if nonprofit{if restricted(&row[0]){"限定性净资产"}else{"非限定性净资产"}}else{retained};
+ put(&mut direct,key,n)?;
+ if nonprofit{
+ let item=if row[1]=="净资产转换"{"内部转换"}else if v.contains("2026"){"以前年度净资产调整"}else{"其他直接变动"};
+ put(&mut income,&format!("{key}·{item}"),n)?;
+ }
+ }
+    if let Some(edits) = a["edits"].as_array() {
+        for edit in edits {
+            overrides.push(reclass::save(c, y, v, edit)?)
+        }
+    }
+    let mut missing = false;
+    let mut journal = BTreeMap::new();
+    for row in sets(c,&format!("SELECT code,sum(ifnull(dr,0)-ifnull(cr,0)) FROM flows WHERE p BETWEEN {from} AND {end} GROUP BY code"))?{journal.insert(row[0].clone(),row[1].parse::<i64>()?);}
+    for &point in &points {
+        let open = point == year;
+        let q = Query {
+            from: if point == to { from } else { year + 1 },
+            to: if open { to } else { point },
+            full: true,
+            level: usize::MAX,
+            ..Default::default()
+        };
+        let rows = balance::build(c, &q, false)?.rows;
+        let mut t = Totals::new();
+        let mut raw = Totals::new();
+        let mut local = Catalog::new();
+        let mut unavailable = BTreeSet::new();
+        let mut incomplete = false;
+        for (i, r) in rows.iter().enumerate() {
+            let code = &r[0];
+            let name = &r[1];
+            if rows
+                .get(i + 1)
+                .is_some_and(|next| next[0].starts_with(code))
+            {
+                continue;
+            }
+            names.insert(code.clone(), name.clone());
+            let rule = cfg
+                .maps
+                .get(code)
+                .cloned()
+                .or_else(|| default_rule(&cat, name, v))
+                .or_else(|| {
+                    if name.is_empty()
+                        || name == code
+                        || code.len() > 4
+                            && !crate::closing::income(name)
+                            && !crate::closing::equity(name)
+                            && !name.contains("以前年度")
+                    {
+                        let matched = by_code(&cat, code, v);
+                        if matched.is_some() {
+                            warnings.insert(format!("{code} {name} 按编码推断，请复核"));
+                        }
+                        matched
+                    } else {
+                        None
+                    }
+                });
+            let Some(rule) = rule else {
+                if root(name) == "以前年度损益调整"
+                    && signed(r, if open { 4 } else { 8 })? == Some(0)
+                {
+                    continue;
+                }
+                warnings.insert(format!("{code} {name} 未映射"));
+                incomplete = true;
+                continue;
+            };
+            if rule.kind == "取消" {
+                warnings.insert(format!("{code} {name} 已取消映射"));
+                incomplete = true;
+                continue;
+            }
+            let item = rule.item.as_str();
+            ensure!(
+                cat.get(item).is_some_and(|x| x.kind == rule.kind)
+                    && matches!(rule.side, -1 | 1)
+                    && matches!(rule.show, -1 | 1)
+                    && (-1..=1).contains(&rule.add),
+                "科目 {code} 映射的制度、项目或方向无效"
+            );
+            local.insert(code.clone(), rule.clone());
+            accounts.insert(code.clone(), rule.clone());
+            let balance = signed(r, if open { 4 } else { 8 })?;
+            if balance.is_none() {
+                warnings.insert(format!("{point} {code} 余额待核 · {}", r[13]));
+                missing = true;
+                if rule.profit() {
+                    unavailable.insert("其中：未结转本期损益".to_owned());
+                    unavailable.insert(
+                        if nonprofit {
+                            if restricted(name) {
+                                "限定性净资产"
+                            } else {
+                                "非限定性净资产"
+                            }
+                        } else {
+                            retained
+                        }
+                        .to_owned(),
+                    );
+                } else {
+                    unavailable.insert(item.to_owned());
+                }
+            }
+            let n = balance.unwrap_or_default();
+            if point == from - 1 && a["readOnly"] == true {
+                let key = if rule.profit() {
+                    if nonprofit {
+                        if restricted(name) {
+                            "限定性净资产"
+                        } else {
+                            "非限定性净资产"
+                        }
+                    } else {
+                        retained
+                    }
+                } else {
+                    item
+                };
+                let displayed = balance
+                    .map(|n| {
+                        money(if rule.profit() {
+                            -n
+                        } else {
+                            n * rule.side * rule.show
+                        })
+                    })
+                    .unwrap_or_default();
+                opening_trace.push(json!({"item":key,"code":code,"name":name,"amount":displayed,"from":year+1,"to":point.max(year+1),"why":if open{format!("{y} 年初余额")}else{format!("{point} 期末 · {}",r[13])},"src":r[14],"line":r[15]}))
+            }
+            raw.insert(code.clone(), n);
+            let (removed, pending) = excluded.get(code).copied().unwrap_or_default();
+            let net = journal
+                .get(code)
+                .copied()
+                .unwrap_or(val(&r[6])? - val(&r[7])?);
+            let shown = (net - removed) * rule.side * rule.show;
+            let source = if rule.profit() {
+                let key = if nonprofit {
+                    if restricted(name) {
+                        "限定性净资产"
+                    } else {
+                        "非限定性净资产"
+                    }
+                } else {
+                    retained
+                };
+                put(&mut t, key, -n)?;
+                put(&mut t, "其中：未结转本期损益", -n)?;
+                if point == to {
+                    if r[6].is_empty() {
+                        warnings.insert(format!("{code} 区间发生额缺失"));
+                        continue;
+                    }
+                    put(&mut income, item, shown)?;
+                    put(&mut income, profit, shown * rule.add)?;
+                    if v == "一般企业·2026列报" {
+                        let category = if name.contains("终止经营") {
+                            "终止经营"
+                        } else if item == "所得税费用" {
+                            "所得税费用类"
+                        } else if matches!(item, "投资收益" | "公允价值变动收益")
+                            || name.contains("利息收入")
+                        {
+                            "投资类别"
+                        } else if item == "财务费用" {
+                            "筹资类别"
+                        } else {
+                            "经营类别"
+                        };
+                        put(&mut income, category, shown * rule.add)?;
+                        if matches!(item, "财务费用" | "投资收益" | "公允价值变动收益")
+                        {
+                            warnings
+                                .insert(format!("{code} 请按主营业务及实际用途复核{category}归属"));
+                        }
+                    }
+                    if !matches!(item, "营业外收入" | "营业外支出" | "所得税费用") {
+                        put(&mut income, "营业利润", shown * rule.add)?
+                    }
+                    if !matches!(item, "所得税费用") {
+                        put(&mut income, "利润总额", shown * rule.add)?
+                    }
+                    if item == "财务费用" {
+                        for sub in ["利息收入", "利息费用"] {
+                            if cfg.disclosures.get(code).map_or_else(
+                                || {
+                                    name.contains(sub)
+                                        || sub == "利息费用" && name.contains("利息支出")
+                                },
+                                |s| s == sub,
+                            ) {
+                                put(
+                                    &mut income,
+                                    &format!("其中：{sub}"),
+                                    if sub == "利息收入" {
+                                        removed - net
+                                    } else {
+                                        net - removed
+                                    },
+                                )?
+                            }
+                        }
+                    }
+                    put(&mut changes, key, shown * rule.add)?;
+                    income.insert(format!("科目:{code}"), shown);
+                    if nonprofit {
+                        put(&mut income, &format!("{key}·收支净额"), shown * rule.add)?
+                    }
+                }
+                shown
+            } else {
+                let value = n * rule.side * rule.show;
+                put(&mut t, item, value)?;
+                if point == to {
+                    income.insert(format!("科目:{code}"), value);
+                }
+                value
+            };
+            if point == to {
+                trace.push(json!([
+                    item,
+                    code,
+                    name,
+                    if balance.is_none() && !rule.profit() {
+                        String::new()
+                    } else {
+                        money(source)
+                    },
+                    money(net),
+                    money(removed),
+                    money(pending),
+                    balance.map(money).unwrap_or_default(),
+                    r[13],
+                    r[14],
+                    r[15]
+                ]))
+            }
+        }
+        category_totals(&mut t, &cat)?;
+        if cfg.enabled {
+            let before = t["平衡差额"];
+            detail.extend(reclass::apply(
+                c, point, &q, &cfg, &cat, &local, &raw, &mut t, v,
+            )?);
+            category_totals(&mut t, &cat)?;
+            ensure!(t["平衡差额"] == before, "重分类导致平衡差额变化");
+        }
+        if !unavailable.is_empty() || local.is_empty() || incomplete {
+            for key in unavailable {
+                t.remove(&key);
+            }
+            for key in ["平衡差额", "资产合计", "负债合计", "权益合计"] {
+                t.remove(key);
+            }
+        }
+        if t.contains_key("资产合计") && matches!(VERSIONS[v][2].as_str(), Some("企业" | "小企业"))
+        {
+            for k in ["资产", "负债"] {
+                let n = t
+                    .iter()
+                    .filter(|(s, _)| current(s) && cat.get(*s).is_some_and(|r| r.kind == k))
+                    .map(|(_, v)| *v as i128)
+                    .sum::<i128>();
+                let n = i64::try_from(n)?;
+                t.insert(format!("流动{k}合计"), n);
+                t.insert(
+                    format!("非流动{k}合计"),
+                    t[&format!("{k}合计")].checked_sub(n).context("金额超限")?,
+                );
+            }
+        }
+        totals.insert(point, t);
+    }
+    for key in overrides {
+        ensure!(
+            detail.iter().any(|r| r["id"] == key),
+            "重分类来源已变或已停用，刷新后重试"
+        )
+    }
+    let initial = &totals[&(from - 1)];
+    let closing = &totals[&to];
+    let mut checks = vec![];
+    for key in if nonprofit {
+        vec!["限定性净资产", "非限定性净资产"]
+    } else {
+        vec![retained]
+    } {
+        let begin = get(initial, key);
+        let net = get(&changes, key);
+        let delta = get(&direct, key);
+        let calc = begin + net + delta;
+        let actual = get(closing, key);
+        let known = initial.contains_key(key) && closing.contains_key(key);
+        checks.push(json!([
+            key,
+            initial.get(key).copied().map(money).unwrap_or_default(),
+            money(net),
+            money(delta),
+            if initial.contains_key(key) {
+                money(calc)
+            } else {
+                String::new()
+            },
+            closing.get(key).copied().map(money).unwrap_or_default(),
+            if known {
+                money(actual - calc)
+            } else {
+                "待核".into()
+            }
+        ]));
+        if farm && initial.contains_key(key) {
+            income.insert("年末未分配收益".into(), calc);
+        }
+        if nonprofit {
+            income.insert(format!("{key}·本期变动"), net + delta);
+            if initial.contains_key(key) {
+                income.insert(format!("{key}·期末"), calc);
+            }
+        }
+    }
+    if nonprofit || farm {
+        income.remove("营业利润");
+        income.remove("利润总额");
+    }
+    if !names.is_empty() {
+        income.entry(profit.into()).or_default();
+    }
+    if v == "一般企业·2026列报" {
+        income.remove("营业利润");
+        income.remove("利润总额");
+        let op = get(&income, "经营类别");
+        let both = op + get(&income, "投资类别");
+        let cont = both + get(&income, "筹资类别") + get(&income, "所得税费用类");
+        for (k, n) in [
+            ("经营利润", op),
+            ("经营及投资利润", both),
+            ("持续经营利润", cont),
+        ] {
+            income.insert(k.into(), n);
+        }
+    }
+    if matches!(VERSIONS[v][2].as_str(), Some("银行" | "证券")) {
+        for (k, plus, minus) in [
+            ("利息净收入", "利息收入", "利息支出"),
+            ("手续费及佣金净收入", "手续费及佣金收入", "手续费及佣金支出"),
+        ] {
+            if income.contains_key(plus) || income.contains_key(minus) {
+                income.insert(k.into(), get(&income, plus) - get(&income, minus));
+            }
+        }
+    }
+    if v == "一般企业·2026列报" {
+        warnings.insert(
+            "2026年发布的新列报准则分批自2027年起执行，2026年样表用于衔接测算，须核实适用年度"
+                .into(),
+        );
+    }
+    if nonprofit {
+        for (kind, name) in [("收入", "收入合计"), ("费用", "费用合计")] {
+            let mut values = cat
+                .iter()
+                .filter(|(_, rule)| rule.kind == kind)
+                .filter_map(|(k, _)| income.get(k).copied())
+                .peekable();
+            if values.peek().is_some() {
+                let total = values.map(i128::from).sum::<i128>();
+                income.insert(name.into(), total.try_into()?);
+            }
+        }
+    }
+    if farm && initial.contains_key(retained) {
+        income.insert("年初未分配收益".into(), get(initial, retained));
+        income.insert("其他转入及分配净额".into(), get(&direct, retained));
+    }
+    for &(name, parts) in SUBTOTALS {
+        if parts.iter().any(|(item, _)| income.contains_key(*item))
+            && match name {
+                "经营收益" | "收益总额" => farm,
+                "净资产变动额" => nonprofit,
+                "已赚保费" => v == "保险·旧准则",
+                "保险服务业绩" => v == "保险·新准则",
+                _ => true,
+            }
+        {
+            let total = parts
+                .iter()
+                .map(|(k, sign)| get(&income, k) as i128 * *sign as i128)
+                .sum::<i128>();
+            income.insert(name.into(), total.try_into()?);
+        }
+    }
+    let mut env = income.clone();
+    env.extend(closing.clone());
+    for k in cfg.forms.keys() {
+        ensure!(
+            !cat.contains_key(k) && !env.contains_key(k) && !k.trim().is_empty(),
+            "自定义项目不得覆盖内置项目"
+        )
+    }
+    let (custom, notices) = formula::checked(&cfg.forms, &env)?;
+    warnings.extend(notices);
+    let inputs = env
+        .iter()
+        .filter(|(k, _)| cfg.forms.values().any(|s| s.contains(k.as_str())))
+        .map(|(k, n)| (k.clone(), money(*n)))
+        .collect::<BTreeMap<_, _>>();
+    income.retain(|s, _| !s.starts_with("科目:"));
+    income.extend(custom);
+    if !overlap_safe(&cfg, &cat) {
+        anyhow::bail!("不允许转入合计、其中项、公式项或不适用项目")
+    }
+    if missing {
+        warnings.insert("资料不完整，仅列已知部分，不据此认定平衡".into());
+    }
+    if names.is_empty() {
+        warnings.insert("区间没有可用账簿".into());
+    }
+    if saved != v && !saved.is_empty() {
+        warnings.insert("制度版本已切换，人工映射请重新复核".into());
+    }
+    if a["readOnly"] != true
+        && (a["save"] == true
+            || a["edits"].is_array()
+            || db::setting(c, &format!("表样:{v}:{y}"))?.is_empty())
+    {
+        db::put(c, &format!("表样:{v}:{y}"), &serde_json::to_string(&cfg)?)?;
+    }
+    if a["save"] == true {
+        db::put(c, &format!("制度:{y}"), v)?
+    }
+    let mut bs = totals
+        .values()
+        .flat_map(|t| t.keys())
+        .chain(cat.iter().filter(|(_, r)| !r.profit()).map(|(n, _)| n))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|k| {
+            let mut row = vec![k.clone()];
+            for t in totals.values() {
+                row.push(t.get(k).copied().map(displayed).unwrap_or_default())
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    // 保留历史映射和已取到的值，仅隐藏其他行业的空白备选行。
+    let industry = VERSIONS[v][2].as_str().unwrap();
+    let financial = matches!(industry, "银行" | "证券" | "保险");
+    bs.retain(|row| {
+        if row[1..].iter().any(|x| !x.is_empty()) {
+            return true;
+        }
+        match row[0].as_str() {
+            "买入返售金融资产" | "卖出回购金融资产款" | "一般风险准备" => {
+                financial
+            }
+            "应收款项融资" => industry == "企业" && !v.contains("旧"),
+            "商誉"
+            | "交易性金融资产"
+            | "递延所得税资产"
+            | "递延所得税负债"
+            | "应付债券"
+            | "其他权益工具"
+            | "其他综合收益" => financial || industry == "企业",
+            "存货"
+            | "其他流动资产"
+            | "其他流动负债"
+            | "一年内到期的非流动资产"
+            | "一年内到期的非流动负债" => !financial,
+            _ => true,
+        }
+    });
+    bs.sort_by_key(|r| match r[0].as_str() {
+        "流动资产合计" | "非流动资产合计" => 1,
+        "流动负债合计" | "非流动负债合计" => 3,
+        "资产合计" => 1,
+        "负债合计" => 3,
+        "权益合计" => 6,
+        "平衡差额" => 7,
+        "其中：未结转本期损益" => 5,
+        _ => match cat.get(&r[0]).map(|v| v.kind.as_str()) {
+            Some("资产") => 0,
+            Some("负债") => 2,
+            _ => 4,
+        },
+    });
+    let mut pl = income
+        .keys()
+        .chain(cfg.forms.keys())
+        .chain(cat.iter().filter(|(_, r)| r.profit()).map(|(n, _)| n))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|k| {
+            vec![
+                k.clone(),
+                income.get(k).copied().map(money).unwrap_or_default(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    pl.retain(|row| {
+        !row[1].is_empty()
+            || match row[0].as_str() {
+                "研发费用" | "勘探费用" => industry == "企业",
+                "净敞口套期损益" | "套期损益" | "公允价值变动收益" | "汇兑损益" | "其他收益" => {
+                    industry != "小企业"
+                }
+                "营业成本" | "销售费用" | "管理费用" | "财务费用" => !financial,
+                _ => true,
+            }
+    });
+    pl.sort_by_key(|r| match r[0].as_str() {
+        "营业收入" | "经营收入" | "保险服务收入" => 0,
+        "营业成本" | "经营支出" | "收入合计" => 2,
+        "经营收益" | "费用合计" | "已赚保费" | "保险服务业绩" => 4,
+        "营业利润" | "经营利润" => 4,
+        "营业外收入" | "营业外支出" | "经营及投资利润" => 5,
+        "利润总额" | "持续经营利润" => 6,
+        "收益总额" => 6,
+        "所得税费用" => 7,
+        "净利润" | "本年净收益" | "收支净额" => 8,
+        "年末未分配收益" | "净资产变动额" => 9,
+        _ => {
+            if cat.get(&r[0]).is_some_and(|x| x.kind == "收入") {
+                1
+            } else {
+                3
+            }
+        }
+    });
+    let result = json!({"version":v,"versions":&*VERSIONS,"title":VERSIONS[v][3],"settings":cfg,"catalog":cat,"names":names,"accounts":accounts,"points":points,"balance":bs,"income":pl,"checks":checks,"trace":trace,"openingTrace":opening_trace,"detail":detail,"warnings":warnings});
+    let mut result = result;
+    result["inputs"] = json!(inputs);
+    tx.commit()?;
+    Ok(result)
+}
+fn overlap_safe(cfg: &Settings, cat: &Catalog) -> bool {
+    cfg.groups.iter().all(|g| {
+        !g.on
+            || !g.target.starts_with('@')
+            || cat
+                .get(&g.target[1..])
+                .is_some_and(|r| matches!(r.kind.as_str(), "资产" | "负债"))
+    })
+}

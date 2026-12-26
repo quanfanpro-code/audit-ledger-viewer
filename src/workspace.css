@@ -1,0 +1,325 @@
+.real aside:not(.small) {
+  width: 168px;
+}
+.real nav section {
+  margin: 8px 0 13px;
+}
+.real nav button {
+  padding-left: 17px;
+}
+.real .group {
+  font-size: 12px;
+  color: #9cb5d1;
+  height: 30px;
+  padding-left: 14px;
+}
+.real .import {
+  background: #2567d4;
+  color: white;
+  margin-bottom: 4px;
+  text-align: center;
+  padding: 0;
+}
+.real .tabs {
+  overflow: auto;
+  min-height: 46px;
+  flex-shrink: 0;
+}
+.real .tabs button {
+  white-space: nowrap;
+  padding: 0 12px;
+}
+.real header strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 42%;
+}
+.real .filters {
+  gap: 6px;
+  min-height: 0;
+  border-bottom: 1px solid #ebeff6;
+}
+.real .filters input,
+.real .filters input:first-of-type {
+  width: 112px;
+  padding: 0 6px;
+  min-width: 0;
+}
+.real input[type='checkbox'] {
+  width: auto !important;
+  min-width: 0;
+  height: auto;
+  accent-color: #2264cf;
+}
+.real .filters input[type='date'],
+.real .filters input[type='month'] {
+  width: 136px;
+}
+.real .actions {
+  min-height: 44px;
+  padding: 6px 12px;
+  color: #3e5976;
+}
+.actions span,
+.actions b {
+  white-space: nowrap;
+}
+.real footer > div {
+  min-height: 24px;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.real footer small {
+  color: #356498;
+  overflow-wrap: anywhere;
+}
+.real .grid [data-col='20'],
+.real .grid [data-col='21'] {
+  cursor: pointer;
+  text-align: center;
+  color: #145cce;
+  font-size: 18px;
+}
+.real .grid [data-col='1'] {
+  color: #1859ae;
+  cursor: pointer;
+}
+.real .grid [data-col='6'],
+.real .grid [data-col='7'] {
+  font-family: inherit;
+  font-size: inherit;
+}
+.welcome {
+  margin: 15vh auto;
+  padding: 48px 54px;
+  border: 1px solid #dae4f2;
+  border-radius: 12px;
+  background: white;
+  box-shadow: 0 10px 40px #2148700a;
+  min-width: 58%;
+}
+.eyebrow {
+  color: #235fb8;
+  font-weight: 600;
+  letter-spacing: 2px;
+}
+.welcome h1 {
+  font-size: 30px;
+  font-weight: 600;
+  margin: 16px 0;
+}
+.welcome p {
+  color: #586b84;
+  line-height: 2;
+  margin: 0 0 30px;
+}
+.welcome button {
+  height: 40px;
+  margin-right: 12px;
+  padding: 0 24px;
+}
+.veil {
+  position: fixed;
+  inset: 0;
+  background: #152e4866;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+}
+.dialog,
+.pop {
+  padding: 16px;
+  border-radius: 10px;
+  background: white;
+  box-shadow: 0 10px 48px #16294036;
+}
+.dialog {
+  width: 94vw;
+  max-height: 93vh;
+  display: flex;
+  flex-direction: column;
+}
+.dialog > .tools {
+  border-bottom: 1px solid #e2e9f3;
+  padding-top: 0;
+}
+.dialog .tools {
+  min-height: auto;
+  padding-left: 0;
+  gap: 6px;
+}
+.dialog .tools input,
+.dialog .tools input:first-of-type {
+  min-width: 0;
+  width: 106px;
+  padding: 0 5px;
+}
+.dialog .tools input[type='number'] {
+  width: 56px;
+}
+.dialog .scroll {
+  padding: 10px;
+}
+.sheet-tabs {
+  display: flex;
+  gap: 6px;
+  overflow: auto;
+  padding-bottom: 6px;
+}
+.sheet-tabs button {
+  white-space: nowrap;
+}
+.mapping {
+  display: flex;
+  gap: 6px;
+  overflow: auto;
+  padding: 8px 0 12px;
+}
+.mapping label {
+  width: 136px;
+  flex-shrink: 0;
+  display: grid;
+  gap: 4px;
+  background: #f3f7fc;
+  padding: 8px;
+  font-size: 13px;
+}
+.mapping label > * {
+  width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mapping input {
+  padding: 0 5px;
+}
+.trial {
+  line-height: 1.7;
+  font-size: 13px;
+  margin-top: 8px;
+}
+.trial p {
+  margin: 6px 0;
+}
+.compare {
+  display: flex;
+  gap: 24px;
+  background: #f5f8fc;
+  padding: 10px;
+  max-height: 180px;
+  overflow: auto;
+}
+.checks {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.checks span {
+  padding: 3px 8px;
+  background: #eef8f6;
+  color: #167867;
+  border-radius: 4px;
+}
+.warn,
+.checks .warn {
+  color: #a34214;
+  background: #fff3e8;
+}
+.batch,
+summary {
+  display: block;
+  padding: 7px;
+  cursor: pointer;
+  border-bottom: 1px solid #edf0f6;
+}
+.pop {
+  max-width: 85vw;
+  max-height: 82vh;
+  overflow: auto;
+  padding: 28px;
+}
+.pop button {
+  margin: 4px;
+}
+.busy,
+.error {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  background: #193653;
+  color: white;
+  padding: 12px 20px;
+  border-radius: 8px;
+  box-shadow: 0 6px 18px #1234;
+}
+.error {
+  background: #993e20;
+  max-width: 88vw;
+  overflow-wrap: anywhere;
+  max-height: 50vh;
+  overflow: auto;
+}
+.error button {
+  color: #993e20;
+}
+.exit-demo {
+  flex: none;
+  margin: 6px 9px;
+  padding: 0;
+  text-align: center;
+  color: #ecf3ff;
+  background: #1c3b63;
+}
+
+.real .preferences {
+  width: 430px;
+  padding: 22px 28px;
+}
+.preferences label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 8px 0;
+}
+.preferences select {
+  width: 205px;
+}
+.preferences p {
+  line-height: 1.6;
+  color: #53647a;
+}
+.real .stage .sheet table {
+  font-size: inherit;
+}
+.real[data-theme='青绿'] aside {
+  background: #103d3b;
+}
+.real[data-theme='青绿'] :is(.primary, .import, nav button.current) {
+  background: #08796c;
+  color: white;
+}
+.real[data-theme='青绿'] :is(.row.header, .sheet th, .row.header button) {
+  background: #dcf2ea;
+  color: #134e49;
+}
+.real[data-theme='暖白'] aside {
+  background: #493932;
+}
+.real[data-theme='暖白'] :is(.primary, .import, nav button.current) {
+  background: #97603b;
+  color: white;
+}
+.real[data-theme='暖白'] :is(.row.header, .sheet th, .row.header button) {
+  background: #f7ecd8;
+  color: #5f4637;
+}
+.real[data-theme='暖白']
+  :is(
+    .row:not(.header) span:not([aria-selected='true']),
+    .sheet td:not(.pick, .hit)
+  ) {
+  background-color: #fffaf0;
+}

@@ -1,0 +1,521 @@
+use super::read::Sheet;
+use anyhow::{ensure, Result};
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+pub struct Card {
+    pub file: String,
+    pub sheet: String,
+    pub format: String,
+    pub header: usize,
+    pub depth: usize,
+    pub kind: String,
+    pub labels: Vec<String>,
+    pub fields: Vec<String>,
+    pub sample: Vec<String>,
+    pub sig: String,
+    pub period: String,
+    pub cover: String,
+    pub cumulative: bool,
+    pub known: bool,
+    pub warning: String,
+    pub org: String,
+    pub book: String,
+}
+pub fn field(s: &str) -> String {
+    let has = |parts: &[&str]| parts.iter().any(|p| s.contains(p));
+    let f = if has(&[
+        "科目编码",
+        "科目代码",
+        "科目编号",
+        "科目号",
+        "科目代号",
+        "科目码",
+        "AccountNumber",
+        "HKONT",
+        "RACCT",
+    ]) || matches!(
+        s,
+        "编码" | "总账科目" | "总帐科目" | "G/LAccount" | "GLAccount"
+    ) {
+        "科目编码"
+    } else if has(&[
+        "科目名称",
+        "科目全称",
+        "科目名",
+        "G/LAccountName",
+        "AccountName",
+        "总账科目长文本",
+        "短文本",
+    ]) || s == "名称"
+    {
+        "科目名称"
+    } else if has(&[
+        "核算组织",
+        "公司",
+        "主体",
+        "核算单位",
+        "企业名称",
+        "CompanyCode",
+        "BUKRS",
+    ]) {
+        "公司"
+    } else if has(&["账簿", "账套", "Ledger", "RLDNR"]) {
+        "账簿"
+    } else if has(&["状态", "作废", "过账标志"]) {
+        "状态"
+    } else if has(&["日期", "凭证时间", "PostingDate", "记账时间", "BUDAT"]) {
+        "日期"
+    } else if has(&["年度", "年份", "FiscalYear", "GJAHR"]) {
+        "年度"
+    } else if has(&["期间", "月份", "会计期", "PostingPeriod", "MONAT"]) || s == "月" {
+        "期间"
+    } else if has(&["凭证类别", "凭证类型", "凭证种类", "凭证字"]) && !s.contains("号")
+    {
+        "凭证字"
+    } else if has(&[
+        "凭证号",
+        "凭证编号",
+        "凭证代码",
+        "DocumentNumber",
+        "会计凭证号",
+        "BELNR",
+        "凭证字号",
+        "凭证号码",
+        "字号",
+        "凭证No",
+    ]) || s == "凭证"
+    {
+        "凭证号"
+    } else if has(&[
+        "摘要",
+        "业务说明",
+        "业务内容",
+        "行项目文本",
+        "ItemText",
+        "SGTXT",
+    ]) {
+        "摘要"
+    } else if has(&["单价"]) {
+        "单价"
+    } else if has(&["数量"]) {
+        "数量"
+    } else if has(&["计量单位"]) || s == "单位" {
+        "单位"
+    } else if has(&["汇率"]) {
+        "汇率"
+    } else if has(&["币种", "货币名称"]) {
+        "币种"
+    } else if has(&["原币", "外币"]) && !has(&["本位币", "本币"]) {
+        if s.contains('贷') {
+            "原币贷"
+        } else {
+            "原币借"
+        }
+    } else if has(&["启用辅助", "辅助核算标志"]) {
+        "启用辅助"
+    } else if has(&["辅助类别", "辅助类型", "核算类别", "核算项目类别"]) {
+        "类别"
+    } else if has(&["产品", "项目"]) && !has(&["辅助项目", "核算项目", "行项目"]) {
+        return if s.contains("产品") {
+            "维度:产品".into()
+        } else {
+            "维度:项目".into()
+        };
+    } else if has(&["辅助", "核算维度", "核算项目"]) {
+        "辅助"
+    } else if has(&[
+        "客户",
+        "供应商",
+        "项目",
+        "部门",
+        "员工",
+        "职员",
+        "个人",
+        "往来单位",
+        "产品",
+        "物料",
+        "银行账户",
+        "账号",
+        "开户行",
+        "贷款行",
+        "仓库",
+        "车辆",
+        "自定义",
+        "合同",
+        "增值税",
+        "税额",
+        "客商",
+    ]) {
+        return format!(
+            "维度:{}",
+            s.trim_end_matches("名称").trim_end_matches("编码")
+        );
+    } else if has(&["分录号", "分录行", "行号"]) {
+        "分录号"
+    } else {
+        let side = if has(&[
+            "方向",
+            "借/贷标识",
+            "Debit/Credit",
+            "SHKZG",
+            "借贷",
+            "借/贷",
+        ]) {
+            "方向"
+        } else if s.contains("Debit") || s.contains('借') || s.contains("收入") {
+            "借"
+        } else if s.contains("Credit") || s.contains('贷') || s.contains("付出") {
+            "贷"
+        } else {
+            "金额"
+        };
+        for (words, prefix) in [
+            (&["期初", "月初"][..], "期初"),
+            (&["年初"][..], "年初"),
+            (&["期末", "月末", "年末"][..], "期末"),
+            (&["累计", "累积"][..], "累计"),
+        ] {
+            if has(words) {
+                return format!("{prefix}{side}");
+            }
+        }
+        if side != "金额"
+            || has(&[
+                "金额",
+                "发生额",
+                "本币",
+                "本位币",
+                "AmountinLocalCurrency",
+                "DMBTR",
+            ])
+        {
+            side
+        } else {
+            ""
+        }
+    };
+    f.to_owned()
+}
+pub fn skip(s: &Sheet, card: &Card, i: usize) -> bool {
+    let row = &s.rows[i];
+    if row.iter().all(|v| v.trim().is_empty()) {
+        return true;
+    }
+    let field = |name: &str| {
+        card.fields
+            .iter()
+            .position(|x| x == name)
+            .and_then(|j| row.get(j))
+            .map_or("", |x| x.trim())
+    };
+    let code = field("科目编码");
+    // 有实际凭证和科目的行即使摘要恰好为“小计”也不能丢失。
+    if !code.is_empty()
+        && code.as_bytes()[0].is_ascii_digit()
+        && field("凭证号").bytes().any(|x| x.is_ascii_digit())
+    {
+        return false;
+    }
+    let start = card.header - 1;
+    if s.rows[start..start + card.depth].iter().any(|h| {
+        let same = |a: &String, b: &String| a.trim() == b.trim();
+        h.iter().filter(|x| !x.trim().is_empty()).count() >= 2
+            && h.iter().zip(row).all(|(a, b)| same(a, b))
+            && h.iter()
+                .skip(row.len())
+                .chain(row.iter().skip(h.len()))
+                .all(|x| x.trim().is_empty())
+    }) {
+        return true;
+    }
+    let label = |v: &str| {
+        matches!(
+            v.trim()
+                .trim_end_matches(['：', ':'])
+                .replace([' ', '　'], "")
+                .as_str(),
+            "承前页"
+                | "过次页"
+                | "转次页"
+                | "本页小计"
+                | "本页合计"
+                | "本月合计"
+                | "本年累计"
+                | "本期合计"
+                | "累计"
+                | "小计"
+                | "合计"
+                | "总计"
+                | "期初余额"
+                | "期末余额"
+        )
+    };
+    if !field("凭证号").is_empty() && !label(field("凭证号")) && !label(code) {
+        return false;
+    }
+    label(code)
+        || label(field("科目名称"))
+        || label(field("摘要"))
+        || label(field("凭证号"))
+        || row.first().is_some_and(|v| label(v))
+}
+pub fn template(card: &Card) -> Result<String> {
+    Ok(serde_json::to_string(&(
+        card.kind.clone(),
+        card.labels
+            .iter()
+            .cloned()
+            .zip(card.fields.clone())
+            .collect::<BTreeMap<_, _>>(),
+    ))?)
+}
+pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: bool) -> Result<Card> {
+    let mut card = Card {
+        file: s.file.clone(),
+        sheet: s.sheet.clone(),
+        format: s.format.clone(),
+        ..Default::default()
+    };
+    let clean = |s: &str| s.replace([' ', '\n', '\r', '　', '\t'], "");
+    let head = if start > 0 {
+        start - 1
+    } else {
+        s.rows
+            .iter()
+            .take(100)
+            .enumerate()
+            .find_map(|(i, row)| {
+                let direct = row.iter().any(|l| field(&clean(l)) == "科目编码");
+                let group = row
+                    .iter()
+                    .any(|l| matches!(clean(l).as_str(), "科目" | "会计科目" | "总账科目"));
+                let child = s.rows.get(i + 1).is_some_and(|next| {
+                    next.iter().any(|x| {
+                        matches!(
+                            clean(x).as_str(),
+                            "编码" | "代码" | "编号" | "科目编码" | "科目代码"
+                        )
+                    })
+                });
+                (direct && row.iter().filter(|s| !s.trim().is_empty()).count() > 1
+                    || group && child)
+                    .then_some(i)
+            })
+            .unwrap_or(0)
+    };
+    ensure!(head < s.rows.len(), "表头超出范围");
+    let mut n = 1;
+    if depth == 0 {
+        while n < 4
+            && s.rows.get(head + n).is_some_and(|r| {
+                r.iter()
+                    .filter(|v| {
+                        matches!(
+                            clean(v).as_str(),
+                            "借方"
+                                | "贷方"
+                                | "借"
+                                | "贷"
+                                | "金额"
+                                | "方向"
+                                | "本币"
+                                | "本位币"
+                                | "原币"
+                                | "借方金额"
+                                | "贷方金额"
+                                | "本币金额"
+                                | "本位币金额"
+                                | "原币金额"
+                                | "编码"
+                                | "代码"
+                                | "名称"
+                                | "编号"
+                                | "凭证编号"
+                                | "记账日期"
+                                | "科目代码"
+                                | "科目编码"
+                                | "科目名称"
+                                | "余额"
+                                | "数量"
+                                | "单价"
+                        )
+                    })
+                    .count()
+                    >= 2
+            })
+        {
+            n += 1
+        }
+    } else {
+        n = depth
+    }
+    ensure!(n <= 8 && head + n <= s.rows.len(), "请核对表头行数");
+    card.header = head + 1;
+    card.depth = n;
+    let header = &s.rows[head..head + n];
+    let width = header.iter().map(Vec::len).max().unwrap_or(0);
+    let mut labels = vec![String::new(); width];
+    for (i, row) in header.iter().enumerate() {
+        let mut last = String::new();
+        for (j, label) in labels.iter_mut().enumerate() {
+            let mut v = row
+                .get(j)
+                .cloned()
+                .unwrap_or_default()
+                .replace([' ', '\n', '\r', '　'], "");
+            if !v.is_empty() {
+                last = v.clone()
+            } else if let Some(&(_, left, _, _)) = s
+                .merges
+                .iter()
+                .find(|&&(y, x, _, end)| y == head + i && x < j && j <= end)
+            {
+                v = row.get(left).map(|s| clean(s)).unwrap_or_default();
+            } else if i + 1 < n && header[i + 1].get(j).is_some_and(|x| !x.is_empty()) {
+                v = last.clone()
+            }
+            label.push_str(&v)
+        }
+    }
+    let mut seen = HashSet::new();
+    for (i, v) in labels.iter_mut().enumerate() {
+        card.fields.push(field(v));
+        if v.is_empty() || !seen.insert(v.clone()) {
+            *v = format!("{v}#{}", i + 1)
+        }
+    }
+    card.labels = labels;
+    card.sample = s
+        .rows
+        .iter()
+        .skip(head + n)
+        .find(|r| r.iter().any(|v| !v.is_empty()))
+        .cloned()
+        .unwrap_or_default();
+    let pre = s.rows[..head]
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = format!("{} {} {pre}", s.file, s.sheet);
+    let period = Regex::new(r"((?:19|20)\d\d)[年./\- ]?(\d{1,2})(?:月|期|\D|$)")?;
+    if let Some(m) = period.captures_iter(&title).last() {
+        card.period = format!("{}{:02}", &m[1], m[2].parse::<u32>()?)
+    }
+    let range = Regex::new(r"((?:19|20)\d\d)年?\s*0?1[月期]?\s*(?:至|到|~|—|-)\s*(\d{1,2})[月期]")?
+        .captures(&title);
+    if let Some(m) = &range {
+        card.period = format!("{}{:02}", &m[1], m[2].parse::<u32>()?)
+    }
+    for cap in Regex::new(
+        r"(核算组织|核算单位|单位名称|公司名称|公司|账簿名称|账簿|账套)[：: ]+\s*([^ ,，;\n]+)",
+    )?
+    .captures_iter(&pre)
+    {
+        let dst = if cap[1].starts_with('账') {
+            &mut card.book
+        } else {
+            &mut card.org
+        };
+        ensure!(dst.is_empty() || dst == &cap[2], "{}", super::MIX);
+        *dst = cap[2].to_string()
+    }
+    let has = |x: &str| card.fields.iter().any(|v| v == x);
+    let detail = has("凭证号");
+    let aux = [
+        "辅助明细",
+        "辅助核算明细",
+        "辅助余额",
+        "辅助核算余额",
+        "辅助账",
+        "项目余额",
+    ]
+    .iter()
+    .any(|s| title.contains(s));
+    card.kind = match (has("科目编码"), detail, aux) {
+        (false, _, _) => "",
+        (true, true, false) => "J",
+        (true, true, true) => "A",
+        (true, false, true) => "H",
+        _ => "B",
+    }
+    .into();
+    card.cumulative = !detail
+        && (has("累计借") && !has("借")
+            || pre.contains("累计")
+            || pre.contains("1至")
+            || range.is_some());
+    card.cover = if title.contains("不含调整") || title.contains("不含13期") {
+        "12"
+    } else if title.contains("含13期") {
+        "13"
+    } else {
+        ""
+    }
+    .into();
+    let mut sorted = card.labels.clone();
+    sorted.sort();
+    card.sig = serde_json::to_string(&(if aux { "辅" } else { "主" }, sorted))?;
+    if !auto {
+        let old: Option<String> = c
+            .query_row(
+                "SELECT mapping FROM templates WHERE sig=?",
+                [&card.sig],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(old) = old {
+            let (kind, map): (String, BTreeMap<String, String>) = serde_json::from_str(&old)?;
+            card.kind = kind;
+            card.fields = card
+                .labels
+                .iter()
+                .map(|s| map.get(s).cloned().unwrap_or_default())
+                .collect();
+            card.known = true;
+        }
+    }
+    if !card.known {
+        for key in [
+            "借",
+            "贷",
+            "金额",
+            "科目编码",
+            "凭证号",
+            "期间",
+            "期初金额",
+            "期末金额",
+        ] {
+            let ids: Vec<_> = card
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| *v == key)
+                .map(|(i, _)| i)
+                .collect();
+            if ids.len() > 1 {
+                let preferred: Vec<_> = ids
+                    .iter()
+                    .filter(|&&i| {
+                        card.labels[i].contains("本位币") || card.labels[i].contains("本币")
+                    })
+                    .collect();
+                if preferred.len() == 1 {
+                    for &i in &ids {
+                        if i != *preferred[0] {
+                            card.fields[i].clear()
+                        }
+                    }
+                } else {
+                    card.warning.push_str(&format!("多个{key}列，须指定。"))
+                }
+            }
+        }
+    }
+    Ok(card)
+}

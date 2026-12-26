@@ -1,0 +1,339 @@
+pub mod mapping;
+pub mod parse;
+pub mod read;
+use crate::db::{
+    self,
+    audit::{self, sets},
+};
+use anyhow::{ensure, Context, Result};
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use mapping::{identify, Card};
+use read::Sheet;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const MIX: &str = "本软件仅支持单体账套，请先拆分或选定单一主体、单一账簿后再导入";
+#[derive(Default)]
+pub struct Batch {
+    pub sheets: Vec<Sheet>,
+    pub cards: Vec<Card>,
+    pub summary: Value,
+    pub org: String,
+    pub book: String,
+}
+pub fn dimensions(c: &Connection, table: &str) -> Result<()> {
+    let mut kinds: HashMap<_, HashSet<String>> = HashMap::new();
+    let mut stmt = c.prepare(&format!(
+        "SELECT DISTINCT p,code,dims FROM {table} WHERE dims!=''"
+    ))?;
+    let mut data = stmt.query([])?;
+    while let Some(r) = data.next()? {
+        let key = (r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+        let dim: String = r.get(2)?;
+        kinds.entry(key).or_default().extend(
+            dim.split('；')
+                .filter_map(|x| x.split_once(':').map(|v| v.0.to_owned())),
+        );
+    }
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let rules = sets(
+        c,
+        "SELECT substr(key,6),value FROM config WHERE key LIKE 'rule:%'",
+    )?
+    .into_iter()
+    .map(|r| (r[0].clone(), r[1].clone()))
+    .collect::<HashMap<_, _>>();
+    let id = if table == "stage" { "rowid" } else { "id" };
+    let mut stmt = c.prepare(&format!(
+        "SELECT {id},p,code,name,dims FROM {table} WHERE dims!=''"
+    ))?;
+    let mut update = c.prepare(&format!("UPDATE {table} SET main=?,party=? WHERE {id}=?"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let key = (r.get::<_, i64>(1)?, r.get::<_, String>(2)?);
+        let (a, b) = parse::primary(
+            &key.1,
+            &r.get::<_, String>(3)?,
+            &r.get::<_, String>(4)?,
+            rules.get(&key.1).map_or("", String::as_str),
+            kinds[&key].len(),
+        );
+        update.execute(params![a, b, r.get::<_, i64>(0)?])?;
+    }
+    Ok(())
+}
+pub fn raw(c: &Connection, id: i64) -> Result<(Sheet, Card)> {
+    let (blob, card): (Vec<u8>, String) =
+        c.query_row("SELECT raw,card FROM sources WHERE id=?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    Ok((
+        serde_json::from_reader(ZlibDecoder::new(blob.as_slice()))?,
+        serde_json::from_str(&card)?,
+    ))
+}
+pub fn history(c: &Connection) -> Result<Value> {
+    Ok(
+        json!({"batches":sets(c,"SELECT id,file,sheet,created,sig FROM sources ORDER BY id DESC")?,"templates":sets(c,"SELECT sig,mapping FROM templates")?,"history":sets(c,"SELECT id,summary FROM history ORDER BY id DESC LIMIT 20")?,"rules":sets(c,"SELECT substr(key,6),value FROM config WHERE key LIKE 'rule:%'")?}),
+    )
+}
+pub fn clear(c: &Connection) -> Result<()> {
+    c.execute_batch("DROP TABLE IF EXISTS temp.stage;DROP TABLE IF EXISTS temp.excluded;DROP TABLE IF EXISTS temp.trial;DROP TABLE IF EXISTS temp.scope;DROP TABLE IF EXISTS temp.revised;")?;
+    Ok(())
+}
+impl Batch {
+    pub fn new(c: &Connection, sheets: Vec<Sheet>) -> Result<Self> {
+        let cards = sheets
+            .iter()
+            .map(|s| identify(c, s, 0, 0, false))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            sheets,
+            cards,
+            ..Default::default()
+        })
+    }
+    pub fn preview(&mut self, c: &mut Connection) -> Result<Value> {
+        self.summary = Value::Null;
+        let tx = c.transaction()?;
+        clear(&tx)?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE stage AS SELECT * FROM entries WHERE 0;
+ CREATE TEMP TABLE trial AS SELECT * FROM issues WHERE 0;
+ CREATE TEMP TABLE excluded(v TEXT PRIMARY KEY,reason TEXT,src INTEGER,line INTEGER,p INTEGER);",
+        )?;
+        self.org = db::setting(&tx, "单位")?;
+        self.book = db::setting(&tx, "账簿")?;
+        let mut known = true;
+        ensure!(self.cards.len() == self.sheets.len(), "工作表已改变");
+        for (i, (s, card)) in self.sheets.iter().zip(&self.cards).enumerate() {
+            // 核算组织和账簿必须检查原始列，不能靠取消映射绕过单体检查。
+            let original = mapping::identify(&tx, s, 0, 0, true)?;
+            for (j, f) in original
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| matches!(f.as_str(), "公司" | "账簿"))
+            {
+                let mut found = String::new();
+                for (line, row) in s
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(original.header + original.depth - 1)
+                {
+                    if mapping::skip(s, &original, line) {
+                        continue;
+                    }
+                    if let Some(v) = row.get(j).map(|v| v.trim()).filter(|v| {
+                        !v.is_empty()
+                            && *v != original.labels[j]
+                            && !matches!(*v, "合计" | "总计" | "小计")
+                    }) {
+                        parse::single(&mut found, v)?;
+                    }
+                }
+                if f == "公司" {
+                    parse::single(&mut self.org, &found)?
+                } else {
+                    parse::single(&mut self.book, &found)?
+                }
+            }
+            parse::single(&mut self.org, &original.org)?;
+            parse::single(&mut self.book, &original.book)?;
+            if card.kind.is_empty() {
+                known = false;
+                continue;
+            }
+            ensure!(
+                matches!(card.kind.as_str(), "B" | "H" | "A" | "J")
+                    && card.header > 0
+                    && card.depth > 0
+                    && card.depth <= 8
+                    && card.header <= s.rows.len()
+                    && card.header + card.depth - 1 <= s.rows.len()
+                    && card.fields.len() == card.labels.len(),
+                "请核对表头和列数"
+            );
+            known &= card.known
+                && card.warning.is_empty()
+                && card.format != "HTML"
+                && card.format != "XML"
+                && card.format != "文本"
+                && card
+                    .fields
+                    .iter()
+                    .any(|x| x == "公司" || !card.org.is_empty())
+                && card
+                    .fields
+                    .iter()
+                    .any(|x| x == "账簿" || !card.book.is_empty());
+            parse::stage(&tx, s, card, -(i as i64 + 1), &mut self.org, &mut self.book)
+                .with_context(|| format!("{} / {}", s.file, s.sheet))?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX temp.sp ON stage(k,p,code);
+ CREATE TEMP TABLE scope AS SELECT DISTINCT k,p FROM stage;
+ CREATE UNIQUE INDEX temp.sk ON scope(k,p);
+ DELETE FROM stage WHERE v IN (SELECT v FROM excluded);
+ CREATE INDEX temp.sv ON stage(v);",
+        )?;
+        dimensions(&tx, "stage")?;
+        let same = sets(
+            &tx,
+            "SELECT p,v FROM stage WHERE k='J' GROUP BY p,v HAVING min(src)!=max(src) LIMIT 1",
+        )?;
+        ensure!(
+            same.is_empty(),
+            "同批多张原表含同一凭证，请核实是否重复选择。{same:?}"
+        );
+        let duplicates = sets(
+            &tx,
+            "SELECT k,p,code FROM stage WHERE k='B' GROUP BY p,code HAVING count(*)>1 LIMIT 1",
+        )?;
+        ensure!(
+            duplicates.is_empty(),
+            "同一期科目余额重复，请选择一个版本或检查辅助列。{duplicates:?}"
+        );
+        let periods = sets(&tx, "SELECT DISTINCT p FROM scope ORDER BY p")?;
+        ensure!(
+            !periods.is_empty(),
+            "未识别到有效账表，请选择工作表并指定表头"
+        );
+        for r in &periods {
+            audit::run(&tx, true, r[0].parse()?)?;
+        }
+        let overlap=sets(&tx,"SELECT s.k,s.p,count(*),printf('%.4f',coalesce(sum(dr),0)/10000.0),printf('%.4f',coalesce(sum(cr),0)/10000.0),printf('%.4f',coalesce(sum(closing),0)/10000.0) FROM scope s JOIN entries e ON e.k=s.k AND e.p=s.p GROUP BY s.k,s.p")?;
+        let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.p,e.p FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp WHERE s.firstp<s.p AND s.k IN ('B','H')")?;
+        let changes = if overlap.is_empty() {
+            vec![]
+        } else {
+            // 原表与新表按业务内容分组，保留真实重复行的出现次数，避免两张大表逐行互找。
+            let identity="json_array(day,word,no,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,ref,cover,firstp)";
+            sets(&tx,&format!("WITH versions AS (
+                SELECT k,p,{identity} AS value,1 AS n FROM entries WHERE (k,p) IN (SELECT k,p FROM scope)
+                UNION ALL SELECT k,p,{identity},-1 FROM stage
+            ), delta AS (SELECT k,p,value,sum(n) AS d FROM versions GROUP BY k,p,value)
+            SELECT k,p,sum(max(d,0)),sum(max(-d,0)) FROM delta GROUP BY k,p"))?
+        };
+        let totals=sets(&tx,"SELECT k,p,count(*),printf('%.4f',coalesce(sum(dr),0)/10000.0),printf('%.4f',coalesce(sum(cr),0)/10000.0),printf('%.4f',coalesce(sum(closing),0)/10000.0),-src FROM stage GROUP BY k,p,src ORDER BY p")?;
+        let issues = sets(
+            &tx,
+            "SELECT p,item,result,code,v,-src,line FROM trial ORDER BY result='相符',p LIMIT 150",
+        )?;
+        let failed: i64 = tx.query_row(
+            "SELECT count(*) FROM trial WHERE result!='相符'",
+            [],
+            |r| r.get(0),
+        )?;
+        let excluded = sets(&tx, "SELECT reason,count(*) FROM excluded GROUP BY reason")?;
+        let uncertain:i64=tx.query_row("SELECT count(*) FROM stage WHERE (k IN ('J','A') AND (day='' OR dr IS NULL AND cr IS NULL))  OR cover=0 OR k IN ('A','H')",[],|r|r.get(0))?;
+        let missing=sets(&tx,"SELECT src,line FROM stage WHERE k IN ('J','A') AND dr IS NULL AND cr IS NULL AND qty='' LIMIT 1")?;
+        if let Some(row) = missing.first() {
+            anyhow::bail!(
+                "来源 {} 第 {} 行本位币金额为空，请检查映射",
+                row[0].trim_start_matches('-'),
+                row[1]
+            )
+        }
+        let direct = known
+            && !self.org.is_empty()
+            && !self.book.is_empty()
+            && overlap.is_empty()
+            && cumulative.is_empty()
+            && failed == 0
+            && uncertain == 0;
+        tx.commit()?;
+        self.summary = json!({"org":self.org,"book":self.book,"overlap":overlap,"changes":changes,"cumulative":cumulative,"totals":totals,"checks":issues,"failed":failed,"excluded":excluded,"direct":direct,"uncertain":uncertain});
+        Ok(self.summary.clone())
+    }
+    pub fn commit(&self, c: &mut Connection, mode: &str) -> Result<Value> {
+        ensure!(
+            !self.summary.is_null() && matches!(mode, "补新" | "更新"),
+            "请先重新试算并确认更新范围"
+        );
+        let tx = c.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS revised(k TEXT,p INTEGER,PRIMARY KEY(k,p)); DELETE FROM revised;")?;
+        if mode == "更新" {
+            if let Some(changes) = self.summary["changes"].as_array() {
+                for row in changes {
+                    if row[2] != "0" || row[3] != "0" {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO revised VALUES(?,?)",
+                            params![row[0].as_str(), row[1].as_str()],
+                        )?;
+                    }
+                }
+            }
+        }
+        if mode == "补新" {
+            tx.execute_batch("DELETE FROM scope AS s WHERE EXISTS(SELECT 1 FROM entries e WHERE e.k=s.k AND e.p=s.p) OR EXISTS(SELECT 1 FROM stage b JOIN entries e ON e.k=b.k AND e.firstp=b.firstp AND e.p BETWEEN b.firstp AND b.p-1 WHERE b.k=s.k AND b.p=s.p AND b.p>b.firstp);
+ DELETE FROM stage AS s WHERE NOT EXISTS(SELECT 1 FROM scope a WHERE a.k=s.k AND a.p=s.p);")?;
+        }
+        let mut affected = BTreeSet::new();
+        for r in sets(&tx, "SELECT DISTINCT p FROM scope")? {
+            affected.insert(r[0].parse::<i64>()?);
+        }
+        ensure!(!affected.is_empty(), "没有可补入的新期间，原账未变");
+        db::put(&tx, "单位", &self.org)?;
+        db::put(&tx, "账簿", &self.book)?;
+        for (i, (s, card)) in self.sheets.iter().zip(&self.cards).enumerate() {
+            if card.kind.is_empty() {
+                continue;
+            }
+            let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
+            serde_json::to_writer(&mut zip, s)?;
+            tx.execute(
+                "INSERT INTO sources(file,sheet,sig,card,raw) VALUES(?,?,?,?,?)",
+                params![
+                    s.file,
+                    s.sheet,
+                    card.sig,
+                    serde_json::to_string(card)?,
+                    zip.finish()?
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let src = -(i as i64 + 1);
+            tx.execute("UPDATE stage SET src=? WHERE src=?", params![id, src])?;
+            tx.execute("UPDATE excluded SET src=? WHERE src=?", params![id, src])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO templates VALUES(?,?)",
+                params![card.sig, mapping::template(card)?],
+            )?;
+        }
+        if mode == "更新" {
+            audit::suspend_duplicates(&tx)?;
+        }
+        crate::closing::before(&tx)?;
+        // 只有替换旧分录才使已经覆盖该期的余额失效。新余额随后再写入。
+        tx.execute_batch("UPDATE entries AS b SET cover=-1 WHERE k IN ('B','H') AND EXISTS(
+ SELECT 1 FROM revised s WHERE s.k=CASE b.k WHEN 'B' THEN 'J' ELSE 'A' END AND s.p BETWEEN b.firstp AND b.cover AND EXISTS(SELECT 1 FROM entries old WHERE old.k=s.k AND old.p=s.p));
+ DELETE FROM issues WHERE item='状态排除' AND p IN (SELECT p FROM scope WHERE k='J');
+ INSERT INTO issues SELECT p,'状态排除',reason,'',v,src,line FROM excluded WHERE p IN (SELECT p FROM scope);
+ DELETE FROM entries WHERE (k,p) IN (SELECT k,p FROM scope);
+ INSERT INTO entries SELECT * FROM stage ORDER BY rowid;
+ DELETE FROM flows WHERE p IN (SELECT p FROM scope WHERE k='J');
+ INSERT INTO flows SELECT * FROM monthly WHERE p IN (SELECT p FROM scope WHERE k='J');")?;
+        for row in sets(&tx,"SELECT DISTINCT p FROM entries WHERE k='B' AND EXISTS(SELECT 1 FROM scope WHERE scope.k='J' AND scope.p BETWEEN entries.firstp AND entries.cover)")?{affected.insert(row[0].parse()?);}
+        crate::closing::after(&tx)?;
+        audit::refresh(&tx, &affected)?;
+        if mode == "更新" {
+            audit::restore(&tx)?;
+        }
+        let mut result = self.summary.clone();
+        result["saved"] = json!(sets(&tx, "SELECT k,p,count(*) FROM stage GROUP BY k,p")?);
+        result["pending"] =
+            json!(tx.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?);
+        tx.execute(
+            "INSERT INTO history(summary) VALUES(?)",
+            [result.to_string()],
+        )?;
+        clear(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}

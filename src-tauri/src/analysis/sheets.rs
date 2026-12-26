@@ -1,0 +1,412 @@
+use super::*;
+#[derive(Default)]
+pub struct Sheet {
+    pub title: String,
+    pub first: String,
+    pub headers: Vec<String>,
+    pub columns: Vec<usize>,
+    pub names: Vec<String>,
+    pub rows: Vec<Vec<Id>>,
+    pub hits: Map<String, String>,
+    pub note: String,
+}
+pub struct Suite {
+    pub periods: Vec<Period>,
+    pub graph: Graph,
+    pub sheets: Vec<Sheet>,
+    pub options: Value,
+}
+pub(super) fn coverage(c: &Connection) -> Result<Set<i64>> {
+    let mut months = Set::new();
+    for r in sets(c,"SELECT DISTINCT p,p FROM flows UNION SELECT DISTINCT p,firstp FROM entries WHERE k='B' AND cover>=0")?{
+ let p=r[0].parse::<i64>()?;let start=r[1].parse::<i64>().unwrap_or(p);
+ if start>=p/100*100+1&&start<=p{months.extend(start..=p)}else{months.insert(p);}
+ }
+    Ok(months)
+}
+impl Suite {
+    pub fn build(c: &mut Connection, a: &Value) -> Result<Self> {
+        let align = group_accounts(a)?;
+        let mut options = json!({});
+        let mut aliases = Map::new();
+        if a["kind"] == 7 || a["batch"] == true {
+            options = parties::directory(c)?;
+            aliases = parties::validate(
+                arr(&options["objects"]),
+                arr(&a["aliases"]),
+                &db::setting(c, "账簿")?,
+            )?;
+        }
+        let months = coverage(c)?;
+        let mut ps = periods(a, &months)?;
+        let mut g = Graph::default();
+        g.input("缺少取数", "");
+        let mut frames = vec![];
+        let ranges = ps.iter().map(|p| (p.from, p.to)).collect::<Vec<_>>();
+        let mut prefetched = if ranges.iter().all(|(f, t)| f / 100 == t / 100) {
+            db::resources::parallel_read(c, &ranges, |db, part| {
+                part.iter()
+                    .map(|&(from, to)| {
+                        reports::run(
+                            db,
+                            &json!({"from":from,"to":to,"reclass":a["reclass"],"readOnly":true}),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+        } else {
+            Vec::new().into_iter().flatten()
+        };
+        for p in &mut ps {
+            let mut f = frame(c, &mut g, p, a, &align, &aliases, prefetched.next())?;
+            if months
+                .range(p.from..=if p.to % 100 == 12 { p.to + 87 } else { p.to })
+                .next()
+                .is_none()
+            {
+                f.ids.clear();
+                f.parties.clear();
+            }
+            frames.push(f)
+        }
+        let kind = a["kind"].as_u64().unwrap_or(0) as usize;
+        ensure!(kind < 10, "分析类别错误");
+        let mut sheets = vec![];
+        for i in 0..10 {
+            if i == kind || a["batch"] == true {
+                sheets.push(project(&mut g, &frames, &ps, i, a)?)
+            }
+        }
+        options["bases"] = json!(frames
+            .iter()
+            .flat_map(|f| f
+                .bases
+                .keys()
+                .chain(f.ids.keys().filter(|k| k.starts_with("科目:"))))
+            .collect::<Set<_>>());
+        options["notices"] = json!(frames
+            .iter()
+            .zip(&ps)
+            .map(|(f, p)| format!(
+                "{} {}",
+                p.label,
+                f.info.iter().cloned().collect::<Vec<_>>().join("，")
+            ))
+            .collect::<Vec<_>>());
+        Ok(Self {
+            periods: ps,
+            graph: g,
+            sheets,
+            options,
+        })
+    }
+    pub fn data(&self) -> Value {
+        let s = &self.sheets[0];
+        let rows = s
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&id| {
+                        let n = &self.graph.0[id];
+                        json!([
+                            id,
+                            n.value,
+                            n.percent,
+                            n.reason,
+                            if n.unsafe_num { n.raw.as_str() } else { "" }
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        json!({"periods":self.periods,"columns":s.columns,"names":s.names,"rows":rows,"headers":s.headers,"hits":s.hits,"options":self.options,"note":s.note})
+    }
+    pub fn explain(&self, i: usize) -> Result<Value> {
+        ensure!(i < self.graph.0.len(), "请刷新分析");
+        let mut forms = vec![];
+        let mut sources = vec![];
+        self.graph
+            .explain(i, &mut Set::new(), &mut forms, &mut sources);
+        let mut seen = Set::new();
+        sources.retain(|r| seen.insert(r.to_string()));
+        Ok(json!({"forms":forms,"sources":sources}))
+    }
+}
+pub(super) fn project(
+    g: &mut Graph,
+    fs: &[Frame],
+    ps: &[Period],
+    kind: usize,
+    a: &Value,
+) -> Result<Sheet> {
+    let plain = fs.iter().any(|f| f.plain);
+    let mut keys: Vec<String> = vec![];
+    let mut extra = if fs
+        .iter()
+        .any(|f| f.info.iter().any(|s| s.contains("已重分类")))
+    {
+        " 含重分类，未重算坏账准备。".to_string()
+    } else {
+        " 原账余额。".to_string()
+    };
+    let mut groups = Map::new();
+    let mut party = vec![];
+    let rank = match strv(&a["rank"]) {
+        "借方发生" => 1,
+        "贷方发生" => 2,
+        "销售收入" => 3,
+        _ => 0,
+    };
+    let mut add = |names: &str| keys.extend(names.split_whitespace().map(str::to_owned));
+    match kind{
+ 0|8=>{let set=fs.iter().flat_map(|f|f.bases.keys().cloned()).collect::<Set<_>>();
+ keys.extend(set);keys.sort_by_key(|k|match k.as_str(){"营业收入"=>0,"营业成本"=>1,"净利润"=>2,"资产合计"=>3,_=>4})},
+ 1=>{add("营业收入 营业成本");if plain{add("毛利 毛利率")}
+ for k in fs.iter().flat_map(|f|&f.business).collect::<Set<_>>(){for n in ["收入","成本","毛利","毛利率"]{if plain||!n.starts_with("毛"){keys.push(format!("{k}·{n}"))}}}
+ extra+=" 产品和项目各自列示已归属金额，不与科目明细相加。收入成本无法对应时毛利留空。"},
+ 2=>{for k in FEES{
+ let details=fs.iter().flat_map(|f|&f.details).filter(|v|v.starts_with(k)).cloned().collect::<Set<_>>();
+ for d in details{groups.insert(d.clone(),k.to_owned());keys.push(d)}
+ if fs.iter().any(|f|f.bases.contains_key(k)){keys.push(k.into());groups.insert(k.into(),k.into());}
+ }keys.push("期间费用合计".into());keys.push("营业收入".into());groups.insert("期间费用合计".into(),"营业收入".into());groups.insert("营业收入".into(),"营业收入".into());},
+ 3=>{if plain{add("毛利率")}add("销售净利率 净资产收益率 总资产报酬率 总资产净利率 净利润 营业收入 利润总额 利息支出 平均总资产 平均所有者权益")},
+ 4=>{add("资产负债率");if plain{add("流动比率 速动比率")}add("利息保障倍数 负债合计 资产合计 利润总额 利息支出")},
+ 5=>{if plain{add("应收账款周转率 应收账款周转天数 存货周转率 存货周转天数 应付账款周转率 应付账款周转天数")}add("总资产周转率 总资产周转天数 营业收入 营业成本 平均总资产");extra+=" 周转天数＝365÷周转率，应付账款按成本。"},
+ 6=>{add("营业收入 净利润 资产合计 权益合计");extra+=" 复合增长率按首列至当列的可比整年间隔。"},
+ 7=>{
+ let labels=fs.iter().flat_map(|f|f.labels.clone()).collect::<Map<_,_>>();
+ party=labels.keys().filter(|k|fs.iter().any(|f|f.parties.get(*k).is_some_and(|v|v[rank]!=0))).cloned().collect();
+ let latest=fs.last().unwrap();
+ let amount=|s:&String|latest.parties.get(s).and_then(|ids|g.0[ids[rank]].value).unwrap_or(f64::NEG_INFINITY);
+ party.sort_by(|x,y|amount(y).total_cmp(&amount(x)));
+ keys=party.iter().map(|k|labels[k].clone()).collect();
+ extra+=&format!(" 按末期{}排序，累计沿用该顺序。",["余额","借方发生","贷方发生","销售收入"][rank]);
+ },
+ _=>add("净资产收益率 总资产净利率 权益乘数 销售净利率 总资产周转率 净利润 营业收入 平均总资产 平均所有者权益 杜邦乘积")
+ }
+    if kind == 6 {
+        extra += " 首末非正、资料不全或间隔无效不计算。"
+    }
+    if !plain {
+        extra += " 本制度不适用或无对应取数的指标省略或留空。"
+    }
+    let mut table = Sheet {
+        title: TITLES[kind].into(),
+        names: keys.clone(),
+        note: format!(
+            "单位元 · 变动率＝变动额÷|上期数| · 比例差为百分点 · 缺数、零分母留空。{extra}"
+        ),
+        ..Default::default()
+    };
+    let mut bases = if matches!(kind, 0 | 2) {
+        arr(&a["bases"]).iter().map(strv).collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+    if matches!(kind, 0 | 2) && bases.is_empty() {
+        bases.push("")
+    }
+    if kind == 2 && !bases.contains(&"营业收入") {
+        bases.push("营业收入")
+    }
+    let compare = match strv(&a["mode"]) {
+        "自定义期间" | "多年度比较" => "比较",
+        "环比分析" => "环比",
+        "分月分季度" if a["same"] != true => "环比",
+        _ => "同比",
+    };
+    for (j, p) in ps.iter().enumerate() {
+        let mut h = vec![if kind == 7 {
+            ["余额", "借方发生", "贷方发生", "销售收入"][rank]
+        } else {
+            "金额 / 指标"
+        }
+        .to_owned()];
+        if j > 0 {
+            h.extend([
+                format!("{compare}增减 / 百分点"),
+                format!(
+                    "{compare}{} Δ÷|上期|",
+                    if kind == 6 { "增长率" } else { "变动率" }
+                ),
+            ])
+        }
+        for b in &bases {
+            let label = match *b {
+                "" => "默认分母",
+                "资产合计" => "资产总额",
+                "负债合计" => "负债总额",
+                x => x,
+            };
+            h.push(format!("占{label}"));
+            if j > 0 {
+                h.push(format!("占{label}变化(百分点)"))
+            }
+        }
+        if kind == 6 {
+            h.push("复合增长率".into())
+        }
+        if kind == 7 {
+            h.extend(["占比", "累计占比", "借方发生额", "贷方发生额", "往来余额"].map(String::from))
+        }
+        if kind == 8 {
+            h.push("期间排名".into());
+            if j + 1 == ps.len() {
+                h.extend(["同期均值", "最大值", "最小值"].map(String::from))
+            }
+        }
+        for k in h {
+            table.headers.push(format!("{} {k}", p.label));
+            table.columns.push(j)
+        }
+    }
+    let ids = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            fs.iter()
+                .map(|f| {
+                    if kind == 7 {
+                        f.parties.get(&party[i]).map_or(0, |x| x[rank])
+                    } else if !f.plain
+                        && (k.contains("毛利")
+                            || k.contains("存货周转")
+                            || matches!(k.as_str(), "流动比率" | "速动比率"))
+                    {
+                        0
+                    } else {
+                        f.id(k)
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut totals = vec![];
+    if kind == 7 {
+        for j in 0..ps.len() {
+            let cells = ids
+                .iter()
+                .map(|r| r[j])
+                .filter(|&id| id != 0)
+                .collect::<Vec<_>>();
+            totals.push(g.op("排名口径合计", "sum", &cells))
+        }
+    }
+    let mut running = vec![0; ps.len()];
+    for (i, k) in keys.iter().enumerate() {
+        let mut row = vec![];
+        let mut ratios = vec![];
+        let history = ids[i]
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| ps[*j].ok)
+            .map(|(_, id)| *id)
+            .filter(|&id| g.0[id].value.is_some())
+            .collect::<Vec<_>>();
+        let default = |f: &Frame| {
+            groups
+                .get(k)
+                .or_else(|| f.bases.get(k))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if bases.contains(&"") && k != "营业收入" {
+            table.names[i] = format!(
+                "{k}（占{}）",
+                fs.iter()
+                    .map(default)
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default()
+            )
+        }
+        for (j, p) in ps.iter().enumerate() {
+            let x = ids[i][j];
+            let y = p.prior.map_or(0, |n| ids[i][n]);
+            let z = p.prior.and_then(|n| ps[n].prior).map_or(0, |n| ids[i][n]);
+            if kind == 8 {
+                let reason = rules::alerts(
+                    a,
+                    if p.ok { g.0[x].value } else { None },
+                    g.0[y].value,
+                    g.0[z].value,
+                );
+                if !reason.is_empty() {
+                    table.hits.insert(format!("{i}:{j}"), reason);
+                }
+            }
+            row.push(x);
+            if j > 0 {
+                row.push(g.op("变动", if g.0[x].percent { "pp" } else { "sub" }, &[x, y]));
+                row.push(if g.0[x].percent {
+                    0
+                } else {
+                    g.op("变动率", "rate", &[x, y])
+                })
+            }
+            let mut now = vec![];
+            for (b, base) in bases.iter().enumerate() {
+                let key = if base.is_empty() {
+                    default(&fs[j])
+                } else {
+                    base.to_string()
+                };
+                let id = g.op(&format!("占{key}"), "ratio", &[x, fs[j].id(&key)]);
+                row.push(id);
+                now.push(id);
+                if j > 0 {
+                    let old = p
+                        .prior
+                        .map_or(0, |n| ratios.get(n).map_or(0, |r: &Vec<Id>| r[b]));
+                    row.push(g.op("占比变化", "pp", &[id, old]))
+                }
+            }
+            ratios.push(now);
+            if kind == 6 {
+                let years = if p.ok
+                    && ps[0].ok
+                    && p.from % 100 == ps[0].from % 100
+                    && p.to % 100 == ps[0].to % 100
+                    && serial(p.to) - serial(p.from) == serial(ps[0].to) - serial(ps[0].from)
+                {
+                    (p.to - ps[0].to) / 100
+                } else {
+                    0
+                };
+                let n = g.input("间隔年数", &years.to_string());
+                row.push(g.op("复合增长率", "cagr", &[x, ids[i][0], n]))
+            }
+            if kind == 7 {
+                let pct = g.op("占比", "ratio", &[x, totals[j]]);
+                if x != 0 {
+                    running[j] = if running[j] == 0 {
+                        pct
+                    } else {
+                        g.op("占比累计", "sum", &[running[j], pct])
+                    }
+                }
+                let v = fs[j].parties.get(&party[i]).copied().unwrap_or_default();
+                row.extend([pct, running[j], v[1], v[2], v[0]]);
+            }
+            if kind == 8 {
+                let mut deps = vec![x];
+                deps.extend(&history);
+                row.push(if p.ok {
+                    g.op("排名", "rank", &deps)
+                } else {
+                    0
+                });
+                if j + 1 == ps.len() {
+                    for op in ["avg", "max", "min"] {
+                        row.push(g.op(op, op, &history))
+                    }
+                }
+            }
+        }
+        table.rows.push(row)
+    }
+    Ok(table)
+}

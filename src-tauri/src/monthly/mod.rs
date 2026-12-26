@@ -1,0 +1,66 @@
+use crate::db::{
+    balance,
+    query::{money, Query},
+};
+use anyhow::{ensure, Result};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+pub fn read(c: &Connection, a: &Value) -> Result<Value> {
+    let from = a["from"].as_i64().unwrap_or(0);
+    let to = a["to"].as_i64().unwrap_or(0);
+    ensure!(
+        from >= 190001
+            && to <= 999912
+            && to >= from
+            && to - from < 10000
+            && (1..=12).contains(&(from % 100))
+            && (1..=12).contains(&(to % 100)),
+        "请核对起止月份"
+    );
+    let mut rows = vec![];
+    let codes = a["code"]
+        .as_str()
+        .unwrap_or("")
+        .split([',', '，', ' '])
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>();
+    let aux = a["aux"].as_str().unwrap_or("");
+    let mut p = from;
+    while p <= to {
+        let q = Query {
+            from: p,
+            to: p,
+            level: usize::MAX,
+            full: true,
+            ..Default::default()
+        };
+        let t = balance::build(c, &q, !aux.is_empty())?;
+        let adjusted = p % 100 == 12
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM flows WHERE p BETWEEN ? AND ?)",
+                [p + 1, p + 87],
+                |r| r.get::<_, bool>(0),
+            )?;
+        for mut r in t.rows {
+            if adjusted && !r[13].contains("含调整期") {
+                r[13].push_str(" · 含调整期数据")
+            }
+            if codes.is_empty() && aux.is_empty() && r[2] != "1"
+                || !codes.is_empty() && !codes.iter().any(|&v| v == r[0] || r[1].ends_with(v))
+                || !aux.is_empty() && !aux.split([',', '，']).any(|x| r[3].contains(x))
+            {
+                continue;
+            }
+            let net = if r[6].is_empty() || r[7].is_empty() {
+                String::new()
+            } else {
+                money(crate::reports::val(&r[6])? - crate::reports::val(&r[7])?)
+            };
+            rows.push(json!([
+                p, r[0], r[1], r[3], r[4], r[5], r[6], r[7], net, r[8], r[9], r[13]
+            ]))
+        }
+        p += if p % 100 == 12 { 89 } else { 1 };
+    }
+    Ok(json!(rows))
+}

@@ -1,0 +1,183 @@
+.stage {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  background: white;
+  overflow: auto;
+}
+.stage .line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid #e4eaf2;
+}
+.stage input:not([type='checkbox'], [type='radio']) {
+  width: 150px;
+}
+.stage .secondary {
+  background: #f5f8fc;
+}
+.stage .hint,
+.stage .feedback,
+.stage .fault {
+  padding: 7px 15px;
+  color: #795418;
+  background: #fff8e9;
+  max-height: 110px;
+  overflow: auto;
+}
+.stage .feedback {
+  background: #edf6f7;
+  color: #11655c;
+}
+.stage .fault {
+  color: #95202b;
+  background: #fff1f1;
+}
+.stage details {
+  cursor: pointer;
+}
+.stage label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.stage select {
+  max-width: 250px;
+}
+.stage .sheet {
+  overflow: auto;
+  flex: 1;
+  min-height: 160px;
+}
+.stage table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  white-space: nowrap;
+}
+.stage th,
+.stage td {
+  text-align: left;
+  padding: 8px 13px;
+  border-bottom: 1px solid #ebeff6;
+  border-right: 1px solid #edf1f6;
+  max-width: 450px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stage th {
+  position: sticky;
+  top: 0;
+  background: #e9f0fa;
+  color: #344e72;
+  z-index: 1;
+}
+.stage .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.stage .summary {
+  background: #f4f8fb;
+  font-weight: 600;
+}
+.stage .picked,
+.stage tbody tr:hover {
+  background: #e6f2ff;
+}
+.stage td {
+  cursor: pointer;
+}
+.stage p {
+  text-align: center;
+  padding: 36px;
+  color: #5f738e;
+}
+.plot {
+  padding: 9px 16px;
+  border-bottom: 1px solid #dae5f0;
+  max-height: 240px;
+  overflow: auto;
+  flex-shrink: 0;
+  font-size: 13px;
+}
+.plot svg {
+  display: block;
+  width: 100%;
+  height: 185px;
+  fill: #455e78;
+}
+
+.finance .rulebox,
+.finance .trace {
+  padding: 12px 16px;
+  max-height: 290px;
+  overflow: auto;
+  background: white;
+  box-shadow: 0 6px 25px #17365925;
+  line-height: 2;
+}
+.finance .rulebox {
+  position: absolute;
+  z-index: 8;
+  max-width: 760px;
+  border: 1px solid #c4d7ee;
+  max-height: 45vh;
+}
+.finance .rulebox > label {
+  display: flex;
+}
+.finance .rulebox p {
+  padding: 4px;
+  text-align: left;
+}
+.finance .trace {
+  background: #edf6fa;
+  max-height: 165px;
+  flex-shrink: 0;
+}
+.finance fieldset {
+  border: 1px solid #dae4f0;
+  margin: 8px;
+}
+.finance .plot {
+  max-height: 300px;
+}
+.finance .plot svg[aria-label='杜邦分解'] {
+  height: 260px;
+}
+.finance .plot svg[aria-label='同期趋势'] {
+  width: auto;
+  min-width: unset;
+  font-size: 11px;
+}
+.finance .sheet th {
+  max-width: 230px;
+  min-width: 135px;
+  white-space: normal;
+  cursor: pointer;
+}
+.finance .sheet tr > :first-child {
+  position: sticky;
+  left: 0;
+  background: #f4f8fc;
+  z-index: 1;
+}
+.finance .sheet th:first-child {
+  z-index: 2;
+}
+.finance .hit {
+  background: #fff0ce;
+  color: #833e00;
+  font-weight: 600;
+}
+.finance .pick,
+.finance .sheet .picked td {
+  background: #dbeefe;
+}
+.finance .sheet td.num {
+  min-width: 145px;
+}
