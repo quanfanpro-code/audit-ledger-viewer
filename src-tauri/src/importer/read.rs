@@ -1,10 +1,12 @@
 use anyhow::{bail, ensure, Context, Result};
-use calamine::{open_workbook_auto, Data, DataType, Reader};
+use calamine::{open_workbook_auto, Data, DataType, Reader, SheetType, SheetVisible};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 #[derive(Serialize, Deserialize, Default)]
 pub struct Sheet {
+    #[serde(skip)]
+    pub hidden: usize,
     pub file: String,
     pub sheet: String,
     pub format: String,
@@ -27,10 +29,28 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
         match open_workbook_auto(path) {
             Ok(mut book) => {
                 let mut out = vec![];
-                for sheet in book.sheet_names() {
-                    let data = book
-                        .worksheet_range(&sheet)
-                        .with_context(|| format!("无法读取工作表 {sheet}"))?;
+                let mut hidden = 0;
+                let visible: Vec<_> = book
+                    .sheets_metadata()
+                    .iter()
+                    .filter(|m| m.typ == SheetType::WorkSheet)
+                    .filter_map(|m| {
+                        if m.visible == SheetVisible::Visible {
+                            Some(m.name.clone())
+                        } else {
+                            hidden += 1;
+                            None
+                        }
+                    })
+                    .collect();
+                ensure!(
+                    !visible.is_empty(),
+                    "工作簿中没有可见工作表，请检查是否全部被隐藏"
+                );
+                for sheet in visible {
+                    let data = book.worksheet_range(&sheet).map_err(|_| {
+                        anyhow::anyhow!("无法读取工作表 {sheet}，请检查文件是否损坏或加密")
+                    })?;
                     let Some((y, x)) = data.start() else { continue };
                     let mut rows = vec![vec![]; y as usize];
                     for row in data.rows() {
@@ -47,11 +67,12 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                         rows.push(cells);
                     }
                     let merges = match &mut book {
-                        calamine::Sheets::Xlsx(x) => x.merge_cells_by_sheet_name(&sheet)?,
-                        calamine::Sheets::Xls(x) => x.merge_cells_by_sheet_name(&sheet)?,
-                        calamine::Sheets::Xlsb(x) => x.merge_cells_by_sheet_name(&sheet)?,
-                        _ => vec![],
+                        calamine::Sheets::Xlsx(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
+                        calamine::Sheets::Xls(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
+                        calamine::Sheets::Xlsb(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
+                        _ => Some(vec![]),
                     }
+                    .context("无法读取合并单元格，请检查表头后另存再导入")?
                     .into_iter()
                     .map(|m| {
                         (
@@ -63,6 +84,7 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                     })
                     .collect();
                     out.push(Sheet {
+                        hidden: if out.is_empty() { hidden } else { 0 },
                         file: file.clone(),
                         sheet,
                         format: ext.clone(),
@@ -73,14 +95,18 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                 ensure!(!out.is_empty(), "工作簿没有数据");
                 return Ok(out);
             }
-            Err(e) if ext != "xls" => bail!("读取失败，请用 Excel 另存为 .xlsx 后导入。{e}"),
+            Err(_) if ext != "xls" => {
+                bail!("读取失败，请检查文件是否损坏或加密，另存为工作簿后导入")
+            }
             Err(_) => (),
         }
     }
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(path)
+        .ok()
+        .context("无法打开文件，请检查位置和读取权限")?;
     ensure!(
         !bytes.starts_with(&[208, 207, 17, 224]) && !bytes.starts_with(b"PK\x03\x04"),
-        "旧格式损坏或受保护，请用 Excel 另存为 .xlsx 后导入"
+        "文件已损坏或受保护，请检查后另存为 .xlsx 工作簿再导入"
     );
     let text = if let Some((enc, n)) = encoding_rs::Encoding::for_bom(&bytes) {
         enc.decode(&bytes[n..]).0
@@ -89,11 +115,11 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
     } else {
         encoding_rs::GB18030.decode(&bytes).0
     };
-    let msg = "该文件实为网页、XML 或文本导出格式，请用 Excel 另存为 .xlsx 后导入";
+    let msg = "无法读取导出的表格，请打开原文件并另存为 .xlsx 工作簿后导入";
     ensure!(!text.contains(['\0', '\u{fffd}']), "{msg}");
     let mut rows = vec![];
     let format = if text.trim_start().starts_with('<') {
-        return markup(&text, &file).context(msg);
+        return markup(&text, &file).ok().context(msg);
     } else {
         let sep = [',', '\t', ';', '|']
             .into_iter()
@@ -111,7 +137,9 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
             .flexible(true)
             .from_reader(text.as_bytes());
         for rec in csv.records() {
-            let r = rec?;
+            let r = rec
+                .ok()
+                .context("无法读取分隔文本，请检查表格列和字符编码")?;
             if let Some(p) = r.position() {
                 let n = p.line() as usize;
                 if n > rows.len() + 1 {
@@ -128,6 +156,7 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
     };
     ensure!(rows.iter().any(|r| r.len() > 1), "{msg}");
     Ok(vec![Sheet {
+        hidden: 0,
         file,
         sheet: "表1".into(),
         format: format.into(),

@@ -15,7 +15,31 @@
   border-bottom: 1px solid var(--line, #e4eaf2);
 }
 .stage input:not([type='checkbox'], [type='radio']) {
-  width: 150px;
+  width: max(165px, 12em);
+  max-width: 100%;
+}
+.stage input.formula:not([type='checkbox']) {
+  width: min(370px, 50vw);
+}
+.stage .line > * {
+  min-width: 0;
+}
+.stage .line > button {
+  height: auto;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+}
+.stage .line label {
+  flex-wrap: wrap;
+}
+.stage .batch-edits input[placeholder] {
+  width: max(190px, 13em);
+}
+.stage .line > select {
+  max-width: min(390px, 45vw);
+}
+.stage .line > input[type='month'] {
+  width: max(166px, 11em);
 }
 .stage .secondary {
   background: var(--raised, #f5f8fc);
@@ -123,9 +147,33 @@
 .finance .rulebox {
   position: absolute;
   z-index: 8;
-  max-width: 760px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(800px, 92%);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
   border: 1px solid var(--edge, #c4d7ee);
-  max-height: 45vh;
+  max-height: min(54vh, 420px);
+}
+.stage.finance {
+  position: relative;
+}
+.finance .alignment {
+  display: grid;
+  grid-template-columns: 0.65fr 1fr 1.25fr auto;
+  gap: 8px;
+  margin-block: 8px;
+}
+.finance .alignment input:not([type='checkbox']) {
+  min-width: 0;
+  width: 100%;
+}
+.finance .rulebox > label:has(input[placeholder]) {
+  display: inline-flex;
+  margin: 4px 12px 4px 0;
+}
+.finance .rulebox .line input[type='number'] {
+  width: 9em;
 }
 .finance .rulebox > label {
   display: flex;
@@ -141,6 +189,7 @@
 }
 .finance fieldset {
   border: 1px solid var(--line, #dae4f0);
+  min-width: 0;
   margin: 8px;
 }
 .finance .plot {

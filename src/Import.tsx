@@ -1,8 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 export const call = <T,>(op: string, a: object = {}) =>
   invoke<T>('ledger', { op, a })
 export interface Card {
+  year: string
+  hidden: number
+  matched: string
+  error: string
   file: string
   sheet: string
   format: string
@@ -62,9 +66,15 @@ export function Report({ t }: { t: Trial }) {
   return (
     <div className="trial">
       <b>
-        {t.org || '单位待确认'}　{t.book || '账簿待确认'} · {t.saved && '导入前'}
+        {t.org || '单位待确认'}　{t.book || '账簿待确认'} ·{' '}
+        {t.saved && '导入前'}
         {t.failed ? '试算差异或缺项 ' + t.failed + ' 项' : '试算未发现差异'}
       </b>
+      {t.failed > 0 && t.checks.some((r) => r[2] === '未提供完整资料') && (
+        <p>
+          试算按月检查。只提供季末或年末余额表时，其他月份缺少余额表也会列在这里。请分别查看缺项和实际差额。
+        </p>
+      )}
       {!!t.uncertain && (
         <p>有 {t.uncertain} 行涉及辅助账、日期、金额或调整期覆盖，请复核。</p>
       )}
@@ -110,15 +120,44 @@ export function Report({ t }: { t: Trial }) {
     </div>
   )
 }
+export const review = (cards: Card[]) =>
+  call<{ cards: Card[]; trial?: Trial; error?: string }>('preview', {
+    cards,
+    review: true,
+  })
+
+function issue(x: Card) {
+  if (!x.kind) return ''
+  if (x.error || x.warning) return x.error || x.warning
+  if (!x.fields.includes('科目编码')) return '请指定科目编码列'
+  if (
+    x.period.trim() &&
+    (x.period.trim().length <= 4 ||
+      (/^[0-9]+$/.test(x.period.trim()) && x.period.trim().length !== 6)) &&
+    !x.fields.includes('期间')
+  )
+    return '请填写完整的 6 位年月'
+  if (!x.period.trim() && !x.fields.some((f) => f === '期间' || f === '日期'))
+    return '缺少期间，请填写 6 位年月或重新试算'
+  return ''
+}
+
+function firstIssue(cards: Card[]) {
+  const failed = cards.findIndex((x) => x.error)
+  return failed >= 0 ? failed : cards.findIndex(issue)
+}
+
 type Run = (fn: () => Promise<void>) => void
 export function ImportPanel({
   initial,
   trial,
+  initialError,
   run,
   finish,
   close,
 }: {
   initial: Card[]
+  initialError?: string
   trial?: Trial
   run: Run
   finish: (
@@ -130,8 +169,51 @@ export function ImportPanel({
 }) {
   const [cards, set] = useState(initial),
     [t, show] = useState(trial),
-    [index, pick] = useState(0)
+    [error, fail] = useState(initialError),
+    [index, pick] = useState(() => Math.max(0, firstIssue(initial)))
+  const [edited, setEdited] = useState(false)
   const c = cards[index]
+  const detail = useRef<HTMLDivElement>(null)
+  const tree = useRef<HTMLDivElement>(null)
+  const groups = new Map<string, number[]>()
+  cards.forEach((x, i) => {
+    if (!groups.has(x.file)) groups.set(x.file, [])
+    groups.get(x.file)!.push(i)
+  })
+  const hidden = cards.reduce((n, x) => n + x.hidden, 0)
+  const pending = cards.flatMap((x, i) => (issue(x) ? [i] : []))
+  const skipped = cards.filter((x) => !x.kind).length
+  const problem = issue(c)
+  const needsPeriod =
+    !!problem &&
+    /期间|年月|配套|发生额与/.test(problem) &&
+    !/调整期覆盖|表头|多个期间列|已含/.test(problem)
+  const advanced = /表头|单位|账簿|主体|调整期覆盖|单体账套|已含/.test(problem)
+  const coverError = /调整期覆盖|已含/.test(problem)
+  function locate() {
+    const d = detail.current
+    d?.scrollTo(0, 0)
+    tree.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
+    const input = d?.querySelector<HTMLInputElement>('[aria-invalid=true]')
+    input?.focus({ preventScroll: true })
+    if (
+      input &&
+      d &&
+      input.getBoundingClientRect().bottom > d.getBoundingClientRect().bottom
+    )
+      input.scrollIntoView({ block: 'center' })
+  }
+  useEffect(locate, [index, error])
+  async function retry() {
+    const next = await review(cards)
+    setEdited(false)
+    set(next.cards)
+    show(next.trial)
+    fail(next.error)
+    const first = firstIssue(next.cards)
+    if (first >= 0) pick(first)
+    requestAnimationFrame(locate)
+  }
   const [auto, setAuto] = useState<boolean>()
   const [rules, setRules] = useState<Record<string, string>>({})
   const dimensions = Object.entries(t?.dimensions ?? {}).sort(
@@ -156,11 +238,28 @@ export function ImportPanel({
   }, [])
   function edit(p: Partial<Card>) {
     show(undefined)
-    set(cards.map((x, i) => (i === index ? { ...c, ...p, known: false } : x)))
+    setEdited(true)
+    fail(undefined)
+    const manual =
+      'period' in p || 'cumulative' in p || 'kind' in p || 'cover' in p
+    set(
+      cards.map((x, i) =>
+        i === index
+          ? {
+              ...c,
+              error: '',
+              warning: '',
+              ...p,
+              matched: manual ? '' : c.matched,
+              known: false,
+            }
+          : x,
+      ),
+    )
   }
   const overlap = t && (t.overlap.length > 0 || t.cumulative.length > 0)
   return (
-    <div className="dialog">
+    <div className="dialog recognition" role="dialog" aria-label="识别确认卡">
       <div className="tools">
         <strong>识别确认卡</strong>
         <label>
@@ -172,16 +271,32 @@ export function ImportPanel({
           />
           导入后后台拆分对方科目
         </label>
-        <small>选择工作表核对列名和样例。留空的列仍随账套保存。</small>
-        <div className="spacer" />
-        <button onClick={close}>取消</button>
-        {!t ? (
+        {pending.length > 0 && (
           <button
-            className="primary"
+            onClick={() => {
+              pick(pending.find((i) => i > index) ?? pending[0])
+              requestAnimationFrame(locate)
+            }}
+          >
+            下一张待处理表
+          </button>
+        )}
+        <div className="spacer" />
+        {t && (
+          <button
+            className={t.failed ? 'warn' : ''}
             onClick={() =>
-              run(async () => show(await call<Trial>('preview', { cards })))
+              detail.current
+                ?.querySelector('.trial')
+                ?.scrollIntoView({ block: 'start' })
             }
           >
+            {t.failed ? '试算差异或缺项 ' + t.failed + ' 项' : '查看试算结果'}
+          </button>
+        )}
+        <button onClick={close}>取消</button>
+        {!t ? (
+          <button className="primary" onClick={() => run(retry)}>
             重新试算
           </button>
         ) : (
@@ -195,220 +310,335 @@ export function ImportPanel({
           </>
         )}
       </div>
-      <div className="scroll">
-        <div className="sheet-tabs">
-          {cards.map((x, i) => (
-            <button
-              key={i}
-              className={i === index ? 'active' : ''}
-              onClick={() => pick(i)}
-            >
-              {i + 1}　{x.file} / {x.sheet} · {names[x.kind] || '跳过'} ·{' '}
-              {x.format}
-            </button>
+      <div className="import-summary">
+        共选择 {groups.size} 个文件，识别出 {cards.length} 张可见工作表（已就绪{' '}
+        {cards.length - pending.length - skipped} 张，需补充确认{' '}
+        {pending.length} 张{skipped > 0 && '，已跳过 ' + skipped + ' 张'}）
+        {hidden > 0 && <small>已自动忽略 {hidden} 张隐藏工作表</small>}
+      </div>
+      <div className="import-body">
+        <div className="file-tree" ref={tree}>
+          {[...groups].map(([file, ids]) => (
+            <section key={file}>
+              <strong>{file}</strong>
+              {ids.map((i) => {
+                const x = cards[i],
+                  problem = issue(x)
+                return (
+                  <button
+                    key={i}
+                    className={i === index ? 'active' : ''}
+                    onClick={() => pick(i)}
+                    aria-current={i === index}
+                  >
+                    <span>
+                      {x.sheet}
+                      <small>
+                        {x.sheet !== names[x.kind] && names[x.kind]}{' '}
+                        {x.period ||
+                          (x.kind && x.sheet === names[x.kind] && !problem
+                            ? '按原表期间'
+                            : '')}
+                      </small>
+                    </span>
+                    <b
+                      className={
+                        !x.kind ? 'skipped' : problem ? 'warn' : 'badge'
+                      }
+                    >
+                      {!x.kind ? '已跳过' : problem ? '需核对' : '已就绪'}
+                    </b>
+                  </button>
+                )
+              })}
+            </section>
           ))}
         </div>
-        <div className="tools">
-          <select
-            value={c.kind}
-            onChange={(e) => edit({ kind: e.target.value })}
-          >
-            <option value="">跳过此表</option>
-            {Object.entries(names).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </select>
-          <label>
-            表头第{' '}
-            <input
-              type="number"
-              min={1}
-              value={c.header}
-              onChange={(e) => edit({ header: +e.target.value })}
-            />{' '}
-            行
-          </label>
-          <label>
-            共{' '}
-            <input
-              type="number"
-              min={1}
-              max={8}
-              value={c.depth}
-              onChange={(e) => edit({ depth: +e.target.value })}
-            />{' '}
-            行
-          </label>
-          <button
-            onClick={() =>
-              run(async () =>
-                edit(
-                  await call<Card>('recognize', {
-                    index,
-                    header: c.header,
-                    depth: c.depth,
-                  }),
-                ),
-              )
-            }
-          >
-            重新识别表头
-          </button>
-          <label>
-            缺期间时{' '}
-            <input
-              placeholder="202612 或 2026-AA"
-              value={c.period}
-              onChange={(e) => edit({ period: e.target.value })}
-            />
-          </label>
-          {['B', 'H'].includes(c.kind) && (
-            <>
+        <div className="scroll sheet-detail" ref={detail}>
+          {(problem || (error && !cards.some((x) => x.error))) && (
+            <div role="alert" className="import-alert">
+              <b>
+                {c.file} / {c.sheet}
+              </b>
+              {problem || error}
+              {needsPeriod && <button onClick={locate}>去填写</button>}
+            </div>
+          )}
+          <div className="tools sheet-title">
+            <strong>{c.sheet}</strong>表类型
+            <select
+              aria-label="表类型"
+              value={c.kind}
+              onChange={(e) => edit({ kind: e.target.value })}
+            >
+              <option value="">跳过此表</option>
+              {Object.entries(names).map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
+            </select>
+            {c.kind && !needsPeriod && (
+              <small>{c.known ? '已复用模板' : '请核对原列名和样例'}</small>
+            )}
+          </div>
+          {c.kind && (
+            <div className={'period-box' + (needsPeriod ? ' missing' : '')}>
               <label>
+                {' '}
+                {needsPeriod ? <b>这里需要填写 · 截止年月</b> : '截止年月'}{' '}
                 <input
-                  type="checkbox"
-                  checked={c.cumulative}
-                  onChange={(e) => edit({ cumulative: e.target.checked })}
-                />{' '}
-                年度累计
-              </label>
-              <label>
-                12 月余额已含调整期{' '}
-                <input
-                  placeholder="待核"
-                  value={c.cover}
-                  title="只填已含的调整期，例如 15、AA。不含调整填 12，不确定留空"
-                  onChange={(e) => edit({ cover: e.target.value })}
+                  aria-label="截止年月"
+                  aria-invalid={needsPeriod}
+                  placeholder="202612 或 2026-AA"
+                  value={c.period}
+                  onChange={(e) => edit({ period: e.target.value })}
                 />
               </label>
-              <small>不含填 12，已含填具体标识（如 15、AA），不确定留空。</small>
-            </>
+              {needsPeriod &&
+                c.year &&
+                ['12', '06', '03'].map((m) => (
+                  <button key={m} onClick={() => edit({ period: c.year + m })}>
+                    填入 {c.year + m}
+                  </button>
+                ))}
+              {c.matched && !edited ? (
+                <b className="badge">{c.matched}</b>
+              ) : (
+                !needsPeriod && (
+                  <small>
+                    {c.matched
+                      ? '自动匹配结果待复核'
+                      : c.fields.some((f) => f === '期间' || f === '日期')
+                        ? '优先按原表期间或日期，缺少时才填。'
+                        : c.cumulative
+                          ? '年度累计'
+                          : '单月发生额'}
+                    {!t && '　修改后请重新试算。'}
+                  </small>
+                )
+              )}
+              {needsPeriod && (
+                <div>
+                  填 6 位年月，如 202512 表示 2025 年 12 月，202603 表示 2026 年
+                  3 月。调整期写 2025-13 或 2025-AA。
+                  {['B', 'H'].includes(c.kind) &&
+                    '累计表请在高级设置里勾选“年度累计”。'}
+                </div>
+              )}
+            </div>
           )}
-        </div>
-        <div className="tools">
-          <label>
-            单位{' '}
-            <input
-              placeholder="按原表"
-              value={c.org}
-              onChange={(e) => edit({ org: e.target.value })}
-            />
-          </label>
-          <label>
-            账簿{' '}
-            <input
-              placeholder="按原表"
-              value={c.book}
-              onChange={(e) => edit({ book: e.target.value })}
-            />
-          </label>
-          <small>
-            {c.known ? '已复用模板' : '请核对原表各列的含义'}。自定义辅助列填“维度:类别名”。
-          </small>
-          <b className="warn">{!t && c.warning}</b>
-        </div>
-        <datalist id="fields">
-          {fields.map((s) => (
-            <option key={s}>{s}</option>
-          ))}
-        </datalist>
-        <div className="mapping">
-          {c.labels.map((s, i) => (
-            <label key={i}>
-              <b title={s}>{s}</b>
-              <input
-                list="fields"
-                value={c.fields[i]}
-                onChange={(e) =>
-                  edit({
-                    fields: c.fields.map((x, j) =>
-                      i === j ? e.target.value : x,
-                    ),
+          <details key={index} className="advanced" open={advanced || !c.kind}>
+            <summary>高级识别设置（表头 / 单位账簿 / 调整期覆盖）</summary>
+            <div className="tools">
+              <label>
+                表头第{' '}
+                <input
+                  type="number"
+                  min={1}
+                  aria-invalid={/表头/.test(problem)}
+                  value={c.header}
+                  onChange={(e) => edit({ header: +e.target.value })}
+                />{' '}
+                行
+              </label>
+              <label>
+                共{' '}
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  aria-invalid={/表头/.test(problem)}
+                  value={c.depth}
+                  onChange={(e) => edit({ depth: +e.target.value })}
+                />{' '}
+                行
+              </label>
+              <button
+                onClick={() =>
+                  run(async () => {
+                    try {
+                      edit(
+                        await call<Card>('recognize', {
+                          index,
+                          header: c.header,
+                          depth: c.depth,
+                        }),
+                      )
+                    } catch (e) {
+                      edit({ error: String(e) })
+                      requestAnimationFrame(locate)
+                    }
                   })
                 }
-              />
-              <small title={c.sample[i]}>{c.sample[i] || '—'}</small>
-            </label>
-          ))}
-        </div>
-        {t &&
-          (dimensions.length ? (
-            <details className="dimensions" open={attention}>
-              <summary>
-                主往来维度核对 · {dimensions.length} 个科目
-                {!attention && '（本批未发现多维辅助核算，无需手动指定主维度）'}
-              </summary>
-              <p>
-                同一笔应收款既挂客户又挂项目，想按客户归集就选“客户”。通常保留自动判断即可。改动对本账套该科目的所有月份生效。
-              </p>
-              <div>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>科目</th>
-                      <th>本批出现的辅助维度</th>
-                      <th>自动识别</th>
-                      <th>按哪个维度归集</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {dimensions.map(([code, d]) => {
-                      const selected = rules[code]
-                      return (
-                        <tr key={code}>
-                          <td>
-                            {code}　{d.name}
-                          </td>
-                          <td>{d.dims.join('、')}</td>
-                          <td>
-                            {d.auto === '待核' ? (
-                              <span className="warn">待核</span>
-                            ) : (
-                              d.auto
-                            )}
-                          </td>
-                          <td>
-                            <select
-                              aria-label={code + ' 主往来维度'}
-                              value={
-                                selected === '' || d.dims.includes(selected)
-                                  ? selected
-                                  : d.rule
-                              }
-                              onChange={(e) =>
-                                setRules({ ...rules, [code]: e.target.value })
-                              }
-                            >
-                              <option value="">自动判断</option>
-                              {d.rule && !d.dims.includes(d.rule) && (
-                                <option value={d.rule}>
-                                  原指定：{d.rule}（本批未出现）
-                                </option>
+              >
+                重新识别表头
+              </button>
+              {['B', 'H'].includes(c.kind) && (
+                <>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={c.cumulative}
+                      onChange={(e) => edit({ cumulative: e.target.checked })}
+                    />{' '}
+                    年度累计
+                  </label>
+                  <label>
+                    12 月余额已含调整期{' '}
+                    <input
+                      aria-invalid={coverError}
+                      placeholder="待核"
+                      value={c.cover}
+                      title="只填已含的调整期，例如 15、AA。不含调整填 12，不确定留空"
+                      onChange={(e) => edit({ cover: e.target.value })}
+                    />
+                  </label>
+                  <small>
+                    不含填 12，已含填具体标识（如 15、AA），不确定留空。
+                  </small>
+                </>
+              )}
+            </div>
+            <div className="tools">
+              <label>
+                单位{' '}
+                <input
+                  placeholder="按原表"
+                  aria-invalid={/单位|主体|单体账套/.test(problem)}
+                  value={c.org}
+                  onChange={(e) => edit({ org: e.target.value })}
+                />
+              </label>
+              <label>
+                账簿{' '}
+                <input
+                  placeholder="按原表"
+                  aria-invalid={/账簿|单体账套/.test(problem)}
+                  value={c.book}
+                  onChange={(e) => edit({ book: e.target.value })}
+                />
+              </label>
+            </div>
+          </details>
+          <div className="mapping-title">
+            <b>
+              列对应　已识别 {c.fields.filter(Boolean).length} /{' '}
+              {c.labels.length} 列
+            </b>
+            <small>
+              按原列名和样例核对。留空的列随原表保存。自定义辅助列填“维度:类别名”。
+            </small>
+          </div>
+          <datalist id="fields">
+            {fields.map((s) => (
+              <option key={s}>{s}</option>
+            ))}
+          </datalist>
+          <div className="mapping">
+            {c.labels.map((s, i) => (
+              <label key={i} className={c.fields[i] ? 'mapped' : ''}>
+                <b title={s}>{s}</b>
+                <input
+                  list="fields"
+                  placeholder="未映射"
+                  aria-label={s + ' 对应列'}
+                  aria-invalid={
+                    !!problem &&
+                    !!c.fields[i] &&
+                    problem.includes('多个' + c.fields[i] + '列')
+                  }
+                  value={c.fields[i]}
+                  onChange={(e) =>
+                    edit({
+                      fields: c.fields.map((x, j) =>
+                        i === j ? e.target.value : x,
+                      ),
+                    })
+                  }
+                />
+                <small title={c.sample[i]}>{c.sample[i] || '—'}</small>
+              </label>
+            ))}
+          </div>
+          {t &&
+            (dimensions.length ? (
+              <details className="dimensions" open={attention}>
+                <summary>
+                  主往来维度核对 · {dimensions.length} 个科目
+                  {!attention &&
+                    '（本批未发现多维辅助核算，无需手动指定主维度）'}
+                </summary>
+                <p>
+                  同一笔应收款既挂客户又挂项目，想按客户归集就选“客户”。通常保留自动判断即可。改动对本账套该科目的所有月份生效。
+                </p>
+                <div>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>科目</th>
+                        <th>本批出现的辅助维度</th>
+                        <th>自动识别</th>
+                        <th>按哪个维度归集</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dimensions.map(([code, d]) => {
+                        const selected = rules[code]
+                        return (
+                          <tr key={code}>
+                            <td>
+                              {code}　{d.name}
+                            </td>
+                            <td>{d.dims.join('、')}</td>
+                            <td>
+                              {d.auto === '待核' ? (
+                                <span className="warn">待核</span>
+                              ) : (
+                                d.auto
                               )}
-                              {d.dims.map((dim) => (
-                                <option key={dim}>{dim}</option>
-                              ))}
-                            </select>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </details>
+                            </td>
+                            <td>
+                              <select
+                                aria-label={code + ' 主往来维度'}
+                                value={
+                                  selected === '' || d.dims.includes(selected)
+                                    ? selected
+                                    : d.rule
+                                }
+                                onChange={(e) =>
+                                  setRules({ ...rules, [code]: e.target.value })
+                                }
+                              >
+                                <option value="">自动判断</option>
+                                {d.rule && !d.dims.includes(d.rule) && (
+                                  <option value={d.rule}>
+                                    原指定：{d.rule}（本批未出现）
+                                  </option>
+                                )}
+                                {d.dims.map((dim) => (
+                                  <option key={dim}>{dim}</option>
+                                ))}
+                              </select>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            ) : (
+              <small>本批未发现多维辅助核算，无需手动指定主维度。</small>
+            ))}
+          {t ? (
+            <Report t={t} />
           ) : (
-            <small>本批未发现多维辅助核算，无需手动指定主维度。</small>
-          ))}
-        {t ? (
-          <Report t={t} />
-        ) : (
-          <p>
-            请核对工作表、关键列、主体和期间。修改表头位置后请点“重新识别表头”，再重新试算。
-          </p>
-        )}
+            <p>
+              请核对工作表、关键列、主体和期间。修改表头位置后请点“重新识别表头”，再重新试算。
+            </p>
+          )}
+        </div>
       </div>
     </div>
   )
@@ -437,7 +667,7 @@ export function Templates({
     [map, change] = useState<Record<string, string>>({}),
     [kind, type] = useState('')
   return (
-    <div className="dialog">
+    <div className="dialog templates">
       <div className="tools">
         <strong>导入结构映射</strong>
         <button
@@ -477,9 +707,11 @@ export function Templates({
           <>
             <div className="mapping">
               {Object.entries(map).map(([k, v]) => (
-                <label key={k}>
-                  {k}
+                <label key={k} className={v ? 'mapped' : ''}>
+                  <b title={k}>{k}</b>
                   <input
+                    placeholder="未映射"
+                    aria-label={k + ' 对应列'}
                     value={v}
                     onChange={(e) => change({ ...map, [k]: e.target.value })}
                   />

@@ -1,4 +1,5 @@
 pub mod mapping;
+mod matching;
 pub mod parse;
 pub mod read;
 use crate::db::{
@@ -14,6 +15,21 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MIX: &str = "本软件仅支持单体账套，请先拆分或选定单一主体、单一账簿后再导入";
+pub fn message(e: &anyhow::Error) -> String {
+    let mut parts = Vec::new();
+    for cause in e.chain() {
+        let text = cause.to_string();
+        if cause.is::<rusqlite::Error>()
+            || cause.is::<serde_json::Error>()
+            || !text.contains(|c: char| ('一'..='龥').contains(&c))
+        {
+            parts.push("无法完成导入，请检查文件格式、金额范围和账套读写权限".to_owned());
+            break;
+        }
+        parts.push(text);
+    }
+    parts.join("，")
+}
 #[derive(Default)]
 pub struct Batch {
     revision: i64,
@@ -146,77 +162,122 @@ impl Batch {
         self.book = db::setting(&tx, "账簿")?;
         let mut known = true;
         ensure!(self.cards.len() == self.sheets.len(), "工作表已改变");
-        for (i, (s, card)) in self.sheets.iter().zip(&self.cards).enumerate() {
-            // 核算组织和账簿必须检查原始列，不能靠取消映射绕过单体检查。
-            let original = mapping::identify(&tx, s, 0, 0, true)?;
-            for (j, f) in original
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| matches!(f.as_str(), "公司" | "账簿"))
-            {
-                let mut found = String::new();
-                for (line, row) in s
-                    .rows
+        for card in &mut self.cards {
+            card.error.clear();
+            if !card.matched.is_empty() {
+                card.period.clear();
+                card.matched.clear();
+                card.cumulative = false;
+            }
+        }
+        for (i, (s, card)) in self.sheets.iter().zip(&mut self.cards).enumerate() {
+            let mut check = || -> Result<()> {
+                // 核算组织和账簿必须检查原始列，不能靠取消映射绕过单体检查。
+                let original = mapping::identify(&tx, s, 0, 0, true)?;
+                for (j, f) in original
+                    .fields
                     .iter()
                     .enumerate()
-                    .skip(original.header + original.depth - 1)
+                    .filter(|(_, f)| matches!(f.as_str(), "公司" | "账簿"))
                 {
-                    if mapping::skip(s, &original, line) {
-                        continue;
+                    let mut found = String::new();
+                    for (line, row) in s
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .skip(original.header + original.depth - 1)
+                    {
+                        if mapping::skip(s, &original, line) {
+                            continue;
+                        }
+                        if let Some(v) = row.get(j).map(|v| v.trim()).filter(|v| {
+                            !v.is_empty()
+                                && *v != original.labels[j]
+                                && !matches!(*v, "合计" | "总计" | "小计")
+                        }) {
+                            parse::single(&mut found, v)?;
+                        }
                     }
-                    if let Some(v) = row.get(j).map(|v| v.trim()).filter(|v| {
-                        !v.is_empty()
-                            && *v != original.labels[j]
-                            && !matches!(*v, "合计" | "总计" | "小计")
-                    }) {
-                        parse::single(&mut found, v)?;
+                    if f == "公司" {
+                        parse::single(&mut self.org, &found)?
+                    } else {
+                        parse::single(&mut self.book, &found)?
                     }
                 }
-                if f == "公司" {
-                    parse::single(&mut self.org, &found)?
-                } else {
-                    parse::single(&mut self.book, &found)?
+                parse::single(&mut self.org, &original.org)?;
+                parse::single(&mut self.book, &original.book)?;
+                if card.kind.is_empty() {
+                    known = false;
+                    return Ok(());
                 }
+                ensure!(
+                    matches!(card.kind.as_str(), "B" | "H" | "A" | "J")
+                        && card.header > 0
+                        && card.depth > 0
+                        && card.depth <= 8
+                        && card.header <= s.rows.len()
+                        && card.header + card.depth - 1 <= s.rows.len()
+                        && card.fields.len() == card.labels.len(),
+                    "请核对表头和列数"
+                );
+                known &= card.known
+                    && card.warning.is_empty()
+                    && card.format != "HTML"
+                    && card.format != "XML"
+                    && card.format != "文本"
+                    && card
+                        .fields
+                        .iter()
+                        .any(|x| x == "公司" || !card.org.is_empty())
+                    && card
+                        .fields
+                        .iter()
+                        .any(|x| x == "账簿" || !card.book.is_empty());
+                if matches!(card.kind.as_str(), "J" | "A") {
+                    parse::stage(
+                        &tx,
+                        s,
+                        card,
+                        -(i as i64 + 1),
+                        &mut self.org,
+                        &mut self.book,
+                        None,
+                    )?;
+                }
+                Ok(())
+            };
+            if let Err(e) = check() {
+                card.error = message(&e);
+                anyhow::bail!("{} / {}：{}", s.file, s.sheet, card.error)
             }
-            parse::single(&mut self.org, &original.org)?;
-            parse::single(&mut self.book, &original.book)?;
-            if card.kind.is_empty() {
-                known = false;
+        }
+        tx.execute_batch(
+            "CREATE TEMP TABLE scope AS SELECT DISTINCT k,p,rawp FROM stage;
+ CREATE UNIQUE INDEX temp.sk ON scope(k,rawp);
+ DELETE FROM stage WHERE v IN (SELECT v FROM excluded);",
+        )?;
+        // 凭证已按状态排除，余额表按原来源编号逐张核对，集中返回待处理项。
+        let mut first_error = None;
+        for (i, (s, card)) in self.sheets.iter().zip(&mut self.cards).enumerate() {
+            if !matches!(card.kind.as_str(), "B" | "H") {
                 continue;
             }
-            ensure!(
-                matches!(card.kind.as_str(), "B" | "H" | "A" | "J")
-                    && card.header > 0
-                    && card.depth > 0
-                    && card.depth <= 8
-                    && card.header <= s.rows.len()
-                    && card.header + card.depth - 1 <= s.rows.len()
-                    && card.fields.len() == card.labels.len(),
-                "请核对表头和列数"
-            );
-            known &= card.known
-                && card.warning.is_empty()
-                && card.format != "HTML"
-                && card.format != "XML"
-                && card.format != "文本"
-                && card
-                    .fields
-                    .iter()
-                    .any(|x| x == "公司" || !card.org.is_empty())
-                && card
-                    .fields
-                    .iter()
-                    .any(|x| x == "账簿" || !card.book.is_empty());
-            parse::stage(&tx, s, card, -(i as i64 + 1), &mut self.org, &mut self.book)
-                .with_context(|| format!("{} / {}", s.file, s.sheet))?;
+            let src = -(i as i64 + 1);
+            let result = matching::fill(&tx, s, card)
+                .and_then(|_| parse::stage(&tx, s, card, src, &mut self.org, &mut self.book, None));
+            if let Err(e) = result {
+                card.error = message(&e);
+                first_error
+                    .get_or_insert_with(|| format!("{} / {}：{}", s.file, s.sheet, card.error));
+            }
+        }
+        if let Some(error) = first_error {
+            anyhow::bail!(error)
         }
         tx.execute_batch(
             "CREATE INDEX temp.sp ON stage(k,p,code);
  CREATE INDEX temp.sraw ON stage(k,rawp,code);
- CREATE TEMP TABLE scope AS SELECT DISTINCT k,p,rawp FROM stage;
- CREATE UNIQUE INDEX temp.sk ON scope(k,rawp);
- DELETE FROM stage WHERE v IN (SELECT v FROM excluded);
+ INSERT INTO scope SELECT DISTINCT k,p,rawp FROM stage WHERE k IN ('B','H');
  CREATE INDEX temp.sv ON stage(v);",
         )?;
         self.dimensions = dimensions(&tx, "stage")?;
@@ -224,25 +285,27 @@ impl Batch {
             &tx,
             "SELECT rawp,v FROM stage WHERE k='J' GROUP BY rawp,v HAVING min(src)!=max(src) LIMIT 1",
         )?;
-        ensure!(
-            same.is_empty(),
-            "同批多张原表含同一凭证，请核实是否重复选择。{same:?}"
-        );
+        if let Some(row) = same.first() {
+            anyhow::bail!("{} 期间多张原表含同一凭证，请检查是否重复选择", row[0]);
+        }
         let duplicates = sets(
             &tx,
             "SELECT k,rawp,code FROM stage WHERE k IN ('B','H') GROUP BY k,rawp,code,dims HAVING count(*)>1 LIMIT 1",
         )?;
-        ensure!(
-            duplicates.is_empty(),
-            "同一期科目或辅助余额重复，请选择一个版本或检查辅助列。{duplicates:?}"
-        );
+        if let Some(row) = duplicates.first() {
+            anyhow::bail!(
+                "{} 期间科目 {} 的余额重复，请选择一个版本或检查辅助列",
+                row[1],
+                row[2]
+            );
+        }
         let periods = sets(&tx, "SELECT DISTINCT p FROM scope ORDER BY p")?;
         ensure!(
             !periods.is_empty(),
             "未识别到有效账表，请选择工作表并指定表头"
         );
         for r in &periods {
-            audit::run(&tx, true, r[0].parse()?)?;
+            audit::run(&tx, true, r[0].parse().ok().context("账表期间无效")?)?;
         }
         let overlap=sets(&tx,"SELECT s.k,s.rawp,count(*),printf('%.4f',coalesce(sum(dr),0)/10000.0),printf('%.4f',coalesce(sum(cr),0)/10000.0),printf('%.4f',coalesce(sum(closing),0)/10000.0) FROM scope s JOIN entries e ON e.k=s.k AND e.rawp=s.rawp GROUP BY s.k,s.rawp")?;
         let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.rawp,e.rawp FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp WHERE s.firstp<s.p AND s.p%100<=12 AND s.k IN ('B','H')")?;
@@ -331,7 +394,7 @@ impl Batch {
         }
         let mut affected = BTreeSet::new();
         for r in sets(&tx, "SELECT DISTINCT p FROM scope")? {
-            affected.insert(r[0].parse::<i64>()?);
+            affected.insert(r[0].parse::<i64>().ok().context("账表期间无效")?);
         }
         ensure!(!affected.is_empty(), "没有可补入的新期间，原账未变");
         db::put(&tx, "单位", &self.org)?;
@@ -393,7 +456,7 @@ impl Batch {
  INSERT INTO entries SELECT * FROM stage ORDER BY rowid;
  DELETE FROM flows WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');
  INSERT INTO flows SELECT * FROM monthly WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');")?;
-        for row in sets(&tx,"SELECT DISTINCT p FROM entries WHERE k='B' AND EXISTS(SELECT 1 FROM scope WHERE scope.k='J' AND scope.p BETWEEN entries.firstp AND max(entries.p,entries.cover))")?{affected.insert(row[0].parse()?);}
+        for row in sets(&tx,"SELECT DISTINCT p FROM entries WHERE k='B' AND EXISTS(SELECT 1 FROM scope WHERE scope.k='J' AND scope.p BETWEEN entries.firstp AND max(entries.p,entries.cover))")?{affected.insert(row[0].parse().ok().context("账表期间无效")?);}
         if !rules.is_empty() {
             dimensions(&tx, "entries")?;
             // 规则按账套保存，同科目的旧月份也要同步刷新辅助待核提示。

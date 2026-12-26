@@ -758,9 +758,11 @@ function StageView({
           ? '未重分类'
           : '原账口径',
     ...(hasEstimate ? [estimateNote] : []),
-    (monthly
-      ? monthlyData.some((r) => r[11].includes('含调整期'))
-      : res?.coverage.label.includes('含调整期数据'))
+    (
+      monthly
+        ? monthlyData.some((r) => r[11].includes('含调整期'))
+        : res?.coverage.label.includes('含调整期数据')
+    )
       ? '含调整期数据'
       : '',
     monthly || comp ? '变动率＝变动额÷|上期数|，上期为零或缺失时留空' : '',
@@ -1030,6 +1032,7 @@ function StageView({
       {(monthly || pairs) && (
         <div className="line">
           <input
+            aria-label={monthly ? '科目编码，逗号分隔' : '科目或编码'}
             placeholder={monthly ? '科目编码，逗号分隔' : '科目或编码'}
             value={code}
             onChange={(e) => account(e.target.value)}
@@ -1146,6 +1149,7 @@ function StageView({
               <>
                 <input
                   type="number"
+                  aria-label="拆分计算时限（毫秒）"
                   min="200"
                   value={ms}
                   onChange={(e) => budget(+e.target.value)}
@@ -1270,8 +1274,10 @@ function StageView({
           )}
           {mapping && (
             <>
-              <div className="line">
+              <div className="line secondary">
+                <b>先勾选科目，再指定报表项目</b>
                 <select
+                  aria-label="指定报表项目"
                   value={rule?.item ?? ''}
                   onChange={(e) => choose(res.catalog[e.target.value])}
                 >
@@ -1325,7 +1331,7 @@ function StageView({
                   onChange={(e) => label(e.target.value)}
                 />
                 <input
-                  style={{ width: 295 }}
+                  className="formula"
                   placeholder="如 营业收入-[科目:6401]"
                   value={formula}
                   onChange={(e) => expression(e.target.value)}
@@ -1384,7 +1390,11 @@ function StageView({
                 ))}
               </div>
               <div className="line">
-                <select value={src} onChange={(e) => origin(e.target.value)}>
+                <select
+                  aria-label="转出科目"
+                  value={src}
+                  onChange={(e) => origin(e.target.value)}
+                >
                   <option value="">转出科目</option>
                   {Object.keys(res.accounts).map((k) => (
                     <option key={k} value={k}>
@@ -1396,7 +1406,11 @@ function StageView({
                   <option value={-1}>贷方余额</option>
                   <option value={1}>借方余额</option>
                 </select>
-                <select value={target} onChange={(e) => aim(e.target.value)}>
+                <select
+                  aria-label="转入目标"
+                  value={target}
+                  onChange={(e) => aim(e.target.value)}
+                >
                   {targets}
                 </select>
                 <button
@@ -1462,23 +1476,36 @@ function StageView({
                   仅纳入
                 </label>
               </div>
-              <div className="line">
-                <input
-                  placeholder="批改金额"
-                  value={amt}
-                  onChange={(e) => amount(e.target.value)}
-                />
-                <input
-                  placeholder="增值税（不含税填0）"
-                  value={vat}
-                  onChange={(e) => tax(e.target.value)}
-                />
+              <div className="line secondary batch-edits">
+                <b>已选 {selected.length} 条</b>
+                <label>
+                  金额
+                  <input
+                    aria-invalid={
+                      !!error && error.includes('金额') && !!selected.length
+                    }
+                    placeholder="批改金额"
+                    value={amt}
+                    onChange={(e) => amount(e.target.value)}
+                  />
+                </label>
+                <label>
+                  税额
+                  <input
+                    aria-invalid={
+                      !!error && error.includes('税') && !!selected.length
+                    }
+                    placeholder="增值税（不含税填0）"
+                    value={vat}
+                    onChange={(e) => tax(e.target.value)}
+                  />
+                </label>
                 <button onClick={() => adjust(true, true)}>
                   应用目标及金额
                 </button>
                 <button onClick={() => adjust(true)}>批量纳入</button>
-                <button onClick={() => adjust(false)}>批量取消</button>已选{' '}
-                {selected.length} 条
+                <button onClick={() => adjust(false)}>批量取消</button>
+                <small>先勾选明细。只改纳入范围时，无需填金额和税额。</small>
               </div>
             </>
           )}

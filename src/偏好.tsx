@@ -66,7 +66,7 @@ export function useSettings() {
       >
         <h3>显示偏好</h3>
         <p>
-          仅影响本机显示。原账不变，月间分析按页面所选单位导出。拖动账簿列头右边缘可记住列宽。
+          更改立即生效，仅影响本机显示。原账不变，月间分析按页面所选单位导出。拖动账簿列头右边缘可记住列宽。
         </p>
         {keys.map((k) => (
           <label key={k}>
@@ -84,7 +84,7 @@ export function useSettings() {
             </select>
           </label>
         ))}
-        <p role="status">{error}</p>
+        {error && <p role="status">{error}</p>}
         <button onClick={() => change(defaults)}>恢复显示默认值</button>{' '}
         <button className="primary" onClick={() => show(false)}>
           完成

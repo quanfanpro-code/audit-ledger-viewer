@@ -71,6 +71,31 @@ input {
   height: 32px;
   background: var(--control, white);
 }
+input:not([type='checkbox'], [type='radio'], [type='range']),
+select {
+  background: var(--input-bg, #f7faff);
+  border-color: var(--input-edge, #849bb8);
+  color: var(--text, #162f4e);
+}
+:root[data-theme='深色'] {
+  --input-bg: #293e56;
+  --input-edge: #839db9;
+}
+input::placeholder {
+  color: var(--muted, #526783);
+  opacity: 1;
+}
+input:focus,
+select:focus {
+  border-color: var(--focus, #1657c0);
+  outline-offset: 1px;
+}
+input[aria-invalid='true']:not([type='checkbox']),
+select[aria-invalid='true'],
+input:user-invalid {
+  border: 2px solid var(--danger, #ba381d);
+  background: var(--danger-bg, #fff2e9);
+}
 button,
 select,
 .point {
@@ -98,7 +123,7 @@ button.primary:hover:enabled {
 input:focus,
 select:focus,
 button:focus-visible {
-  outline: 2px solid var(--focus, #8eb8fb);
+  outline: 2px solid var(--focus, #1962dc);
 }
 .shell {
   display: flex;

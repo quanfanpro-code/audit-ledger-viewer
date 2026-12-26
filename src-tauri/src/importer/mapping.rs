@@ -7,6 +7,14 @@ use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 pub struct Card {
+    #[serde(default)]
+    pub hidden: usize,
+    #[serde(default)]
+    pub year: String,
+    #[serde(default)]
+    pub matched: String,
+    #[serde(default)]
+    pub error: String,
     pub file: String,
     pub sheet: String,
     pub format: String,
@@ -275,6 +283,7 @@ pub fn template(card: &Card) -> Result<String> {
 }
 pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: bool) -> Result<Card> {
     let mut card = Card {
+        hidden: s.hidden,
         file: s.file.clone(),
         sheet: s.sheet.clone(),
         format: s.format.clone(),
@@ -402,10 +411,18 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    let title = format!("{} {} {pre}", s.file, s.sheet);
+    let title = format!("{}｜{}｜{pre}", s.file, s.sheet);
+    let years = Regex::new(r"[0-9]+")?
+        .find_iter(&title)
+        .map(|m| m.as_str())
+        .filter(|v| v.len() == 4 && matches!(v.parse::<u32>(), Ok(1900..=2199)))
+        .collect::<HashSet<_>>();
+    if years.len() == 1 {
+        card.year = years.into_iter().next().unwrap().to_owned();
+    }
     let period = Regex::new(r"((?:19|20|21)\d\d)[年./\- ]?(\d{1,2})(?:月|期|\D|$)")?;
     if let Some(m) = period.captures_iter(&title).last() {
-        card.period = format!("{}{:02}", &m[1], m[2].parse::<u32>()?)
+        card.period = format!("{}{:0>2}", &m[1], &m[2])
     }
     // 只采信带年份的期间，避免把文件扩展名或普通标题当成调整期。
     if let Some(m) = Regex::new(r"((?:19|20|21)\d\d)[- ]?(年末调整|调整期|[A-Za-z][A-Za-z0-9]*|\d{3,}期)(?:期|[^\da-zA-Z]|$)")?.captures_iter(&title).last() {
@@ -414,7 +431,7 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     let range = Regex::new(r"((?:19|20)\d\d)年?\s*0?1[月期]?\s*(?:至|到|~|—|-)\s*(\d{1,2})[月期]")?
         .captures(&title);
     if let Some(m) = &range {
-        card.period = format!("{}{:02}", &m[1], m[2].parse::<u32>()?)
+        card.period = format!("{}{:0>2}", &m[1], &m[2])
     }
     for cap in Regex::new(
         r"(核算组织|核算单位|单位名称|公司名称|公司|账簿名称|账簿|账套)[：: ]+\s*([^ ,，;\n]+)",

@@ -261,7 +261,9 @@ impl Session {
                         return Ok(Value::Null);
                     };
                     for p in paths {
-                        sheets.extend(read::read(&p).with_context(|| p.display().to_string())?)
+                        sheets.extend(
+                            read::read(&p).with_context(|| format!("无法导入文件 {}", p.display()))?,
+                        )
                     }
                 } else {
                     for n in serde_json::from_value::<Vec<i64>>(a["ids"].clone())? {
@@ -298,7 +300,14 @@ impl Session {
             }
             "preview" => {
                 self.batch.cards = serde_json::from_value(a["cards"].clone())?;
-                self.batch.preview(c)
+                let result = self.batch.preview(c);
+                if a["review"] == true {
+                    return Ok(match result {
+                        Ok(t) => json!({"cards":self.batch.cards,"trial":t}),
+                        Err(e) => json!({"cards":self.batch.cards,"error":importer::message(&e)}),
+                    });
+                }
+                result
             }
             "discard" => {
                 self.batch = Batch::default();
@@ -387,10 +396,15 @@ pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Valu
             .lock()
             .map_err(|_| "账套会话异常".to_string())?
             .act(&op, a, &job)
-            .map_err(|e| format!("{e:#}"))
+            .map_err(|e| match op.as_str() {
+                "pick" | "reload" | "preview" | "recognize" | "commit" | "template" | "discard" => {
+                    importer::message(&e)
+                }
+                _ => format!("{e:#}"),
+            })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|_| "操作未完成，请重试".to_string())?
 }
 #[tauri::command]
 pub fn stop_job(state: State<'_, Desk>) {

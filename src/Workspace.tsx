@@ -5,7 +5,7 @@ import { Grid, type Position } from './Grid'
 import { writeTable, type Rect, type Sort } from './ledger'
 import {
   call,
-  ImportPanel,
+  ImportPanel, review,
   Report,
   Templates,
   type Card,
@@ -239,16 +239,18 @@ function NewBook({
       >
         <strong id="new-title">新建账套</strong>
         <p>这一步只用来选定空白账套文件（.auditbook）存在哪里、叫什么名字；建好后再导入客户的科目余额表和序时账。</p>
-        <label htmlFor="book-dir">1. 账套存储目录</label>
+        {error && <span role="alert" className="warn">{error}</span>}
+        <label htmlFor="book-dir">1. 账套存储目录{error && !dir && ' · 这里需要选择'}</label>
         <div>
-          <input id="book-dir" readOnly value={dir} title={dir} placeholder="请选择文件夹" />
+          <input aria-invalid={!!error && !dir} id="book-dir" readOnly value={dir} title={dir} placeholder="请选择文件夹" />
           <button type="button" disabled={busy} onClick={() => run(pickDir)}>
             选择文件夹
           </button>
         </div>
-        <label htmlFor="book-name">2. 账套名称</label>
+        <label htmlFor="book-name">2. 账套名称{error && dir && ' · 这里需要填写'}</label>
         <input
           id="book-name"
+          aria-invalid={!!error && !!dir}
           value={name}
           disabled={busy}
           placeholder="例如：明川商贸2025年账套"
@@ -258,7 +260,6 @@ function NewBook({
           }}
         />
         <small>{preview ? '将保存到 ' + preview : '自动补上 .auditbook 后缀'}</small>
-        {error && <span role="alert" className="warn">{error}</span>}
         <div>
           <button type="button" disabled={busy} onClick={cancel}>取消</button>
           <button className="primary" disabled={busy}>确定新建</button>
@@ -299,6 +300,7 @@ export function Workspace({
     [message, msg] = useState(''),
     [zoom, scale] = useState(1)
   const [cards, showCards] = useState<Card[]>(),
+    [importError, setImportError] = useState<string>(),
     [trial, setTrial] = useState<Trial>(),
     [report, result] = useState<Trial>(),
     [history, templates] = useState<History>()
@@ -433,16 +435,11 @@ export function Workspace({
     const list = await call<Card[] | null>(ids ? 'reload' : 'pick', { ids })
     if (!list) return
     templates(undefined)
-    setTrial(undefined)
-    try {
-      const t = await call<Trial>('preview', { cards: list })
-      if (t.direct && !force && !ids) return await finish('更新')
-      setTrial(t)
-    } catch (e) {
-      showCards(list)
-      throw e
-    }
-    showCards(list)
+    const next = await review(list)
+    if (next.trial?.direct && !force && !ids) return await finish('更新')
+    setTrial(next.trial)
+    setImportError(next.error)
+    showCards(next.cards)
   }
   async function getTemplates() {
     templates(await call<History>('history'))
@@ -860,8 +857,8 @@ export function Workspace({
                           {filter('exclude', '排除')}
                           {page !== '体检' && (
                             <>
-                              {filter('start', '起始日', 'date')}
-                              {filter('end', '截止日', 'date')}
+                              <label>起始日 {filter('start', '起始日', 'date')}</label>
+                              <label>截止日 {filter('end', '截止日', 'date')}</label>
                               <select
                                 value={q.side}
                                 onChange={(e) =>
@@ -1199,14 +1196,14 @@ export function Workspace({
             >
               <strong id="guide-title">导入账簿</strong>
               <p>
-                请选择<b>同一家公司、同一本账</b>的表格。
+                请选择<b>同一家公司、同一本账</b>的表格。隐藏的工作表会自动忽略。
               </p>
               <p>
                 按住 Ctrl 可同时选中<b>科目余额表</b>和<b>序时账</b>。
                 如果客户还给了辅助余额表或辅助明细账，也可以一起选。没给就先导前两张，以后随时可以补导。
               </p>
               <small>
-                支持 Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
+                余额表缺期间时，一起选上同年序时账，软件会核对发生额并自动填写能确定的月份。支持 Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
               </small>
               <div>
                 <button type="button" onClick={() => setGuide(false)}>
@@ -1222,6 +1219,7 @@ export function Workspace({
             <ImportPanel
               key={trial ? 'ready' : 'draft'}
               initial={cards}
+              initialError={importError}
               trial={trial}
               run={run}
               finish={finish}
@@ -1268,6 +1266,7 @@ export function Workspace({
                 </button>
               </div>
               <div className="scroll">
+                <p>{report.failed ? '数据已保存。建议先查看勾稽体检，核对差异和缺项。' : '数据已保存。可直接查账，也可先查看勾稽体检。'}</p>
                 <Report t={report} />
               </div>
             </div>
@@ -1327,7 +1326,12 @@ export function Workspace({
         {settings && (
           <div className="veil">
             <form
-              className="pop"
+              className="pop account-settings"
+              onInvalid={e=>{
+                const field=e.target as HTMLInputElement
+                field.setCustomValidity('这里需要填写'+field.name)
+              }}
+              onInput={e=>(e.target as HTMLInputElement).setCustomValidity('')}
               onSubmit={(e) => {
                 e.preventDefault()
                 const form = new FormData(e.currentTarget)
@@ -1343,19 +1347,19 @@ export function Workspace({
               }}
             >
               <h3>账套归属与辅助主维度</h3>
-              <p>
-                <input
+              <p className="pair">
+                <label>单位（必填）<input
                   required
                   name="单位"
                   placeholder="单位"
                   defaultValue={book?.org}
-                />{' '}
-                <input
+                /></label>
+                <label>账簿（必填）<input
                   required
                   name="账簿"
                   placeholder="账簿"
                   defaultValue={book?.book}
-                />
+                /></label>
               </p>
               <label className="estimate-switch" title={estimateHelp}>
                 <input
@@ -1374,9 +1378,9 @@ export function Workspace({
                     {r.join('　')}
                   </small>
                 ))}
-              <p>
-                <input name="key" placeholder="科目编码" />{' '}
-                <input name="rule" placeholder="如 客户、项目、贷款行" />
+              <p className="pair">
+                <label>明细科目<input name="key" placeholder="科目编码" /></label>
+                <label>主维度<input name="rule" placeholder="如 客户、项目、贷款行" /></label>
               </p>
               <button className="primary">保存</button>{' '}
               <button type="button" onClick={() => configure(false)}>

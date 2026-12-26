@@ -37,16 +37,18 @@ pub fn amount(v: &str) -> Result<Option<i64>> {
     let mut n = if whole.is_empty() {
         0
     } else {
-        whole.parse::<i128>()?
+        whole.parse::<i128>().ok().context("金额超限")?
     }
     .checked_mul(10000)
     .context("金额超限")?;
     let f = format!("{frac}00000");
-    n = n.checked_add(f[..4].parse::<i128>()?).context("金额超限")?;
+    n = n
+        .checked_add(f[..4].parse::<i128>().ok().context("金额格式有误")?)
+        .context("金额超限")?;
     if f.as_bytes()[4] > b'5'
         || f.as_bytes()[4] == b'5' && (n % 2 != 0 || f[5..].bytes().any(|b| b != b'0'))
     {
-        n += 1
+        n = n.checked_add(1).context("金额超限")?
     }
     ensure!(n <= i64::MAX as i128, "金额超限");
     Ok(Some(if negative { -(n as i64) } else { n as i64 }))
@@ -76,10 +78,24 @@ fn date(s: &str) -> Result<String> {
             })
             .context("日期无法识别")
     })?;
-    Ok(d.to_string())
+    let day = d.to_string();
+    ensure!(
+        day.as_bytes().get(4) == Some(&b'-') && day.is_ascii(),
+        "日期无法识别"
+    );
+    Ok(day)
 }
 // 整数期间沿用原凭证键。扩展期间用带年度的文本键，不能把汇总用的 p 当成原始期间。
+pub(super) const MISSING: &str =
+    "缺少期间，请填写 6 位年月，例如 202512。调整期写 2025-13 或 2025-AA";
 fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String)> {
+    if raw.is_empty() && day.is_empty() {
+        let input = manual.trim();
+        ensure!(
+            input.len() > 4 && (!input.bytes().all(|b| b.is_ascii_digit()) || input.len() == 6),
+            "{MISSING}"
+        );
+    }
     let raw = if raw.is_empty() {
         // 常规账表可能跨月，文件名里的普通月份不能覆盖每行实际日期。
         if day.is_empty()
@@ -114,9 +130,8 @@ fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String
         }
         _ => (fallback, raw),
     };
-    let y = yr
-        .parse::<i64>()
-        .context("请指定会计年度和期间，如 2026-AA")?;
+    ensure!(!raw.is_empty(), "{MISSING}");
+    let y = yr.parse::<i64>().ok().context(MISSING)?;
     ensure!(
         (1900..=2199).contains(&y) && (year.is_empty() || year.trim_end_matches('年') == yr),
         "请核实年度、期间"
@@ -129,7 +144,7 @@ fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String
             "%Y-%m-%d",
         ) {
             let p = date.format("%Y%m").to_string();
-            return Ok((p.parse()?, p));
+            return Ok((p.parse().ok().context("日期无法识别")?, p));
         }
     }
     let number = tail
@@ -146,7 +161,7 @@ fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String
         let digits = number.trim_start_matches('0');
         ensure!(!digits.is_empty(), "请核实年度、期间");
         if digits.len() <= 2 {
-            let p = y * 100 + digits.parse::<i64>()?;
+            let p = y * 100 + digits.parse::<i64>().ok().context("请核实期间")?;
             return Ok((p, p.to_string()));
         }
         return Ok((y * 100 + 99, format!("{y}-{digits}")));
@@ -290,6 +305,7 @@ pub fn stage(
     src: i64,
     org: &mut String,
     book: &mut String,
+    mut probe: Option<&mut super::matching::Totals>,
 ) -> Result<()> {
     let mut map = HashMap::new();
     let mut dims = vec![];
@@ -344,6 +360,7 @@ pub fn stage(
         }
     }
     let start = card.header + card.depth - 1;
+    let probing = probe.is_some();
     let parse_rows = |indices: &[usize]| -> Result<_> {
         let mut found = String::new();
         let mut ledger = String::new();
@@ -425,9 +442,13 @@ pub fn stage(
                 }
                 ensure!(!code.is_empty(), "缺少科目编码");
                 let day = date(get("日期"))?;
-                let (p, rawp) = period(get("期间"), get("年度"), &day, &card.period)?;
+                let (p, rawp) = if probing {
+                    (0, String::new())
+                } else {
+                    period(get("期间"), get("年度"), &day, &card.period)?
+                };
                 ensure!(
-                    day.is_empty() || day[..4].parse::<i64>()? == p / 100,
+                    day.is_empty() || day.get(..4).and_then(|s| s.parse().ok()) == Some(p / 100),
                     "记账日期与会计年度不一致，请核实期间列"
                 );
                 let month = p % 100;
@@ -616,6 +637,10 @@ pub fn stage(
                 included,
             ) in parsed
             {
+                if let Some(totals) = probe.as_deref_mut() {
+                    super::matching::add(totals, code, dr.unwrap_or(0), cr.unwrap_or(0));
+                    continue;
+                }
                 if let Some(reason) = excluded {
                     bad.execute(params![v, reason, src, i + 1, p, rawp])?;
                 }

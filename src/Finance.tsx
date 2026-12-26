@@ -118,6 +118,9 @@ function Rules({ rules, set }: { rules: Rule[]; set: (x: Rule[]) => void }) {
   )
   return (
     <div className="rulebox">
+      <p>
+        勾选要启用的规则。组内、组间可分别选择全部满足或任一满足。金额填元，变动率填百分数。
+      </p>
       {rules.map((r, i) => (
         <div key={i}>
           <div className="line secondary">
@@ -175,6 +178,7 @@ function Rules({ rules, set }: { rules: Rule[]; set: (x: Rule[]) => void }) {
                         )}
                         <input
                           type="number"
+                          aria-label={c.key + '阈值'}
                           value={c.value}
                           onChange={(e) => patch({ value: +e.target.value })}
                         />
@@ -385,6 +389,19 @@ export function Finance({
     [checked, check] = useState<string[]>([]),
     [uid, setId] = useState(''),
     [label, setLabel] = useState('')
+  const [savedAlign, setSavedAlign] = useState(align)
+  const alignmentErrors = align.map((r, i) => ({
+    year: !Number.isInteger(r.year) || r.year < 1900 || r.year > 9999,
+    code:
+      !r.code.trim() ||
+      align
+        .slice(0, i)
+        .some((x) => x.year === r.year && x.code.trim() === r.code.trim()),
+    name: !r.name.trim(),
+  }))
+  const invalidRow = alignmentErrors.findIndex((row) =>
+    Object.values(row).some(Boolean),
+  )
   const [rules, setRules] = useState([initial]),
     [alerts, enable] = useState(false),
     [supplier, setSupplier] = useState(false),
@@ -413,7 +430,7 @@ export function Finance({
     last,
     bases,
     aliases,
-    align,
+    align: savedAlign,
     rules,
     alerts,
     supplier,
@@ -432,6 +449,7 @@ export function Finance({
       .then((x) => {
         rename(x.aliases ?? [])
         match(x.align ?? [])
+        setSavedAlign(x.align ?? [])
         setRules(x.rules ?? [initial])
         enable(!!x.alerts)
         init(true)
@@ -470,7 +488,7 @@ export function Finance({
     try {
       await call('analysisPrefs', {
         aliases,
-        align,
+        align: savedAlign,
         rules,
         alerts,
         ...patch,
@@ -822,12 +840,20 @@ export function Finance({
           <details>
             <summary>跨年科目对照</summary>
             <div className="rulebox">
-              同一归属下，将拆分前后各科目填为同一个对照名。每个年度的同一编码限一次。
+              同一归属下，将拆分前后各科目填为同一个对照名。保存后生效。
+              {invalidRow >= 0 && (
+                <p className="warn" role="alert">
+                  第 {invalidRow + 1}{' '}
+                  行需要核对。请填四位年度、原科目编码和对照名，同一年不能重复填同一编码。
+                </p>
+              )}
               {align.map((r, i) => (
-                <div key={i}>
+                <div className="alignment" key={i}>
                   {(['year', 'code', 'name'] as const).map((k, j) => (
                     <input
                       key={k}
+                      aria-label={['年度', '原科目编码', '对照名'][j]}
+                      aria-invalid={alignmentErrors[i][k]}
                       value={r[k]}
                       placeholder={['年度', '原科目编码', '对照名'][j]}
                       onChange={(e) =>
@@ -861,7 +887,14 @@ export function Finance({
               >
                 新增对照
               </button>
-              <button onClick={() => void prefs({ align })}>保存对照</button>
+              <button
+                disabled={invalidRow >= 0}
+                onClick={async () => {
+                  if (await prefs({ align })) setSavedAlign(align)
+                }}
+              >
+                保存对照
+              </button>
             </div>
           </details>
         )}
@@ -908,6 +941,14 @@ export function Finance({
               <details>
                 <summary>疑似更名 {candidates.length}</summary>
                 <div className="rulebox">
+                  <p>
+                    先勾选同一客商的不同名称，再填统一编号和名称。归并只影响分析展示。
+                  </p>
+                  {!!checked.length && (!uid.trim() || !label.trim()) && (
+                    <p className="warn" role="alert">
+                      请填写统一对象编号和统一名称，核对后再确认归并。
+                    </p>
+                  )}
                   {candidates.map((o) => (
                     <label key={o.key}>
                       <input
@@ -918,18 +959,26 @@ export function Finance({
                       {o.year} {o.raw}
                     </label>
                   ))}
-                  <input
-                    placeholder="统一对象编号"
-                    value={uid}
-                    onChange={(e) => setId(e.target.value)}
-                  />
-                  <input
-                    placeholder="统一名称"
-                    value={label}
-                    onChange={(e) => setLabel(e.target.value)}
-                  />
+                  <label>
+                    对象编号
+                    <input
+                      aria-invalid={!!checked.length && !uid.trim()}
+                      placeholder="统一对象编号"
+                      value={uid}
+                      onChange={(e) => setId(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    显示名称
+                    <input
+                      aria-invalid={!!checked.length && !label.trim()}
+                      placeholder="统一名称"
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value)}
+                    />
+                  </label>
                   <button
-                    disabled={!checked.length || !uid || !label}
+                    disabled={!checked.length || !uid.trim() || !label.trim()}
                     onClick={() =>
                       void changeAliases([
                         ...aliases,
@@ -996,7 +1045,8 @@ export function Finance({
         <>
           <div className="line">
             <small>
-              {d.periods.some((p) => p.label.includes('含调整期数据')) && '含调整期数据　'}
+              {d.periods.some((p) => p.label.includes('含调整期数据')) &&
+                '含调整期数据　'}
               {d.note.replace(
                 '单位元',
                 '表内金额单位' + display.金额单位 + '，图表及来源金额为元',

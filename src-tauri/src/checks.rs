@@ -41,6 +41,7 @@ fn fresh() -> Connection {
 }
 fn sheet(file: &str, s: &str) -> Sheet {
     Sheet {
+        hidden: 0,
         file: file.into(),
         sheet: "表一".into(),
         format: "CSV".into(),
@@ -790,3 +791,5 @@ mod stage4;
 mod stage3;
 #[path="验收复核.rs"]
 mod review;
+#[path="导入配期测试.rs"]
+mod matching;

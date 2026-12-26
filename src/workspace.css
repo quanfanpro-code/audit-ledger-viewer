@@ -86,7 +86,7 @@
 }
 .real .filters input,
 .real .filters input:first-of-type {
-  width: 112px;
+  width: 9em;
   padding: 0 6px;
   min-width: 0;
 }
@@ -98,7 +98,32 @@
 }
 .real .filters input[type='date'],
 .real .filters input[type='month'] {
-  width: 136px;
+  width: max(162px, 11.5em);
+}
+.real .filters input[placeholder*='空格组合'],
+.real .filters input[placeholder*='凭证号或'] {
+  width: 13em;
+}
+.real header {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 52px;
+  padding-block: 6px;
+}
+.real header button {
+  white-space: nowrap;
+}
+.real .filters,
+.real .actions {
+  flex: none;
+}
+.real .filters label {
+  white-space: nowrap;
+}
+.real .filters {
+  max-height: 32vh;
+  overflow: auto;
 }
 .real .actions {
   min-height: 44px;
@@ -231,47 +256,170 @@
 .dialog .tools input,
 .dialog .tools input:first-of-type {
   min-width: 0;
-  width: 106px;
+  width: 178px;
   padding: 0 5px;
 }
 .dialog .tools input[type='number'] {
-  width: 56px;
+  width: 68px;
 }
 .dialog .scroll {
   padding: 10px;
 }
-.sheet-tabs {
+.recognition,
+.templates {
+  width: 95vw;
+  height: 90vh;
+}
+.import-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 10px 0;
+}
+.import-body {
+  display: grid;
+  grid-template-columns: clamp(212px, 20vw, 278px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  gap: 12px;
+}
+.file-tree {
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--raised, #f2f6fb);
+  padding: 12px;
+}
+.file-tree section + section {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line, #d5e1ee);
+}
+.file-tree strong,
+.file-tree small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.file-tree strong {
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.file-tree button {
+  width: 100%;
+  height: auto;
   display: flex;
   gap: 6px;
-  overflow: auto;
-  padding-bottom: 6px;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  padding: 8px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
 }
-.sheet-tabs button {
+.file-tree .active {
+  border-color: var(--focus, #2264cf);
+  background: var(--selected, #deecff);
+  box-shadow: inset 3px 0 var(--focus, #2264cf);
+}
+.file-tree b {
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 4px;
   white-space: nowrap;
 }
-.mapping {
+.skipped {
+  color: var(--muted, #51677d);
+  background: var(--heading, #e8edf2);
+}
+.dialog .sheet-detail {
+  padding: 0 8px 8px 0;
+  overflow-wrap: anywhere;
+}
+.sheet-title {
+  padding-block: 0 8px;
+}
+.period-box,
+.mapping-title,
+.import-alert {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: var(--raised, #f1f6fe);
+}
+.period-box input {
+  width: max(194px, 12em);
+}
+.period-box .badge {
+  font-size: inherit;
+  line-height: 1.5;
+}
+.import-alert,
+.period-box.missing {
+  color: var(--danger, #982909);
+  background: var(--danger-bg, #fff1e7);
+  line-height: 1.5;
+}
+.import-alert {
+  margin-bottom: 8px;
+  border-left: 4px solid currentColor;
+}
+.import-alert button {
+  margin-left: auto;
+}
+.advanced {
+  font-size: 13px;
+  margin-block: 6px;
+}
+.advanced > summary {
+  color: var(--accent, #254e89);
+  display: list-item;
+  list-style-position: inside;
+}
+.mapping-title {
+  padding: 6px 0;
+  background: none;
+}
+.sheet-tabs {
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  overflow: auto;
-  padding: 8px 0 12px;
+  padding-bottom: 6px;
+}
+.mapping {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 156px), 1fr));
+  gap: 8px;
+  padding: 4px 0 12px;
 }
 .mapping label {
-  width: 136px;
-  flex-shrink: 0;
+  min-width: 0;
   display: grid;
   gap: 4px;
-  background: var(--raised, #f3f7fc);
-  padding: 8px;
+  background: var(--raised, #f4f6f9);
+  color: var(--muted, #576b83);
+  border: 1px dashed var(--edge, #c6d1de);
+  border-radius: 6px;
+  padding: 7px 8px;
   font-size: 13px;
 }
+.mapping label.mapped {
+  background: var(--hover, #edf5ff);
+  border: 1px solid var(--edge, #bbd3ee);
+  color: var(--accent, #174c8b);
+}
 .mapping label > * {
-  width: 120px;
+  min-width: 0;
+  width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .mapping input {
-  padding: 0 5px;
+  padding: 0 6px;
+  height: 30px;
 }
 .trial {
   line-height: 1.7;
@@ -283,7 +431,8 @@
 }
 .compare {
   display: flex;
-  gap: 24px;
+  gap: 8px 24px;
+  flex-wrap: wrap;
   background: var(--raised, #f5f8fc);
   padding: 10px;
   max-height: 180px;
@@ -320,6 +469,31 @@ summary {
 }
 .pop button {
   margin: 4px;
+}
+.account-settings {
+  width: min(660px, 85vw);
+  line-height: 1.55;
+}
+.account-settings .pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.account-settings .pair input {
+  width: 100%;
+  display: block;
+  margin-top: 4px;
+}
+.pop [role='alert'] {
+  padding: 8px;
+  border-left: 4px solid currentColor;
+}
+.preferences h3,
+.account-settings h3 {
+  margin-top: 0;
+}
+.preferences button {
+  flex: none;
 }
 .new-book {
   width: 540px;
@@ -390,7 +564,8 @@ summary {
 }
 
 .real .preferences {
-  width: 430px;
+  width: 460px;
+  overflow: auto;
   padding: 22px 28px;
 }
 .preferences label {
@@ -400,7 +575,7 @@ summary {
   margin: 8px 0;
 }
 .preferences select {
-  width: 205px;
+  width: 220px;
 }
 .preferences p {
   line-height: 1.6;
