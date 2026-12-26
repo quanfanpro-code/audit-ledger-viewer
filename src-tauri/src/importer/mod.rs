@@ -6,6 +6,7 @@ use crate::db::{
     self,
     audit::{self, sets},
 };
+use crate::reports::导入映射;
 use anyhow::{ensure, Context, Result};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use mapping::{identify, Card};
@@ -36,6 +37,7 @@ pub struct Batch {
     pub sheets: Vec<Sheet>,
     pub cards: Vec<Card>,
     pub summary: Value,
+    mapping: Vec<导入映射::Review>,
     dimensions: BTreeMap<String, Dimension>,
     pub org: String,
     pub book: String,
@@ -361,7 +363,9 @@ impl Batch {
                 row[1]
             )
         }
+        self.mapping = 导入映射::review(&tx)?;
         let direct = known
+            && self.mapping.is_empty()
             && !self.org.is_empty()
             && !self.book.is_empty()
             && overlap.is_empty()
@@ -371,18 +375,21 @@ impl Batch {
         tx.commit()?;
         self.summary = json!({"org":self.org,"book":self.book,"overlap":overlap,"changes":changes,"cumulative":cumulative,"totals":totals,"checks":issues,"failed":failed,"excluded":excluded,"direct":direct,"uncertain":uncertain});
         let mut preview = self.summary.clone();
+        preview["mapping"] = json!(self.mapping);
         preview["dimensions"] = json!(self.dimensions);
         Ok(preview)
     }
     #[cfg(test)]
     pub fn commit(&self, c: &mut Connection, mode: &str) -> Result<Value> {
-        self.commit_with_rules(c, mode, &BTreeMap::new())
+        self.commit_with_rules(c, mode, &BTreeMap::new(), &[], true)
     }
     pub fn commit_with_rules(
         &self,
         c: &mut Connection,
         mode: &str,
         rules: &BTreeMap<String, String>,
+        choices: &[导入映射::Choice],
+        defer: bool,
     ) -> Result<Value> {
         ensure!(
             !self.summary.is_null() && matches!(mode, "补新" | "更新"),
@@ -418,6 +425,7 @@ impl Batch {
             affected.insert(r[0].parse::<i64>().ok().context("账表期间无效")?);
         }
         ensure!(!affected.is_empty(), "没有可补入的新期间，原账未变");
+        let unmapped = 导入映射::save(&tx, &self.mapping, choices, defer, mode == "补新")?;
         db::put(&tx, "单位", &self.org)?;
         db::put(&tx, "账簿", &self.book)?;
         for (code, dim) in rules {
@@ -496,6 +504,7 @@ impl Batch {
             audit::restore(&tx)?;
         }
         let mut result = self.summary.clone();
+        result["unmapped"] = json!(unmapped);
         result["saved"] = json!(sets(
             &tx,
             "SELECT k,rawp,count(*) FROM stage GROUP BY k,rawp"

@@ -25,7 +25,26 @@ export interface Card {
   book: string
   sig: string
 }
+export type MappingChoice = {
+  year: number
+  version: string
+  code: string
+  item: string
+}
 export interface Trial {
+  mapping?: {
+    year: number
+    version: string
+    items: string[]
+    rows: {
+      code: string
+      name: string
+      reason: string
+      item: string
+      options: string[]
+    }[]
+  }[]
+  unmapped?: number
   dimensions?: Record<
     string,
     {
@@ -77,6 +96,12 @@ export function Report({ t }: { t: Trial }) {
       )}
       {!!t.uncertain && (
         <p>有 {t.uncertain} 行涉及辅助账、日期、金额或调整期覆盖，请复核。</p>
+      )}
+      {!!t.unmapped && (
+        <p className="warn">
+          还有 {t.unmapped} 个科目未映射，报表和分析可能不完整。请到“财务报表 →
+          科目映射”处理。
+        </p>
       )}
       {!!t.pending && <p>{t.pending} 条旧勾选已挂起，请到体检页核对。</p>}
       {t.saved && (
@@ -164,6 +189,8 @@ export function ImportPanel({
     mode: string,
     auto?: boolean,
     rules?: Record<string, string>,
+    mapping?: MappingChoice[],
+    defer?: boolean,
   ) => Promise<void>
   close: () => void
 }) {
@@ -207,6 +234,8 @@ export function ImportPanel({
   async function retry() {
     const next = await review(cards)
     setEdited(false)
+    setSelection({})
+    setDefer(false)
     set(next.cards)
     show(next.trial)
     fail(next.error)
@@ -216,6 +245,20 @@ export function ImportPanel({
   }
   const [auto, setAuto] = useState<boolean>()
   const [rules, setRules] = useState<Record<string, string>>({})
+  const [selection, setSelection] = useState<Record<string, string>>({})
+  const [defer, setDefer] = useState(false)
+  const reviews = t?.mapping ?? []
+  const mappingRef = useRef<HTMLDetailsElement>(null)
+  const choices: MappingChoice[] = []
+  let remaining = 0
+  for (const { year, version, rows } of reviews) {
+    for (const { code, item } of rows) {
+      const pick = selection[year + '/' + code] ?? item
+      if (!pick) remaining++
+      else if (pick !== item) choices.push({ year, version, code, item: pick })
+    }
+  }
+  const blocked = remaining > 0 && !defer
   const dimensions = Object.entries(t?.dimensions ?? {}).sort(
     ([, a], [, b]) => Number(b.attention) - Number(a.attention),
   )
@@ -231,7 +274,7 @@ export function ImportPanel({
           : []
       }),
     )
-    run(() => finish(mode, auto, changes))
+    run(() => finish(mode, auto, changes, choices, defer))
   }
   useEffect(() => {
     void call<boolean>('splitOption').then(setAuto)
@@ -302,9 +345,15 @@ export function ImportPanel({
         ) : (
           <>
             {overlap && (
-              <button onClick={() => submit('补新')}>只补新月份</button>
+              <button disabled={blocked} onClick={() => submit('补新')}>
+                只补新月份
+              </button>
             )}
-            <button className="primary" onClick={() => submit('更新')}>
+            <button
+              className="primary"
+              disabled={blocked}
+              onClick={() => submit('更新')}
+            >
               {overlap ? '更新重叠月份并补新' : '确认导入'}
             </button>
           </>
@@ -314,6 +363,21 @@ export function ImportPanel({
         共选择 {groups.size} 个文件，识别出 {cards.length} 张可见工作表（已就绪{' '}
         {cards.length - pending.length - skipped} 张，需补充确认{' '}
         {pending.length} 张{skipped > 0 && '，已跳过 ' + skipped + ' 张'}）
+        {!!reviews.length && (
+          <button
+            className={remaining ? 'warn' : ''}
+            onClick={() => {
+              if (mappingRef.current) {
+                mappingRef.current.open = true
+                mappingRef.current.scrollIntoView({ block: 'start' })
+              }
+            }}
+          >
+            {remaining
+              ? '报表科目待映射 ' + remaining + ' 项'
+              : '查看报表科目核对'}
+          </button>
+        )}
         {hidden > 0 && <small>已自动忽略 {hidden} 张隐藏工作表</small>}
       </div>
       <div className="import-body">
@@ -363,6 +427,93 @@ export function ImportPanel({
               {problem || error}
               {needsPeriod && <button onClick={locate}>去填写</button>}
             </div>
+          )}
+          {!!reviews.length && (
+            <details className="dimensions" ref={mappingRef} open>
+              <summary>
+                报表科目核对 ·{' '}
+                {remaining ? '还需指定 ' + remaining + ' 项' : '请核对默认项目'}
+              </summary>
+              {reviews.map(({ year, version, rows, items }) => (
+                <section key={year}>
+                  <p>
+                    <b>
+                      {year} 年 · {version}
+                    </b>
+                    {!rows.length &&
+                      '　该年度不适用此制度，请在财务报表中核实。'}
+                  </p>
+                  {!!rows.length && (
+                    <div style={{ maxHeight: '25vh', overflow: 'auto' }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>科目编码及名称</th>
+                            <th>报表项目</th>
+                            <th>判断依据</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map(({ code, name, reason, item, options }) => {
+                            const key = year + '/' + code
+                            const value = selection[key] ?? item
+                            return (
+                              <tr key={code}>
+                                <td>
+                                  {code}　{name}
+                                </td>
+                                <td>
+                                  <select
+                                    aria-label={
+                                      year + ' 年 ' + code + ' 报表项目'
+                                    }
+                                    value={value}
+                                    className={!value ? 'warn' : ''}
+                                    onChange={(e) =>
+                                      setSelection({
+                                        ...selection,
+                                        [key]: e.target.value,
+                                      })
+                                    }
+                                  >
+                                    {!item && (
+                                      <option value="">请选择报表项目</option>
+                                    )}
+                                    {(options.length ? options : items).map(
+                                      (k) => (
+                                        <option key={k} value={k}>
+                                          {k}
+                                          {k === item ? '（默认）' : ''}
+                                        </option>
+                                      ),
+                                    )}
+                                  </select>
+                                </td>
+                                <td>{reason}</td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              ))}
+              <p>手工指定随本次导入保存，可在“财务报表 → 科目映射”修改。</p>
+              {remaining > 0 && (
+                <p className="warn">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={defer}
+                      onChange={(e) => setDefer(e.target.checked)}
+                    />
+                    稍后处理剩余 {remaining}{' '}
+                    项，先导入查账。未映射时，报表和分析可能不完整。
+                  </label>
+                </p>
+              )}
+            </details>
           )}
           <div className="tools sheet-title">
             <strong>{c.sheet}</strong>表类型

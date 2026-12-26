@@ -1,4 +1,6 @@
 pub mod formula;
+#[path = "导入映射.rs"]
+pub mod 导入映射;
 #[cfg(test)]
 pub fn workbook(a: &Value) -> Result<Vec<u8>> {
     crate::analysis::excel::legacy(a)
@@ -127,10 +129,20 @@ impl Rule {
 #[serde(default)]
 pub struct Settings {
     pub maps: BTreeMap<String, Rule>,
+    // 新设置同时记录科目全名，避免沿用到同码异名的科目。旧账套没有此字段。
+    pub map_names: BTreeMap<String, String>,
     pub forms: BTreeMap<String, String>,
     pub groups: Vec<reclass::Group>,
     pub enabled: bool,
     pub disclosures: BTreeMap<String, String>,
+}
+impl Settings {
+    fn check_name(&mut self, code: &str, name: &str) {
+        if self.map_names.get(code).is_some_and(|n| n != name) {
+            self.maps.remove(code);
+            self.map_names.remove(code);
+        }
+    }
 }
 pub type Totals = BTreeMap<String, i64>;
 pub type Catalog = BTreeMap<String, Rule>;
@@ -179,13 +191,61 @@ fn catalog(v: &str) -> Catalog {
     }
     m
 }
+pub fn allowance(s: &str) -> bool {
+    !matches!(
+        root(s),
+        "信用减值损失" | "资产减值损失" | "管理费用" | "营业外支出" | "营业外收入"
+    ) && (s.contains("坏账准备")
+        || s.contains("坏帐准备")
+        || s.ends_with("坏账")
+        || s.ends_with("坏帐")
+        || s.contains("合同资产减值准备"))
+}
+
 fn default_rule(m: &Catalog, s: &str, v: &str) -> Option<Rule> {
+    if allowance(s) {
+        // 只抵减明细明确指向的资产。不能用科目编码猜测准备归属。
+        let s = s
+            .replace('帐', "账")
+            .replace("其它应收", "其他应收")
+            .replace("其他应收账款", "其他应收款");
+        let mut targets = [
+            "其他应收款",
+            "应收账款",
+            "应收票据",
+            "长期应收款",
+            "应收款项融资",
+            "合同资产",
+            "预付款项",
+            "应收股利",
+            "应收利息",
+        ]
+        .into_iter()
+        .filter(|k| match *k {
+            "其他应收款" => s.contains("其他应收"),
+            "预付款项" => s.contains("预付款项") || s.contains("预付账款"),
+            _ => s.contains(k),
+        });
+        let target = targets.next()?;
+        if targets.next().is_some() {
+            return None;
+        }
+        return m
+            .get(match target {
+                "应收股利" | "应收利息" if !m.contains_key(target) => "其他应收款",
+                _ => target,
+            })
+            .cloned();
+    }
     let n = root(s);
     let name = match n {
         "银行存款" | "库存现金" | "现金" | "其他货币资金" => "货币资金",
         "预付账款" => "预付款项",
+        "合同履约成本" | "合同履约成本减值准备" => "存货",
         "应收款" if !m.contains_key(n) => "应收账款",
-        "坏账准备" => "应收账款",
+        "使用权资产累计折旧" | "使用权资产减值准备" => "使用权资产",
+        "研发支出" if s.contains("资本化") && !s.contains("费用化") => "开发支出",
+        "研发支出" if s.contains("费用化") && !s.contains("资本化") => "研发费用",
         "库存商品" | "原材料" | "周转材料" | "生产成本" | "在产品" | "存货跌价准备"
         | "材料采购" | "发出商品" | "生产" => "存货",
         "累计折旧" | "固定资产减值准备" | "固定资产清理" => "固定资产",
@@ -254,6 +314,20 @@ fn by_code(m: &Catalog, code: &str, v: &str) -> Option<Rule> {
     m.get(n).cloned()
 }
 fn infer_by_code(code: &str, name: &str) -> bool {
+    if allowance(name)
+        || matches!(
+            root(name),
+            "合同履约成本"
+                | "合同履约成本减值准备"
+                | "合同取得成本"
+                | "合同取得成本减值准备"
+                | "研发支出"
+                | "使用权资产累计折旧"
+                | "使用权资产减值准备"
+        )
+    {
+        return false;
+    }
     name.is_empty()
         || name == code
         || code.len() > 4
@@ -261,6 +335,32 @@ fn infer_by_code(code: &str, name: &str) -> bool {
             && !crate::closing::equity(name)
             && !name.contains("以前年度")
 }
+fn resolve(cat: &Catalog, cfg: &Settings, v: &str, code: &str, name: &str) -> (Option<Rule>, bool) {
+    if let Some(rule) = cfg
+        .maps
+        .get(code)
+        .cloned()
+        .or_else(|| default_rule(cat, name, v))
+    {
+        return (Some(rule), false);
+    }
+    let guess = infer_by_code(code, name)
+        .then(|| by_code(cat, code, v))
+        .flatten();
+    let inferred = guess.is_some();
+    (guess, inferred)
+}
+
+fn version_for(y: i64, saved: &str) -> &str {
+    if !saved.is_empty() {
+        saved
+    } else if y >= 2017 {
+        "一般企业·新准则"
+    } else {
+        "一般企业·旧准则"
+    }
+}
+
 pub fn profit_account(code: &str, name: &str) -> bool {
     static COMMON: LazyLock<Catalog> = LazyLock::new(|| catalog("一般企业·新准则"));
     if crate::closing::income(name) {
@@ -290,6 +390,7 @@ pub fn config(c: &Connection, y: i64, v: &str) -> Result<Settings> {
     if let Some(p) = previous {
         let old: Settings = serde_json::from_str(&db::setting(c, &p)?)?;
         cfg.maps = old.maps;
+        cfg.map_names = old.map_names;
         cfg.forms = old.forms;
         cfg.groups = old.groups;
         cfg.disclosures = old.disclosures
@@ -373,15 +474,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
     let v = a["version"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or(if saved.is_empty() {
-            if y >= 2017 {
-                "一般企业·新准则"
-            } else {
-                "一般企业·旧准则"
-            }
-        } else {
-            &saved
-        });
+        .unwrap_or_else(|| version_for(y, &saved));
     validate(v, y)?;
     let tx = c.savepoint()?;
     let c = &*tx;
@@ -503,22 +596,11 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 continue;
             }
             names.insert(code.clone(), name.clone());
-            let rule = cfg
-                .maps
-                .get(code)
-                .cloned()
-                .or_else(|| default_rule(&cat, name, v))
-                .or_else(|| {
-                    if infer_by_code(code, name) {
-                        let matched = by_code(&cat, code, v);
-                        if matched.is_some() {
-                            warnings.insert(format!("{code} {name} 按编码推断，请复核"));
-                        }
-                        matched
-                    } else {
-                        None
-                    }
-                });
+            cfg.check_name(code, name);
+            let (rule, inferred) = resolve(&cat, &cfg, v, code, name);
+            if inferred {
+                warnings.insert(format!("{code} {name} 按编码推断，请复核"));
+            }
             let Some(rule) = rule else {
                 if root(name) == "以前年度损益调整"
                     && signed(r, if open { 4 } else { 8 })? == Some(0)
@@ -599,7 +681,8 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 };
                 opening_trace.push(json!({"item":key,"code":code,"name":name,"amount":displayed,"from":year+1,"to":point.max(year+1),"why":why,"src":r[14],"line":r[15]}))
             }
-            if balance.is_some() {
+            // 备抵参与资产净额计算，不是可以转出的客户或供应商原值。
+            if balance.is_some() && !allowance(name) {
                 raw.insert(code.clone(), n);
             }
             let (removed, pending) = excluded.get(code).copied().unwrap_or_default();
@@ -906,6 +989,12 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
             || a["edits"].is_array()
             || db::setting(c, &format!("表样:{v}:{y}"))?.is_empty())
     {
+        cfg.map_names.retain(|code, _| cfg.maps.contains_key(code));
+        for (code, name) in &names {
+            if cfg.maps.contains_key(code) {
+                cfg.map_names.insert(code.clone(), name.clone());
+            }
+        }
         db::put(c, &format!("表样:{v}:{y}"), &serde_json::to_string(&cfg)?)?;
     }
     if a["save"] == true {

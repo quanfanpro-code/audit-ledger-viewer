@@ -227,6 +227,9 @@ pub fn collect(
     };
     let mut sums = Map::<(String, String), i64>::new();
     for row in balance::build(c, &q, true)?.rows {
+        if reports::allowance(strv(&r["names"][&row[0]])) {
+            continue;
+        }
         let item = strv(&r["accounts"][&row[0]]["item"]);
         if !(if supplier {
             matches!(item, "应付账款" | "预付款项" | "其他应付款")

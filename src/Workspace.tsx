@@ -11,6 +11,7 @@ import {
   type Card,
   type History,
   type Trial,
+  type MappingChoice,
 } from './Import'
 import './workspace.css'
 import { Finance } from './Finance'
@@ -422,8 +423,10 @@ export function Workspace({
     key: string,
     auto?: boolean,
     rules?: Record<string, string>,
+    mapping?: MappingChoice[],
+    defer?: boolean,
   ) {
-    const t = await call<Trial>('commit', { key, auto, rules })
+    const t = await call<Trial>('commit', { key, auto, rules, mapping, defer })
     showCards(undefined)
     setTrial(undefined)
     templates(undefined)

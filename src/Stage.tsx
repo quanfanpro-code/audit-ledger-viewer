@@ -288,6 +288,11 @@ function StageView({
     [lines, original] = useState<[number, string, string][]>([]),
     [alloc, allocate] = useState<[number, number, string][]>([])
   const ticket = useRef(0)
+  const pendingMaps = new Set(
+    res?.warnings
+      .filter((w) => w.endsWith(' 未映射') || w.endsWith(' 已取消映射'))
+      .map((w) => w.split(' ')[0]),
+  )
   const edits = tab === '重分类明细',
     mapping = tab === '科目映射',
     tags = tab === '结转依据'
@@ -592,19 +597,21 @@ function StageView({
       }
     } else if (mapping) {
       headers = '编码 科目 项目 类别 取数方向 列示 参与父项 指定方式'.split(' ')
-      rows = Object.entries(res.names).map(([k, n]) => {
-        const x = res.settings.maps[k] ?? res.accounts[k]
-        return [
-          k,
-          n,
-          x?.item ?? '待映射',
-          x?.kind ?? '',
-          x ? (x.side === 1 ? '借减贷' : '贷减借') : '',
-          x ? String(x.show) : '',
-          x ? String(x.add) : '',
-          res.settings.maps[k] ? '人工' : '自动',
-        ]
-      })
+      rows = Object.entries(res.names)
+        .sort(([a], [b]) => Number(pendingMaps.has(b)) - Number(pendingMaps.has(a)))
+        .map(([k, n]) => {
+          const x = res.settings.maps[k] ?? res.accounts[k]
+          return [
+            k,
+            n,
+            x?.item ?? '待映射',
+            x?.kind ?? '',
+            x ? (x.side === 1 ? '借减贷' : '贷减借') : '',
+            x ? String(x.show) : '',
+            x ? String(x.add) : '',
+            pendingMaps.has(k) ? '待处理' : res.settings.maps[k] ? '人工' : '自动',
+          ]
+        })
       link = (r) => {
         choose(res.accounts[r[0]])
         select(new Set([r[0]]))
@@ -1001,6 +1008,9 @@ function StageView({
               }}
             >
               {k}
+              {k === '科目映射' && pendingMaps.size > 0 && (
+                <span className="warn"> · 待处理 {pendingMaps.size}</span>
+              )}
             </button>
           ))}
           {res && (tab === res.title || tab === '资产负债表') && (

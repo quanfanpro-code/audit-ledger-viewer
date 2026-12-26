@@ -632,3 +632,166 @@ fn 防重_累计辅助表不能冲掉单月凭证() {
         }
     }
 }
+
+#[test]
+fn 映射核对_备抵抵减对应资产且不转出真正的贷方仍转出() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,8110,应收账款,100,0,0,100\n202501,8130,其他应收款,80,0,0,80\n202501,8310,坏账准备,-15,0,0,-15\n202501,831001,应收账款坏账,-10,0,0,-10\n202501,831002,其他应收款坏账,-5,0,0,-5\n202501,8820,应收账款,-6,0,0,-6\n202501,9000,实收资本,-159,0,0,-159")]);
+    let mut a = json!({"from":202501,"to":202501,"reclass":true});
+    for manual in [false, true] {
+        let r = reports::run(&mut c, &a).unwrap();
+        assert_eq!(r["accounts"]["831002"]["item"], "其他应收款");
+        let rows = r["balance"].as_array().unwrap();
+        for (item, n) in [
+            ("应收账款", "90.00"),
+            ("其他应收款", "75.00"),
+            ("预收账款", "6.00"),
+            ("平衡差额", "0.00"),
+        ] {
+            let row = rows.iter().find(|x| x[0] == item).unwrap();
+            assert_eq!(row[1], n, "{item}");
+            assert_eq!(row[2], n);
+        }
+        let detail = r["detail"].as_array().unwrap();
+        assert_eq!(detail.len(), 2);
+        assert!(detail.iter().all(|d| d["code"] == "8820"));
+        if !manual {
+            a["settings"] = r["settings"].clone();
+            a["settings"]["maps"]["831002"] = r["catalog"]["其他应收款"].clone();
+        }
+    }
+}
+
+#[test]
+fn 映射核对_按层次归属并保留需判断事项() {
+    let mut c = fresh();
+    let b=preview(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,7100,研发支出,30,0,0,30\n202501,710001,资本化支出,30,0,0,30\n202501,71000101,人工,30,0,0,30\n202501,7200,使用权资产累计折旧,-6,0,0,-6\n202501,7300,合同履约成本,22,0,0,22\n202501,112299,坏账准备,-2,0,0,-2\n202501,7400,信用减值损失,0,3,3,0\n202501,7401,应收票据坏账准备,-1,0,0,-1")]);
+    b.commit(&mut c, "更新").unwrap();
+    let r = reports::run(&mut c, &json!({"from":202501,"to":202501})).unwrap();
+    let items = &r["accounts"];
+    for (code, item) in [
+        ("71000101", "开发支出"),
+        ("7200", "使用权资产"),
+        ("7400", "信用减值损失"),
+        ("7401", "应收票据"),
+    ] {
+        assert_eq!(items[code]["item"], item, "{code}");
+    }
+    assert!(items["112299"].is_null());
+    assert_eq!(items["7300"]["item"], "存货");
+}
+
+#[test]
+fn 映射核对_导入前列出未知末级并隔离年度() {
+    let mut c = fresh();
+    let mut b=Batch::new(&c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,8800,特殊资产,12,0,0,12\n202501,880001,短期,12,0,0,12\n202601,880001,合同履约成本,13,0,0,13")]).unwrap();
+    let t = b.preview(&mut c).unwrap();
+    assert_eq!(t["mapping"].as_array().map(Vec::len), Some(2));
+    assert_eq!(t["mapping"][0]["rows"][0]["code"], "880001");
+    assert_eq!(t["mapping"][0]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(t["mapping"][1]["year"], 2026);
+    assert_eq!(
+        t["mapping"][1]["rows"][0]["options"],
+        json!(["存货", "其他非流动资产"])
+    );
+    assert_eq!(scalar(&c, "SELECT count(*) FROM entries"), 0);
+}
+
+#[test]
+fn 映射核对_导入选择与原账一起提交且跨年同码改名不误套() {
+    let mut c = fresh();
+    let b=preview(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,9050,合同履约成本,120,0,0,120\n202501,9051,坏账准备,-8,0,0,-8\n202601,9050,应收票据,200,0,0,200")]);
+    let choice = |code: &str, item: &str| {
+        serde_json::from_value::<reports::导入映射::Choice>(
+            json!({"year":2025,"version":"一般企业·新准则","code":code,"item":item}),
+        )
+        .unwrap()
+    };
+    let write = |c: &mut Connection, edits: &[_]| {
+        b.commit_with_rules(c, "更新", &Default::default(), edits, false)
+    };
+    for bad in [
+        vec![],
+        vec![choice("9999", "存货")],
+        vec![choice("9050", "管理费用")],
+        vec![choice("9051", "应付账款")],
+        vec![choice("9051", "其他应收款"), choice("9051", "应收账款")],
+        vec![choice("9050", "其他非流动资产")],
+    ] {
+        assert!(write(&mut c, &bad).is_err());
+        assert_eq!(scalar(&c, "select count(*) from entries"), 0);
+        assert!(db::setting(&c, "表样:一般企业·新准则:2025")
+            .unwrap()
+            .is_empty());
+    }
+    let summary = write(
+        &mut c,
+        &[
+            choice("9050", "其他非流动资产"),
+            choice("9051", "其他应收款"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(summary["unmapped"], 0);
+    let a = reports::run(&mut c, &json!({"from":202501,"to":202501,"reclass":true})).unwrap();
+    assert_eq!(a["accounts"]["9050"]["item"], "其他非流动资产");
+    assert_eq!(a["accounts"]["9051"]["item"], "其他应收款");
+    assert_eq!(a["detail"], json!([]));
+    let next = reports::run(&mut c, &json!({"from":202601,"to":202601})).unwrap();
+    assert_eq!(next["accounts"]["9050"]["item"], "应收票据");
+}
+#[test]
+fn 映射核对_已知模板新增未知科目须提示且允许显式延期() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202501, 10), bal(202501, 10)]);
+    let mut sheets = vec![journal(202502, 20), bal(202502, 20)];
+    for s in &mut sheets {
+        for cell in s.rows.iter_mut().flatten() {
+            if cell == "应收账款" {
+                *cell = "新设待核项目".into();
+            }
+        }
+    }
+    let mut b = Batch::new(&c, sheets).unwrap();
+    let t = b.preview(&mut c).unwrap();
+    assert_eq!(t["direct"], false);
+    assert_eq!(t["mapping"][0]["rows"][0]["name"], "新设待核项目");
+    assert!(b
+        .commit_with_rules(&mut c, "更新", &Default::default(), &[], false)
+        .is_err());
+    assert_eq!(
+        b.commit_with_rules(&mut c, "更新", &Default::default(), &[], true)
+            .unwrap()["unmapped"],
+        1
+    );
+}
+
+#[test]
+fn 映射核对_只补新不能覆盖跳过月份的科目规则() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,9871,银行存款,10,0,0,10")]);
+    let b=preview(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,9871,未定,20,0,0,20\n202502,9872,库存现金,30,0,0,30")]);
+    let choice = serde_json::from_value(
+        json!({"year":2025,"version":"一般企业·新准则","code":"9871","item":"存货"}),
+    )
+    .unwrap();
+    b.commit_with_rules(&mut c, "补新", &Default::default(), &[choice], false)
+        .unwrap();
+    assert!(reports::config(&c, 2025, "一般企业·新准则")
+        .unwrap()
+        .maps
+        .is_empty());
+}
+
+#[test]
+fn 映射核对_备抵别名和多项混合不能误转() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,8801,坏账准备—其他应收账款,-20,0,0,-20\n202501,8802,坏账准备—应收账款及其他应收款,-32,0,0,-32\n202501,8803,信用减值损失—坏账准备,0,4,4,0\n202501,8804,坏帐准备—其它应收,-7,0,0,-7")]);
+    let r = reports::run(&mut c, &json!({"from":202501,"to":202501,"reclass":true})).unwrap();
+    let items = &r["accounts"];
+    assert_eq!(items["8801"]["item"], "其他应收款");
+    assert!(items["8802"].is_null());
+    assert_eq!(items["8803"]["item"], "信用减值损失");
+    assert_eq!(items["8804"]["item"], "其他应收款");
+    assert_eq!(r["detail"], json!([]));
+}

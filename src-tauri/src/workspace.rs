@@ -323,7 +323,15 @@ impl Session {
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_default();
-                let value = self.batch.commit_with_rules(c, key, &rules)?;
+                let choices: Vec<crate::reports::导入映射::Choice> = a
+                    .get("mapping")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                let value =
+                    self.batch
+                        .commit_with_rules(c, key, &rules, &choices, a["defer"] == true)?;
                 if let Some(on) = a["auto"].as_bool() {
                     db::put(c, "自动拆分", if on { "1" } else { "0" })?;
                 }
