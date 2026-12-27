@@ -85,13 +85,9 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 4 {
         tx.execute_batch(include_str!("原始期间.sql"))?;
     }
-    let first: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='closing')",
-        [],
-        |r| r.get(0),
-    )?;
     tx.execute_batch(crate::closing::SCHEMA)?;
-    if first && version >= 2 {
+    // 旧版账套首次打开时更新自动结转，失败则和标记一起回滚。
+    if tx.execute("INSERT OR IGNORE INTO config(key,value) VALUES('按层级核对结转','1')", [])? != 0 && version >= 2 {
         crate::closing::scan(&tx, "1")
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
     }

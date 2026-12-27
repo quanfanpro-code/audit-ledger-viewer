@@ -8,6 +8,47 @@ pub const SOURCE: &str = "假设期初为0由序时账推算";
 pub const NOTICE: &str =
     "当前启用了无余额表按期初为0推算，未提供余额表的科目由序时账跨年滚算，请结合建账时点核实期初";
 
+// 月报和结转都可以查同年度的科目层级。只借用名称，不借用别的月份的金额。
+#[derive(Default)]
+pub(crate) struct AccountNames(BTreeMap<String, Option<String>>);
+impl AccountNames {
+    pub fn load(c: &Connection, year: i64) -> Result<Self> {
+        let mut stmt=c.prepare_cached("SELECT code,min(name),max(name) FROM entries WHERE k='B' AND p BETWEEN ? AND ? GROUP BY code")?;
+        let mut names = BTreeMap::new();
+        let mut batch = stmt.query([year * 100, year * 100 + 99])?;
+        while let Some(row) = batch.next()? {
+            let name: String = row.get(1)?;
+            let last: String = row.get(2)?;
+            names.insert(
+                row.get::<_, String>(0)?,
+                (name == last && !name.is_empty()).then_some(name),
+            );
+        }
+        Ok(Self(names))
+    }
+    pub fn full(&self, code: &str, label: &str) -> Option<String> {
+        // 只接受同码同名、上级名称唯一的路径。不能仅凭编码前缀或摘要认定。
+        if label.is_empty()
+            || crate::closing::clean(self.0.get(code)?.as_ref()?) != crate::closing::clean(label)
+        {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (i, _) in code.char_indices().skip(1) {
+            if let Some(parent) = self.0.get(&code[..i]) {
+                let n = parent.as_deref()?;
+                if !label.starts_with(n) {
+                    parts.push(n);
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.push(label);
+        Some(parts.join("/"))
+    }
+}
 pub fn enabled(c: &Connection) -> Result<bool> {
     Ok(super::setting(c, OPTION)? == "1")
 }
@@ -548,6 +589,12 @@ impl AuxIndex {
 }
 
 pub fn build(c: &Connection, q: &Query, aux: bool) -> Result<Table> {
+    build_inner(c, q, aux, false)
+}
+pub fn for_reclass(c: &Connection, q: &Query) -> Result<Table> {
+    build_inner(c, q, true, true)
+}
+fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<Table> {
     let mut table=Table::small("科目编码|科目名称|级次|辅助项目|期初方向|期初余额|借方发生|贷方发生|方向|期末余额|数量|单位|单价|余额来源|源表号|行号");
     let (from, to) = bounds(c, q)?;
     let estimate = enabled(c)? && c.query_row(
@@ -770,6 +817,22 @@ pub fn build(c: &Connection, q: &Query, aux: bool) -> Result<Table> {
     }
     let mut parents: Vec<(String, String)> = vec![];
     let mut result = vec![];
+    let names = if q.full && !aux && from / 100 == to / 100 && until % 100 < 12 {
+        AccountNames::load(c, to / 100)?
+    } else {
+        AccountNames::default()
+    };
+    let mut itemized = BTreeSet::new();
+    if for_moves {
+        for ((code, _), a) in &accounts {
+            if a.points
+                .values()
+                .any(|x| x.b && x.cover >= 0 && (x.open.is_some() || x.close.is_some()))
+            {
+                itemized.insert(code);
+            }
+        }
+    }
     for ((code, ds), a) in &accounts {
         while parents
             .last()
@@ -778,13 +841,15 @@ pub fn build(c: &Connection, q: &Query, aux: bool) -> Result<Table> {
             parents.pop();
         }
         let level = parents.len() + 1;
-        let full = parents
-            .iter()
-            .take_while(|(_, n)| !estimate || n.is_empty() || !a.name.starts_with(n))
-            .map(|(_, n)| n.as_str())
-            .chain([a.name.as_str()])
-            .collect::<Vec<_>>()
-            .join("/");
+        let full = names.full(code, &a.name).unwrap_or_else(|| {
+            parents
+                .iter()
+                .take_while(|(_, n)| !estimate || n.is_empty() || !a.name.starts_with(n))
+                .map(|(_, n)| n.as_str())
+                .chain([a.name.as_str()])
+                .collect::<Vec<_>>()
+                .join("/")
+        });
         let visible = parents.iter().all(|(s, _)| q.expand.contains(s))
             || level <= q.level.max(1)
             || !q.search.is_empty()
@@ -892,6 +957,16 @@ pub fn build(c: &Connection, q: &Query, aux: bool) -> Result<Table> {
                 .is_some_and(|x| x.b && x.cover <= 0 && !x.j)
         {
             available = false;
+        }
+        // 余额只取决于时点。不能因单查当月看不到以前的红冲，就把其他客户全部挂起。
+        // 只跳过有分户原表时的纯发生额行；原表缺值、科目差额仍由重分类核对。
+        if for_moves && itemized.contains(code) && open.is_none() && close.is_none() {
+            let movement = a.points.values().try_fold((0i128, 0i128), |(dr, cr), x| {
+                (x.j && !x.b).then_some((dr + i128::from(x.dr), cr + i128::from(x.cr)))
+            });
+            if a.flow_only || movement == Some((0, 0)) {
+                continue;
+            }
         }
         if q.zero && close == Some(0) || q.idle && dr == 0 && cr == 0 {
             continue;

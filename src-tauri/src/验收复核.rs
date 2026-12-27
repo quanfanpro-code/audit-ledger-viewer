@@ -454,3 +454,145 @@ fn 复核_轻量导出文本不能激活公式() {
     }
     assert_eq!(&rows[6][0], "普通,含\"引号\"");
 }
+
+#[test]
+fn 待核修复_明细名补齐与红字双向配平() {
+    let mut c = fresh();
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,9101,银行存款,销售,100,\n20250101,1,8301.01,服务项目,销售,,100\n20250110,2,8501.01,差旅费,费用,40,\n20250110,2,9101,银行存款,费用,,40\n20250131,3,8301.01,服务项目,转账,120,\n20250131,3,8301.01,服务项目,转账,-20,\n20250131,3,8501.01,差旅费,转账,,40\n20250131,3,7100,本年利润,转账,,100\n20250131,3,7100,本年利润,转账,40,");
+    save(&mut c, vec![j]);
+    assert_eq!(
+        scalar(&c, "select count(*) from closing where why like '%待核%'"),
+        2
+    );
+    let b = || {
+        sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,8301,主营业务收入,0,100,100,0\n202501,8301.01,服务项目,0,100,100,0\n202501,8501,销售费用,0,40,40,0\n202501,8501.01,差旅费,0,40,40,0\n202501,7100,本年利润,0,40,100,-60\n202501,9101,银行存款,0,100,40,60")
+    };
+    save(&mut c, vec![b()]);
+    assert_eq!(scalar(&c, "select count(*) from closing where amt<>0"), 5);
+    let report = reports::run(&mut c, &json!({"from":202501,"to":202501})).unwrap();
+    for (n, val) in [
+        ("营业收入", "100.00"),
+        ("销售费用", "40.00"),
+        ("净利润", "60.00"),
+    ] {
+        assert_eq!(
+            report["income"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r[0] == n)
+                .unwrap()[1],
+            val
+        );
+    }
+    let id = scalar(&c, "select id from entries where k='J' and dr=1200000");
+    closing::edit(&c, &json!({"id":id,"amount":"60"})).unwrap();
+    save(&mut c, vec![b()]);
+    assert_eq!(scalar(&c, "select amt from closing where manual=1"), 600000);
+    assert_eq!(
+        scalar(
+            &c,
+            "select count(*) from entries where k='J' and name='服务项目'"
+        ),
+        3
+    );
+}
+
+#[test]
+fn 待核修复_分录冲净不牵连其他客户但真差额仍拦截() {
+    for (reverse, main, extra, pending) in [
+        (-20, 90, "", false),
+        (-19, 90, "", true),
+        (-20, 91, "", true),
+        (-20, 90, "\n202501,1122,应收账款,丁,,0,0,", true),
+    ] {
+        let mut c = fresh();
+        let j=sheet("序时账",&format!("日期,凭证号,科目编码,科目名称,客户,借方,贷方\n20250103,1,1122,应收账款,丙,20,\n20250103,1,6001,主营业务收入,,,20\n20250104,2,1122,应收账款,丙,{reverse},\n20250104,2,6001,主营业务收入,,,{reverse}"));
+        let b=sheet("余额",&format!("期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,{main},0,0,{main}"));
+        let h=sheet("辅助余额",&format!("期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,甲,100,0,0,100\n202501,1122,应收账款,乙,-10,0,0,-10{extra}"));
+        save(&mut c, vec![j, b, h]);
+        let r = reports::run(&mut c, &json!({"from":202501,"to":202501,"reclass":true})).unwrap();
+        let rows = r["detail"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for d in rows {
+            assert_eq!(d["pending"], pending, "{reverse} {main} {extra} {d}");
+            assert_eq!(d["include"], !pending);
+        }
+        assert_eq!(
+            db::balance::build(
+                &c,
+                &Query {
+                    from: 202501,
+                    to: 202501,
+                    ..Default::default()
+                },
+                true
+            )
+            .unwrap()
+            .rows
+            .len(),
+            if extra.is_empty() { 3 } else { 4 }
+        );
+    }
+}
+
+#[test]
+fn 待核修复_月报借用全年层级不能借用年末金额() {
+    let mut c = fresh();
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,1010,银行存款,销售,60,\n20250101,1,7800.01,定制产品,销售,,60\n20250131,2,7800.01,定制产品,结转,60,\n20250131,2,4103,本年利润,结转,,60\n20251201,3,1010,银行存款,销售,500,\n20251201,3,7800.01,定制产品,销售,,500");
+    let b=sheet("余额","期间,科目编码,科目名称,期初余额,累计借方,累计贷方,期末余额\n202512,7800,主营业务收入,0,60,560,-500\n202512,7800.01,定制产品,0,60,560,-500\n202512,4103,本年利润,0,0,60,-60\n202512,1010,银行存款,0,560,0,560");
+    let mut batch = Batch::new(&c, vec![j, b]).unwrap();
+    batch.cards[1].cumulative = true;
+    batch.preview(&mut c).unwrap();
+    batch.commit(&mut c, "更新").unwrap();
+    for (from, to, want) in [
+        (202501, 202501, "60.00"),
+        (202512, 202512, "500.00"),
+        (202501, 202512, "560.00"),
+    ] {
+        let r = reports::run(&mut c, &json!({"from":from,"to":to,"readOnly":true})).unwrap();
+        assert_eq!(r["accounts"]["7800.01"]["item"], "营业收入");
+        assert_eq!(
+            r["income"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x[0] == "净利润")
+                .unwrap()[1],
+            want
+        );
+    }
+}
+
+#[test]
+fn 待核修复_跨年或同码改名不能推断上级() {
+    let mut c = fresh();
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250131,1,8700.01,暂存项目,结转,60,\n20250131,1,4103,本年利润,结转,,60");
+    let b=sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202412,8700,主营业务收入,0,0,0,0\n202412,8700.01,暂存项目,0,0,0,0\n202512,8700,主营业务收入,0,0,0,0\n202512,8700.01,不同名称,0,0,0,0");
+    save(&mut c, vec![j, b]);
+    assert_eq!(scalar(&c, "select count(*) from closing where amt<>0"), 0);
+    assert_eq!(
+        scalar(&c, "select count(*) from closing where why like '%待核%'"),
+        1
+    );
+}
+
+#[test]
+fn 待核修复_同一余额日不随查询起月改变() {
+    let mut c = fresh();
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,客户,借方,贷方\n20250103,1,1122,应收账款,丙,20,\n20250103,1,6001,主营业务收入,,,20\n20250204,2,1122,应收账款,丙,-20,\n20250204,2,6001,主营业务收入,,,-20");
+    let b=sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202503,1122,应收账款,-10,0,0,-10");
+    let h=sheet("辅助余额","期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202503,1122,应收账款,乙,-10,0,0,-10");
+    save(&mut c, vec![j, b, h]);
+    for from in [202501, 202502, 202503] {
+        let r = reports::run(&mut c, &json!({"from":from,"to":202503,"reclass":true})).unwrap();
+        let d = r["detail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["point"] == 202503)
+            .unwrap();
+        assert_eq!(d["include"], true, "起月 {from}");
+        assert_eq!(d["amount"], "10.00");
+    }
+}

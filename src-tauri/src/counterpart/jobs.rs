@@ -77,7 +77,7 @@ impl Job {
                         if this.token.load(SeqCst) != id {
                             return Ok(());
                         }
-                        let r = lines(&c, &row[0])?;
+                        let r = crate::closing::voucher(&c, &row[0])?;
                         let reversal = if r.iter().any(|x| x.memo.starts_with(['[', '【'])) {
                             Some(reverse(&c, &r, ms)?)
                         } else {
@@ -176,7 +176,7 @@ pub fn reverse(c: &Connection, r: &[Line], ms: u64) -> Result<Vec<Edge>> {
     }
     let left = || ms.saturating_sub(started.elapsed().as_millis() as u64);
     for (key, refs) in old {
-        let source = lines(c, &key)?;
+        let source = crate::closing::voucher(c, &key)?;
         let mut map = vec![];
         for x in &source {
             let found = refs

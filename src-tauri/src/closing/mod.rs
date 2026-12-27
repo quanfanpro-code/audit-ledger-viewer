@@ -294,13 +294,60 @@ CREATE TABLE IF NOT EXISTS allocation(v TEXT,i INTEGER,j INTEGER,a INTEGER,b INT
 CREATE INDEX IF NOT EXISTS alloc_v ON allocation(v);
 CREATE TABLE IF NOT EXISTS adjustments(yr INTEGER,version TEXT,point INTEGER,code TEXT,object TEXT,data TEXT,PRIMARY KEY(yr,version,point,code,object));
 ";
+// 仅给计算副本补上科目层级。原凭证、人工记录的来源签名仍用原名。
+fn qualify(rows: &mut [Line], names: &crate::db::balance::AccountNames) {
+    for x in rows {
+        if !equity(&x.name) {
+            if let Some(full) = names.full(&x.code, &x.name).filter(|s| income(s)) {
+                x.name = full;
+            }
+        }
+    }
+}
+pub fn voucher(c: &Connection, v: &str) -> Result<Vec<Line>> {
+    let mut rows = lines(c, v)?;
+    if rows.iter().any(|x| equity(&x.name)) {
+        let year: i64 = c.query_row("SELECT p/100 FROM entries WHERE id=?", [rows[0].id], |r| {
+            r.get(0)
+        })?;
+        qualify(&mut rows, &crate::db::balance::AccountNames::load(c, year)?);
+    }
+    Ok(rows)
+}
+
 pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
-    let sql=format!("SELECT DISTINCT v FROM entries WHERE k='J' AND {where_p} AND (name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%') ORDER BY v");
-    let mut ins = c.prepare("INSERT OR IGNORE INTO closing(id,amt,why) VALUES(?,?,?)")?;
+    let sql=format!("SELECT DISTINCT v,p/100 FROM entries WHERE k='J' AND {where_p} AND (name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%') ORDER BY 2,1");
+
+    let mut ins = c.prepare(
+        "INSERT INTO closing(id,amt,why) VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET amt=excluded.amt,why=excluded.why
+        WHERE closing.manual=0 AND (closing.amt<>excluded.amt OR closing.why<>excluded.why)",
+    )?;
+    let mut loaded = None;
+    let mut names = crate::db::balance::AccountNames::default();
     for row in sets(c, &sql)? {
-        let r = lines(c, &row[0])?;
+        let v = &row[0];
+        let year = row[1].parse()?;
+        if loaded != Some(year) {
+            names = crate::db::balance::AccountNames::load(c, year)?;
+            loaded = Some(year);
+        }
+        let mut r = lines(c, v)?;
+        qualify(&mut r, &names);
+        let mut changed = false;
         for (x, (n, why)) in r.iter().zip(detect(&r, 20)) {
-            ins.execute(params![x.id, n, why])?;
+            changed |= ins.execute(params![x.id, n, why])? != 0;
+        }
+        // 已有自动拆分才同步重算，人工拆分和未启用拆分的账套保持不变。
+        if changed
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM allocation WHERE v=? AND manual=0)",
+                [v],
+                |q| q.get::<_, bool>(0),
+            )?
+        {
+            let pairs = crate::counterpart::jobs::reverse(c, &r, 200)?;
+            crate::counterpart::jobs::store(c, v, &r, &pairs, false)?;
         }
     }
     Ok(())
@@ -337,7 +384,8 @@ DELETE FROM allocation WHERE v IN (SELECT v FROM previous_pair);"))?;
     Ok(())
 }
 pub fn after(c: &Connection) -> Result<()> {
-    scan(c, "rawp IN (SELECT rawp FROM scope WHERE k IN ('J','A'))")?;
+    // 年末余额表也能补全前几个月凭证的科目层级。
+    scan(c, "(rawp IN (SELECT rawp FROM scope WHERE k IN ('J','A')) OR p/100 IN (SELECT p/100 FROM scope WHERE k='B'))")?;
     let ident = crate::db::audit::IDENTITY;
     c.execute_batch(&format!("
  INSERT OR REPLACE INTO closing SELECT min(e.id),t.amt,'人工确认',1 FROM previous_close t JOIN entries e USING(v) WHERE e.k='J' AND t.unique_old=1 AND {ident}=t.sig GROUP BY t.rowid HAVING count(*)=1;
@@ -355,11 +403,9 @@ AND NOT EXISTS(SELECT 1 FROM restored_pair p WHERE p.v=e.v AND e.id IN (p.i,p.j)
 }
 pub fn edit(c: &Connection, a: &Value) -> Result<Value> {
     let id = a["id"].as_i64().context("请选择原行")?;
-    let (net, name): (i64, String) = c.query_row(
-        "SELECT coalesce(dr,0)-coalesce(cr,0),name FROM entries WHERE k='J' AND id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let v: String = c.query_row("SELECT v FROM entries WHERE k='J' AND id=?", [id], |r| r.get(0))?;
+    let row = voucher(c, &v)?.into_iter().find(|x| x.id == id).context("原行不存在")?;
+    let (net, name) = (row.net(), row.name);
     let n = amount(a["amount"].as_str().unwrap_or(""))?.context("确认金额不能为空")?;
     ensure!(
         (income(&name) || equity(&name)) && n >= 0 && n <= net.abs(),

@@ -83,7 +83,7 @@ pub fn apply(
     v: &str,
     warnings: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
-    let aux = balance::build(c, q, true)?.rows;
+    let aux = balance::for_reclass(c, q)?.rows;
     let mut out = vec![];
     let mut used = BTreeSet::new();
     let mut granularities = BTreeMap::new();
