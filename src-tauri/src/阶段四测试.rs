@@ -498,6 +498,63 @@ fn 十三版两表() {
         assert_eq!(find("balance", "权益合计"), "180.00");
         assert_eq!(find("income", net), "80.00", "{v}");
         assert_eq!(find("income", subtotal), format!("{want}.00"), "{v}");
+        db::put(&c, &format!("制度:{year}"), v).unwrap();
+        let category = if v.starts_with("民非") {
+            "业务活动结构"
+        } else if v.starts_with("农村") {
+            "收益及收益分配结构"
+        } else {
+            "损益结构"
+        };
+        let den = match v {
+            "保险·旧准则" => "已赚保费",
+            "保险·新准则" => "保险服务收入",
+            _ if v.starts_with("银行") => "利息净收入",
+            _ if v.starts_with("证券") => "手续费及佣金净收入",
+            _ if v.starts_with("民非") => "收入合计",
+            _ if v.starts_with("农村") => "经营收入",
+            _ => "营业收入",
+        };
+        let build = |c: &mut Connection, kind: i64, category: &str| {
+            crate::analysis::Suite::build(c,&json!({"from":year*100+1,"to":year*100+1,"structureCategory":category,"kind":kind})).unwrap()
+        };
+        let s = build(&mut c, 0, category);
+        let opts = &s.options["structure"];
+        assert_eq!(opts["base"], den, "{v}");
+        assert_eq!(opts["categories"].as_object().unwrap().len(), 5);
+        let t = &s.sheets[0];
+        let pos = t.names.iter().position(|s| s == den).unwrap();
+        assert_eq!(s.graph.0[t.rows[pos][1]].value, Some(1.), "{v}");
+        assert!(!t.names.iter().any(|k| k == "资产合计"));
+        let t = build(&mut c, 0, "资本结构");
+        let row = t.sheets[0].rows.last().unwrap();
+        assert_eq!(t.graph.0[row[0]].value, Some(180.));
+        assert_eq!(t.graph.0[row[1]].value, Some(1.));
+        let t = build(&mut c, 8, "");
+        assert_eq!(
+            t.sheets[0].names,
+            a["balance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(a["income"].as_array().unwrap())
+                .map(|r| r[0].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            "{v}"
+        );
+        let t = build(&mut c, 0, "资产结构");
+        let asset_order = a["balance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[0].as_str().unwrap())
+            .filter(|k| t.sheets[0].names.iter().any(|n| n == k))
+            .collect::<Vec<_>>();
+        assert_eq!(t.sheets[0].names, asset_order);
+        assert!(!t.sheets[0]
+            .names
+            .iter()
+            .any(|s| s == "负债合计" || s == "平衡差额"));
         assert!(
             a["checks"]
                 .as_array()

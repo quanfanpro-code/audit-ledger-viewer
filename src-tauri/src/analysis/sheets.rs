@@ -2,6 +2,10 @@ use super::*;
 #[derive(Default)]
 pub struct Sheet {
     pub title: String,
+    pub base: String,
+    pub ratios: Vec<usize>,
+    pub changes: Vec<Option<usize>>,
+    pub details: Vec<usize>,
     pub first: String,
     pub headers: Vec<String>,
     pub columns: Vec<usize>,
@@ -45,7 +49,7 @@ impl Suite {
         let (months, flows) = coverage(c)?;
         let mut ps = periods(a, &months, &flows)?;
         let mut g = Graph::default();
-        g.input("缺少取数", "");
+        g.blank("不适用", State::不适用, "该制度或比较期间不适用");
         let mut frames = vec![];
         let ranges = ps.iter().map(|p| (p.from, p.to)).collect::<Vec<_>>();
         let mut prefetched = if ranges.iter().all(|(f, t)| f / 100 == t / 100) {
@@ -81,9 +85,27 @@ impl Suite {
         ensure!(kind < 10, "分析类别错误");
         let mut sheets = vec![];
         for i in 0..10 {
-            if i == kind || a["batch"] == true {
+            if i == 0 && a["batch"] == true && a["exportScope"] == "整表" {
+                let (active, base, _) = structure(&frames, &ps, a)?;
+                let latest = ps.iter().enumerate().max_by_key(|(_, p)| p.to).unwrap().0;
+                for (category, _) in categories(&frames[latest].version) {
+                    let mut args = a.clone();
+                    args["structureCategory"] = json!(category);
+                    args["structureBase"] = if category == active {
+                        json!(base)
+                    } else {
+                        Value::Null
+                    };
+                    args["bases"] = Value::Null;
+                    sheets.push(project(&mut g, &frames, &ps, 0, &args)?);
+                }
+            } else if i == kind || a["batch"] == true {
                 sheets.push(project(&mut g, &frames, &ps, i, a)?)
             }
+        }
+        if kind == 0 || a["batch"] == true {
+            let (cat, base, options_by_category) = structure(&frames, &ps, a)?;
+            options["structure"] = json!({"category":cat,"base":base,"categories":options_by_category,"basis":"产品分析口径","showInactive":a["showInactive"]==true});
         }
         if kind == 9 {
             options["dupont"] = Value::Array(frames.iter().map(|f| f.dupont(&g)).collect());
@@ -209,6 +231,11 @@ impl Suite {
                 .keys()
                 .chain(f.ids.keys().filter(|k| k.starts_with("科目:"))))
             .collect::<Set<_>>());
+        options["expenseBases"] = options["bases"].clone();
+        if kind == 0 {
+            options["bases"] =
+                options["structure"]["categories"][strv(&options["structure"]["category"])].clone();
+        }
         options["notices"] = json!(frames
             .iter()
             .zip(&ps)
@@ -239,13 +266,14 @@ impl Suite {
                             n.value,
                             n.percent,
                             n.reason,
-                            if n.unsafe_num { n.raw.as_str() } else { "" }
+                            if n.unsafe_num { n.raw.as_str() } else { "" },
+                            n.state
                         ])
                     })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        json!({"periods":self.periods,"columns":s.columns,"names":s.names,"rows":rows,"headers":s.headers,"hits":s.hits,"options":self.options,"note":s.note})
+        json!({"ratioCols":s.ratios,"changeCols":s.changes,"detailRows":s.details,"periods":self.periods,"columns":s.columns,"names":s.names,"rows":rows,"headers":s.headers,"hits":s.hits,"options":self.options,"note":s.note})
     }
     pub fn explain(&self, i: usize) -> Result<Value> {
         ensure!(i < self.graph.0.len(), "请刷新分析");
@@ -258,6 +286,100 @@ impl Suite {
         Ok(json!({"forms":forms,"sources":sources}))
     }
 }
+fn categories(v: &str) -> [(&'static str, Vec<&'static str>); 5] {
+    let industry = strv(&reports::VERSIONS[v][2]);
+    let financial = matches!(industry, "银行" | "证券" | "保险");
+    let sum = "负债和权益合计";
+    let mut asset = vec!["资产合计"];
+    let mut debt = vec!["负债合计"];
+    if !financial {
+        asset.extend(["流动资产合计", "非流动资产合计"]);
+        debt.extend(["流动负债合计", "非流动负债合计"]);
+    }
+    debt.push(sum);
+    let profit = match industry {
+        "银行" => (
+            "损益结构",
+            vec![
+                "利息净收入",
+                "利息收入",
+                "手续费及佣金收入",
+                "手续费及佣金净收入",
+            ],
+        ),
+        "证券" => (
+            "损益结构",
+            vec![
+                "手续费及佣金净收入",
+                "手续费及佣金收入",
+                "利息收入",
+                "利息净收入",
+            ],
+        ),
+        "保险" if v.contains("旧") => ("损益结构", vec!["已赚保费", "保费收入"]),
+        "保险" => ("损益结构", vec!["保险服务收入", "保险服务业绩"]),
+        "民非" => ("业务活动结构", vec!["收入合计", "费用合计"]),
+        "农集" => (
+            "收益及收益分配结构",
+            vec!["经营收入", "经营收益", "收益总额", "本年净收益"],
+        ),
+        _ => ("损益结构", vec!["营业收入"]),
+    };
+    [
+        ("资产结构", asset),
+        ("负债结构", debt),
+        (
+            if industry == "民非" {
+                "净资产结构"
+            } else {
+                "权益结构"
+            },
+            vec!["权益合计", sum],
+        ),
+        ("资本结构", vec![sum]),
+        profit,
+    ]
+}
+fn structure(fs: &[Frame], ps: &[Period], a: &Value) -> Result<(String, String, Value)> {
+    let last = ps
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, p)| p.to)
+        .context("缺少比较期")?
+        .0;
+    let mut all = json!({});
+    let cat = a["structureCategory"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("资产结构");
+    let mut base = strv(&a["structureBase"]);
+    if base.is_empty() && a["kind"].as_u64().unwrap_or(0) == 0 {
+        base = arr(&a["bases"]).first().map(strv).unwrap_or("");
+    }
+    for (key, mut choices) in categories(&fs[last].version) {
+        let first = choices[0];
+        choices.retain(|s| {
+            *s == first || *s == "负债和权益合计" || fs.iter().any(|f| f.ids.contains_key(*s))
+        });
+        all[key] = json!(choices);
+    }
+    let list = arr(&all[cat]);
+    ensure!(!list.is_empty(), "该制度没有此结构类别");
+    let base = if base.is_empty() {
+        list.iter()
+            .map(strv)
+            .find(|k| fs.iter().any(|f| f.ids.contains_key(*k)))
+            .unwrap_or(strv(&list[0]))
+    } else {
+        base
+    };
+    ensure!(
+        list.iter().any(|s| s == base),
+        "结构类别与主分母不匹配，请选用适用的报表合计"
+    );
+    Ok((cat.into(), base.into(), all))
+}
+
 pub(super) fn project(
     g: &mut Graph,
     fs: &[Frame],
@@ -266,6 +388,11 @@ pub(super) fn project(
     a: &Value,
 ) -> Result<Sheet> {
     let plain = fs.iter().any(|f| f.plain);
+    let (category, base, _) = if kind == 0 {
+        structure(fs, ps, a)?
+    } else {
+        Default::default()
+    };
     let mut keys: Vec<String> = vec![];
     let estimated = fs.iter().any(|f| f.info.contains(db::balance::NOTICE));
     let mut extra = if fs
@@ -304,8 +431,23 @@ pub(super) fn project(
     };
     let mut add = |names: &str| keys.extend(names.split_whitespace().map(str::to_owned));
     match kind{
- 0|8=>{let set=fs.iter().flat_map(|f|f.bases.keys().cloned()).collect::<Set<_>>();
- keys.extend(set);keys.sort_by_key(|k|match k.as_str(){"营业收入"=>0,"营业成本"=>1,"净利润"=>2,"资产合计"=>3,_=>4})},
+ 0|8=>{
+    let mut indices=(0..fs.len()).collect::<Vec<_>>();
+    indices.sort_by_key(|&i|std::cmp::Reverse(ps[i].to));
+    for &i in &indices{
+        let f=&fs[i];
+        reports::merge_order(&mut keys,&f.order);
+    }
+    if kind==0{
+        extra+=&format!(" {category}，产品分析口径，主分母为{base}。");
+        if category=="资本结构" {keys=vec!["负债合计".into(),"权益合计".into(),"负债和权益合计".into()];}
+        else{
+            let group=match category.as_str(){"资产结构"=>"资产合计","负债结构"=>"负债合计","权益结构"|"净资产结构"=>"权益合计",_=>"营业收入"};
+            keys.retain(|k|k!="平衡差额" && indices.iter().find_map(|&i|fs[i].bases.get(k)).is_some_and(|v|v==group)
+                && (a["showInactive"]==true || fs.iter().any(|f|f.ids.get(k).is_some_and(|&id|g.0[id].state!=State::无业务))));
+        }
+    }
+ },
  1=>{add("营业收入 营业成本");if plain{add("毛利 毛利率")}
  for k in fs.iter().flat_map(|f|&f.business).collect::<Set<_>>(){for n in ["收入","成本","毛利","毛利率"]{if plain||!n.starts_with("毛"){keys.push(format!("{k}·{n}"))}}}
  extra+=" 产品和项目各自列示已归属金额，不与科目明细相加。收入成本无法对应时毛利留空。"},
@@ -338,17 +480,40 @@ pub(super) fn project(
         extra += " 本制度不适用或无对应取数的指标省略或留空。"
     }
     let mut table = Sheet {
-        title: TITLES[kind].into(),
+        title: if kind == 0 {
+            category.clone()
+        } else {
+            TITLES[kind].into()
+        },
+        base: base.clone(),
         names: keys.clone(),
         note: format!(
-            "单位元 · 变动率＝变动额÷|上期数| · 比例差为百分点 · 缺数、零分母留空。{extra}"
+            "单位元 · 变动率＝变动额÷|上期数| · 比例差为百分点 · 缺数标注缺依据，零分母无法计算。{extra}"
         ),
         ..Default::default()
     };
-    let mut bases = if matches!(kind, 0 | 2) {
-        arr(&a["bases"]).iter().map(strv).collect::<Vec<_>>()
-    } else {
-        vec![]
+    if category == "净资产结构"
+        || category == "资本结构" && fs.iter().any(|f| f.version.starts_with("民非"))
+    {
+        for s in &mut table.names {
+            if s == "权益合计" {
+                *s = "净资产合计".into();
+            }
+        }
+    }
+    let mut bases = match kind {
+        0 => vec![base.as_str()],
+        2 => arr(if a["expenseBases"].is_array() {
+            &a["expenseBases"]
+        } else if a["kind"] == 2 {
+            &a["bases"]
+        } else {
+            &Value::Null
+        })
+        .iter()
+        .map(strv)
+        .collect(),
+        _ => vec![],
     };
     if matches!(kind, 0 | 2) && bases.is_empty() {
         bases.push("")
@@ -377,6 +542,11 @@ pub(super) fn project(
                     if kind == 6 { "增长率" } else { "变动率" }
                 ),
             ])
+        }
+        if kind == 0 {
+            let idx = table.headers.len() + h.len();
+            table.ratios.push(idx);
+            table.changes.push((j > 0).then_some(idx + 1));
         }
         for b in &bases {
             let label = match *b {
@@ -450,6 +620,18 @@ pub(super) fn project(
     let mut running = vec![0; ps.len()];
     for (i, k) in keys.iter().enumerate() {
         let mut row = vec![];
+        if kind == 0
+            && (if category == "资本结构" {
+                k != "负债和权益合计"
+            } else {
+                !k.starts_with("其中")
+                    && fs
+                        .iter()
+                        .any(|f| f.meaning.get(k).is_some_and(|m| m[0]["kind"].is_string()))
+            })
+        {
+            table.details.push(i);
+        }
         let mut ratios = vec![];
         let history = ids[i]
             .iter()
@@ -476,7 +658,10 @@ pub(super) fn project(
         }
         for (j, p) in ps.iter().enumerate() {
             let x = ids[i][j];
-            let y = p.prior.map_or(0, |n| ids[i][n]);
+            let comparable = p
+                .prior
+                .filter(|&n| fs[n].meaning.get(k) == fs[j].meaning.get(k));
+            let y = comparable.map_or(0, |n| ids[i][n]);
             let z = p.prior.and_then(|n| ps[n].prior).map_or(0, |n| ids[i][n]);
             if kind == 8 {
                 let reason = rules::alerts(
@@ -505,14 +690,37 @@ pub(super) fn project(
                 } else {
                     base.to_string()
                 };
-                let id = g.op(&format!("占{key}"), "ratio", &[x, fs[j].id(&key)]);
+                let applicable = kind != 0
+                    || categories(&fs[j].version)
+                        .iter()
+                        .any(|(cat, choices)| *cat == category && choices.contains(&key.as_str()));
+                let den = fs[j].id(&key);
+                let id = if !applicable {
+                    g.blank(&key, State::不适用, "本制度不适用此分母")
+                } else if kind == 0
+                    && (den == 0 || g.0[den].state == State::无业务)
+                    && g.0[x].state != State::无业务
+                {
+                    g.blank(&key, State::缺依据, "本期缺少所选主分母，未切换口径")
+                } else {
+                    g.op(&format!("占{key}"), "ratio", &[x, den])
+                };
                 row.push(id);
                 now.push(id);
                 if j > 0 {
                     let old = p
                         .prior
                         .map_or(0, |n| ratios.get(n).map_or(0, |r: &Vec<Id>| r[b]));
-                    row.push(g.op("占比变化", "pp", &[id, old]))
+                    row.push(
+                        if comparable.is_some_and(|n| {
+                            fs[n].version == fs[j].version
+                                && (kind != 0 || fs[n].meaning.get(&key) == fs[j].meaning.get(&key))
+                        }) {
+                            g.op("占比变化", "pp", &[id, old])
+                        } else {
+                            g.blank("占比变化", State::不适用, "比较期、制度或分母含义不同")
+                        },
+                    )
                 }
             }
             ratios.push(now);
@@ -560,6 +768,11 @@ pub(super) fn project(
                         row.push(g.op(op, op, &history))
                     }
                 }
+            }
+        }
+        for id in &mut row {
+            if *id == 0 {
+                *id = g.blank(k, State::不适用, "本制度或比较期不适用");
             }
         }
         table.rows.push(row)

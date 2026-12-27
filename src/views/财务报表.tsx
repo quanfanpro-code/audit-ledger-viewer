@@ -11,7 +11,12 @@ import { call } from '../Import'
 import { useDisplay } from '../偏好'
 import { percent } from '../format'
 import type { Report, Props } from '../Stage'
-type Column = Report & { year: number }
+type Column = Report & {
+  year: number
+  presentationParts: unknown[]
+  missingBalance: Record<string, string[]>
+  missingIncome: string[]
+}
 type Data = { columns: Column[]; balance: string[][]; income: string[][] }
 function periodsOf(periods: string[]) {
   const months = periods
@@ -130,6 +135,7 @@ function sheet(d: Data, bs: boolean) {
       accounts,
       inputs,
       catalog,
+      presentationParts: c.presentationParts,
     })
     rows.forEach((r, j) => r.push(d[bs ? 'balance' : 'income'][j][i + 1] ?? ''))
     if (i) {
@@ -251,13 +257,13 @@ export const Statements = withPeriods((p) => {
     last = cols.at(-1),
     rows = bs ? d.balance : d.income
   if (!last) return <NoPeriods />
+  const assetEnd = rows.findIndex((r) => r[0] === '资产合计') + 1
   const split =
+    assetEnd > 0 &&
     standard &&
     bs &&
     cols.every((c) => !/银行|证券|保险|民非|农村/.test(c.version))
-  const div = split
-    ? rows.findIndex((r) => r[0] === '资产合计') + 1
-    : rows.length
+  const div = split ? assetEnd : rows.length
   const balances = cols.map((c) =>
     c.balance.find((r) => r[0] === '平衡差额')?.at(-1),
   )
@@ -337,6 +343,12 @@ export const Statements = withPeriods((p) => {
             a = row?.[i + 1],
             b = row?.[i],
             id = item + '-' + y
+          const missing =
+            !a &&
+            (bs
+              ? x.missingBalance?.[x.coverage.to]
+              : x.missingIncome
+            )?.includes(item)
           const why = !i ? '' : reason(x, cols[i - 1], bs)
           const open = () => {
             if (item) {
@@ -368,12 +380,19 @@ export const Statements = withPeriods((p) => {
                   data-to={x.coverage.to}
                   data-value={a}
                   title={
-                    bs
-                      ? '期初 ' +
-                        (x.balance.find((v) => v[0] === item)?.[1] ||
-                          '未提供') +
-                        ' 元'
-                      : undefined
+                    missing
+                      ? [
+                          bs
+                            ? '余额、映射或重分类依据不完整'
+                            : '发生额或结转依据不完整',
+                          ...x.warnings,
+                        ].join('\n')
+                      : bs
+                        ? '期初 ' +
+                          (x.balance.find((v) => v[0] === item)?.[1] ||
+                            '未提供') +
+                          ' 元'
+                        : undefined
                   }
                   data-item={item}
                   aria-selected={selection === id}
@@ -383,7 +402,12 @@ export const Statements = withPeriods((p) => {
                     if (e.key === 'Enter') open()
                   }}
                 >
-                  {item && <Money v={a} />}
+                  {item &&
+                    (missing ? (
+                      <span className="bad">缺依据</span>
+                    ) : (
+                      <Money v={a} />
+                    ))}
                 </td>
               )}
               {i > 0 &&

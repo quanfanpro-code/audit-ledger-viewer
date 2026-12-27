@@ -1,8 +1,8 @@
 use super::*;
-#[path="business_tests.rs"]
-mod business;
-#[path="任意调整期测试.rs"]
+#[path = "任意调整期测试.rs"]
 mod adjustments;
+#[path = "business_tests.rs"]
+mod business;
 #[path = "余额推算测试.rs"]
 mod rolling;
 use db::{
@@ -85,7 +85,7 @@ fn 性能06_快照固定与版本迁移() {
     legacy.execute_batch("CREATE TABLE schema_version(id INTEGER PRIMARY KEY,version INTEGER);INSERT INTO schema_version VALUES(1,1);").unwrap();
     drop(legacy);
     let mut c = db::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 6);
+    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 7);
     save(&mut c, vec![journal(202612, 100)]);
     let tbl = Arc::new(query(&c, &q("序时账")).unwrap());
     let sel = exporter::Selection::new(&c, tbl, &[], "全部筛选结果").unwrap();
@@ -122,6 +122,8 @@ fn 导入07_只补新与更新逐月差异() {
             .unwrap()[2],
         "2"
     );
+    assert_eq!(batch.summary["modes"]["补新"]["amounts"][0][2], "1200000");
+    assert_eq!(batch.summary["modes"]["更新"]["amounts"][0][2], "1300000");
     batch.commit(&mut c, "补新").unwrap();
     assert_eq!(scalar(&c, "SELECT sum(dr) FROM entries"), 1200000);
     save(&mut c, vec![journal(202606, 20)]);
@@ -251,13 +253,22 @@ fn 导入01至03_模板直导试算与包内重导() {
     for row in &mut next.rows {
         row.swap(9, 10)
     }
-    let b = preview(&mut c, vec![next, bal(202602, 20)]);
+    let dual = preview(&mut c, vec![journal(202602, 20), bal(202602, 20)]);
+    assert_eq!(dual.summary["direct"], false);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM stage WHERE k='B'"), 4);
+    let valid = || {
+        let mut valid = bal(202602, 20);
+        valid.rows[1][9] = "30".into();
+        valid.rows[2][10] = "30".into();
+        valid
+    };
+    let b = preview(&mut c, vec![next, valid()]);
     assert_eq!(b.summary["direct"], true, "{}", b.summary);
     let bad = preview(&mut c, vec![journal(202602, 20), bal(202602, 21)]);
     assert_eq!(bad.summary["direct"], false);
     let mut unbalanced = journal(202602, 20);
     unbalanced.rows[2][5] = "0002".into();
-    let d = preview(&mut c, vec![unbalanced, bal(202602, 20)]);
+    let d = preview(&mut c, vec![unbalanced, valid()]);
     assert_eq!(d.summary["failed"], 2, "{}", d.summary);
     let mut ambiguous = journal(202602, 20);
     ambiguous.rows[0][13] = "备选借方金额".into();
@@ -788,11 +799,476 @@ fn 导入07_重复分录减少不转移勾选() {
     assert_eq!(scalar(&c, "SELECT count(*) FROM pending"), 1);
 }
 
-#[path="阶段四测试.rs"]
-mod stage4;
-#[path="阶段三测试.rs"]
-mod stage3;
-#[path="验收复核.rs"]
-mod review;
-#[path="导入配期测试.rs"]
+#[path = "导入配期测试.rs"]
 mod matching;
+#[path = "验收复核.rs"]
+mod review;
+#[path = "阶段三测试.rs"]
+mod stage3;
+#[path = "阶段四测试.rs"]
+mod stage4;
+
+#[test]
+fn 七版_辅助专栏编码名称逐对保留() {
+    for (code, name, conflict) in [
+        ("007", "研发甲", false),
+        ("07", "研发甲", true),
+        ("007", "乙", true),
+        ("009", "同名", true),
+    ] {
+        let mut c = fresh();
+        let a=sheet("序时账",&format!("日期,凭证号,科目编码,科目名称,借方,贷方,辅助核算编码,辅助核算名称,项目编号·编码,项目编号·名称,研发项目名称·编码,研发项目名称·名称,客户编码,客户名称,部门编码,部门名称\n20260101,1,1122,应收账款,1,0,{code},{name},006,开发,007,研发甲,009,同名,009,同名"));
+        save(&mut c, vec![a]);
+        let r = &sets(&c, "SELECT dims,party FROM entries").unwrap()[0];
+        for k in [
+            "项目编号:006 开发",
+            "研发项目名称:007 研发甲",
+            "客户:009 同名",
+            "部门:009 同名",
+        ] {
+            assert!(r[0].contains(k), "{r:?}")
+        }
+        assert_eq!(r[0].contains("未拆分"), conflict);
+        assert_eq!(r[1], "009 同名");
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM issues WHERE item='辅助待核' AND status='待核实'"
+            ),
+            i64::from(conflict)
+        );
+    }
+}
+
+#[test]
+fn 七版_静止及红冲六项证据与反例() {
+    for case in [
+        "正常",
+        "同额借贷",
+        "缺月",
+        "漏行",
+        "缺上级",
+        "上级不平",
+        "结转不明",
+        "非零期初",
+        "尾差",
+        "多末级",
+        "无原表",
+        "金额缺失",
+    ] {
+        let mut c = fresh();
+        let mut j=String::from("日期,凭证号,科目编码,科目名称,借方,贷方\n20260101,1,660201,管理费用,1,0\n20260101,1,1001,现金,0,1\n20260102,2,660201,管理费用,-1,0\n20260102,2,1001,现金,0,-1");
+        if case == "同额借贷" {
+            j = j
+                .replace(",1,0", ",1000000,0")
+                .replace(",-1,0", ",0,1000000")
+        }
+        if case == "尾差" {
+            j = j.replace("管理费用,1,0", "管理费用,1.00001,0");
+        }
+        if case == "漏行" {
+            j = j.replace("管理费用,-1,0", "管理费用,-0.5,0");
+        }
+        if case == "多末级" {
+            j.push_str("\n20260103,3,660203,管理费用,0,0");
+        }
+        let mut b=String::from("期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202601,6602,管理费用,0,0,0,0\n202601,660202,管理费用,0,0,0,0\n202601,1001,现金,0,0,0,0");
+        if case == "缺上级" {
+            b = b.replace("202601,6602,管理费用,0,0,0,0\n", "");
+        }
+        if case == "上级不平" {
+            b = b.replace("6602,管理费用,0,0,0,0", "6602,管理费用,0,2,2,0");
+        }
+        if case == "非零期初" {
+            b = b.replace("6602,管理费用,0,0,0,0", "6602,管理费用,7,0,0,7");
+        }
+        if case == "缺月" {
+            b = b.replace("202601", "202602");
+        }
+        let batch = preview(&mut c, vec![sheet("序时账", &j), sheet("余额", &b)]);
+        if case == "正常" {
+            assert_eq!(batch.summary["failed"], 0);
+        }
+        batch.commit(&mut c, "更新").unwrap();
+        match case {
+            "结转不明"=>c.execute_batch("INSERT INTO closing SELECT id,0,'损益待核',0 FROM entries WHERE code='660201'").unwrap(),
+            "无原表"=>c.execute_batch("UPDATE sources SET raw=NULL WHERE id IN(SELECT src FROM entries WHERE code='6602')").unwrap(),
+            "金额缺失"=>c.execute_batch("UPDATE entries SET dr=NULL,cr=NULL WHERE code='660201'").unwrap(),
+            _=>{}
+        }
+        db::audit::refresh_where(&c, "1").unwrap();
+        let ok=scalar(&c,"SELECT count(*) FROM issues WHERE item='红冲归零' AND code='660201' AND json_extract(evidence,'$.balanceZero')=1");
+        assert_eq!(ok, i64::from(case == "正常"), "{case}");
+        if ok == 0 {
+            assert!(scalar(&c,"SELECT count(*) FROM issues WHERE item='账表发生核对' AND code='660201' AND status='待核实'")>0,"{case}");
+        }
+    }
+}
+#[test]
+fn 七版_纯序时账不判相符() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202601, 8)]);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM issues WHERE item='账表发生核对' AND status='未执行'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM issues WHERE item='账表发生核对' AND status='已相符'"
+        ),
+        0
+    );
+    assert_eq!(db::audit::overview(&c).unwrap()["pending"], 0);
+}
+#[test]
+fn 七版_月表累计表共存顺序无关() {
+    for reverse in [false, true] {
+        let mut c = fresh();
+        let m = || {
+            sheet("月表","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202612,1001,库存现金,90,10,0,100")
+        };
+        let y = || {
+            sheet("年表","期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202612,1001,库存现金,20,83,0,103")
+        };
+        for monthly in [reverse, !reverse] {
+            let mut b = Batch::new(&c, vec![if monthly { m() } else { y() }]).unwrap();
+            b.cards[0].cover = if monthly { "12" } else { "13" }.into();
+            b.preview(&mut c).unwrap();
+            b.commit(&mut c, "更新").unwrap();
+        }
+        save(
+            &mut c,
+            vec![sheet(
+                "序时账",
+                "期间,日期,凭证号,科目编码,科目名称,借方,贷方\n202613,20261231,1,1001,库存现金,3,0",
+            )],
+        );
+        let row = |c: &Connection, from| {
+            query(
+                c,
+                &Query {
+                    from,
+                    to: 202612,
+                    ..q("余额")
+                },
+            )
+            .unwrap()
+            .rows
+            .remove(0)
+        };
+        assert_eq!(
+            &row(&c, 202612)[5..10],
+            ["90.00", "13.00", "0.00", "借", "103.00"]
+        );
+        assert_eq!(
+            &row(&c, 202601)[5..10],
+            ["20.00", "83.00", "0.00", "借", "103.00"]
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM issues WHERE item='期末冲突'"),
+            0
+        );
+        c.execute_batch("UPDATE entries SET closing=1040000 WHERE k='B' AND firstp<p")
+            .unwrap();
+        db::audit::refresh_where(&c, "1").unwrap();
+        assert_eq!(row(&c, 202601)[9], "");
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM issues WHERE item='期末冲突'"),
+            1
+        );
+    }
+}
+#[test]
+fn 七版_部分调整不猜测() {
+    let mut c = fresh();
+    let input = |n| {
+        vec![sheet("2026年余额",&format!("科目编码,科目名称,累计借方,累计贷方\n001,应收账款,33,0\n002,收入,0,33")),journal(202601,10),journal(202612,20),journal(202613,3),sheet("序时账",&format!("{J}\n甲,主,2026-AA,2026-12-31,记,1,001,应收账款,调整,{n},,,,\n甲,主,2026-AA,2026-12-31,记,1,002,收入,调整,,{n},,,"))]
+    };
+    let b = preview(&mut c, input(6));
+    assert_eq!(b.cards[0].cover, "13");
+    assert!(Batch::new(&c, input(3)).unwrap().preview(&mut c).is_err());
+}
+
+fn legacy_six() -> PathBuf {
+    let file = path("auditbook");
+    let mut c = db::open(&file).unwrap();
+    let h = "日期,凭证号,科目编码,科目名称,借方,贷方,客户编码,客户名称,辅助核算编码,辅助核算名称";
+    save(&mut c,vec![
+        sheet("序时账",&format!("{h}\n20260101,1,1122,应收账款,8,0,01,甲,01,甲\n20260101,1,6001,主营业务收入,0,8,,,,")),
+        sheet("辅助明细",&format!("{h}\n20260101,1,1122,应收账款,8,0,01,甲,01,甲")),
+        sheet("辅助余额","期间,科目编码,科目名称,期初余额,借方,贷方,期末余额,客户编码,客户名称,辅助核算编码,辅助核算名称\n202601,1122,应收账款,0,8,0,8,01,甲,01,甲")]);
+    c.execute_batch("UPDATE entries SET dims='客户:01 甲；未拆分:01；原文未拆分:甲' WHERE code='1122';
+        INSERT INTO closing SELECT id,0,'人工确认',1 FROM entries WHERE k='J' AND code='6001';
+        INSERT INTO allocation SELECT v,min(id),max(id),80000,-80000,'人工拆分',1 FROM entries WHERE k='J';
+        INSERT INTO adjustments VALUES(2026,'一般企业·新准则',202601,'1122','01 甲','{}');
+        INSERT INTO pending(kind,summary,original_key,reason,note) VALUES('凭证','旧签名','旧键','原原因','旧备注');
+        INSERT INTO config VALUES('rule:1122','客户');").unwrap();
+    db::put(&c,"财务分析",&serde_json::json!({"aliases":[{"year":2026,"type":"客户","code":"01","name":"甲","id":"U","label":"合并对象"}]}).to_string()).unwrap();
+    let r = &sets(&c, "SELECT id,v FROM entries WHERE k='J' AND code='1122'").unwrap()[0];
+    for (kind, key) in [("分录", &r[0]), ("凭证", &r[1])] {
+        db::audit::mark_details(&mut c, kind, key, Some("标记"), Some("复核")).unwrap();
+    }
+    c.execute_batch("ALTER TABLE issues DROP COLUMN status; ALTER TABLE issues DROP COLUMN group_key;
+        ALTER TABLE issues DROP COLUMN row_count; ALTER TABLE issues DROP COLUMN raw_period;
+        ALTER TABLE issues DROP COLUMN dr_delta; ALTER TABLE issues DROP COLUMN cr_delta; UPDATE schema_version SET version=6;").unwrap();
+    file
+}
+#[test]
+fn 七版_备份只读迁移人工成果及重复打开() {
+    let file = legacy_six();
+    let backups = || {
+        std::fs::read_dir(std::env::temp_dir().join("超级小账套升级备份"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(file.file_stem().unwrap().to_str().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let read_only = |p: &std::path::Path| {
+        Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    };
+    assert_eq!(
+        scalar(&read_only(&file), "SELECT version FROM schema_version"),
+        6
+    );
+    assert!(backups().is_empty());
+    let c = db::open(&file).unwrap();
+    assert_eq!(backups().len(), 1);
+    let before = read_only(&backups()[0]);
+    assert_eq!(scalar(&before, "SELECT version FROM schema_version"), 6);
+    assert_eq!(sets(&before, "PRAGMA quick_check").unwrap()[0][0], "ok");
+    for sql in ["SELECT id,k,p,rawp,firstp,cover,included,code,dr,cr,opening,closing,src,line FROM entries ORDER BY id","SELECT kind,key,tag,note FROM marks","SELECT * FROM closing WHERE manual=1","SELECT * FROM allocation","SELECT * FROM pending","SELECT * FROM adjustments","SELECT * FROM config ORDER BY key"]{
+        assert_eq!(sets(&before,sql).unwrap(),sets(&c,sql).unwrap(),"{sql}");
+    }
+    for row in sets(&c, "SELECT kind,key,summary FROM marks").unwrap() {
+        assert_eq!(
+            db::audit::signature(&c, &row[0], &row[1]).unwrap().unwrap(),
+            row[2]
+        );
+        assert!(!row[2].contains("未拆分"));
+    }
+    assert_eq!(scalar(&c,"SELECT count(*) FROM entries a JOIN entries j ON j.id=a.link WHERE a.k='A' AND j.extra=a.dims AND a.dims='客户:01 甲'"),1);
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM issues WHERE item='升级核验'"),
+        0
+    );
+    c.execute("UPDATE issues SET result='未重复刷新'", [])
+        .unwrap();
+    drop(c);
+    let again = db::open(&file).unwrap();
+    assert_eq!(
+        scalar(
+            &again,
+            "SELECT count(*) FROM issues WHERE result!='未重复刷新'"
+        ),
+        0
+    );
+    assert_eq!(backups().len(), 1);
+}
+#[test]
+fn 七版_损坏与碰撞保留原值并停止错误规则() {
+    for sql in [
+        "UPDATE sources SET raw=NULL",
+        "UPDATE sources SET card='损坏'",
+        "UPDATE sources SET raw=x'00'",
+    ] {
+        let file = legacy_six();
+        let c = Connection::open(&file).unwrap();
+        c.execute_batch(sql).unwrap();
+        let fields = "SELECT id,dims,link,extra,main,party FROM entries ORDER BY id";
+        let old = sets(&c, fields).unwrap();
+        drop(c);
+        let c = db::open(&file).unwrap();
+        assert_eq!(old, sets(&c, fields).unwrap());
+        assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='升级核验' AND src>0 AND line>0 AND status='待核实'"),4);
+    }
+    let file = legacy_six();
+    let c = Connection::open(&file).unwrap();
+    c.execute_batch("INSERT INTO sources(id,raw,card) SELECT 100,raw,card FROM sources WHERE id=(SELECT src FROM entries WHERE k='H');
+        INSERT INTO entries(k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,dims,party,src,line,ref,rawp,included)
+        SELECT k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,'客户:01 甲；未拆分:乙',party,100,line,ref,rawp,included FROM entries WHERE k='H';
+        UPDATE config SET value='旧维度' WHERE key='rule:1122';").unwrap();
+    db::put(
+        &c,
+        "财务分析",
+        &serde_json::json!({"aliases":[{"name":"不存在","id":"Z","label":"合并"}]}).to_string(),
+    )
+    .unwrap();
+    drop(c);
+    let c = db::open(&file).unwrap();
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='H' AND dims LIKE '%未拆分%'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM pending WHERE kind IN ('主辅助规则','客商合并规则')"
+        ),
+        2
+    );
+    assert_eq!(db::setting(&c, "rule:1122").unwrap(), "");
+    let file = legacy_six();
+    let c = Connection::open(&file).unwrap();
+    c.execute_batch("UPDATE entries SET party='旧对象' WHERE k='H';INSERT INTO adjustments VALUES(2026,'一般企业·新准则',202601,'1122','旧对象','{}')").unwrap();
+    drop(c);
+    let c = db::open(&file).unwrap();
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM pending WHERE kind='重分类'"),
+        2
+    );
+    assert_eq!(scalar(&c, "SELECT count(*) FROM adjustments"), 0);
+}
+#[test]
+fn 七版_业务被更改或提交前出错全部回滚() {
+    for action in ["CREATE TRIGGER fail BEFORE UPDATE OF version ON schema_version BEGIN SELECT RAISE(ABORT,'模拟提交前错误'); END;",
+        "CREATE TRIGGER fail AFTER UPDATE OF dims ON entries BEGIN UPDATE entries SET dr=99 WHERE id=new.id; END;"]{
+        let file=legacy_six();
+        let c=Connection::open(&file).unwrap();
+        c.execute_batch(action).unwrap();
+        let snapshot=|c:&Connection|["SELECT * FROM entries ORDER BY id","SELECT * FROM marks","SELECT * FROM pending","SELECT * FROM issues","SELECT * FROM schema_version","SELECT * FROM adjustments"].map(|sql|sets(c,sql).unwrap());
+        let before=snapshot(&c);
+        drop(c);
+        assert!(db::open(&file).is_err());
+        let c=Connection::open(&file).unwrap();
+        assert_eq!(before,snapshot(&c));
+        assert_eq!(scalar(&c,"SELECT count(*) FROM pragma_table_info('issues') WHERE name='status'"),0);
+    }
+}
+
+#[test]
+fn 七版_贷方年初与各累计表互核() {
+    let mut c = fresh();
+    let make = |p, n, kind: &str| {
+        sheet("余额",&format!("期间,科目编码,科目名称,期初余额,{kind}借方,{kind}贷方,期末余额\n{p},2202,应付账款,{n},2,1,{}",n+1))
+    };
+    save(
+        &mut c,
+        vec![
+            make(202601, -8, "发生额"),
+            make(202603, -8, "本年累计"),
+            make(202606, -7, "累计"),
+        ],
+    );
+    let open = |c: &Connection| {
+        query(
+            c,
+            &Query {
+                from: 202601,
+                to: 202606,
+                ..q("余额")
+            },
+        )
+        .unwrap()
+        .rows[0][5]
+            .clone()
+    };
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM issues WHERE item='年初依据' AND p=202606"
+        ),
+        1
+    );
+    assert_eq!(open(&c), "8.00");
+    save(&mut c, vec![make(202606, -7, "本年累计")]);
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM issues WHERE item='年初冲突'"),
+        1
+    );
+    assert_eq!(open(&c), "");
+}
+#[test]
+fn 七版_未分配的调整不能摊给客商() {
+    let mut c = fresh();
+    let h = |p| {
+        sheet("辅助余额",&format!("期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额,客户编码,客户名称\n{p},1122,应收账款,8,0,0,8,01,甲"))
+    };
+    let mut b = Batch::new(
+        &c,
+        vec![
+            h(202512),
+            h(202601),
+            sheet(
+                "序时账",
+                "期间,日期,凭证号,科目编码,科目名称,借方,贷方\n202513,20251231,1,1122,应收账款,1,0",
+            ),
+        ],
+    )
+    .unwrap();
+    b.cards[0].cover = "12".into();
+    b.preview(&mut c).unwrap();
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='辅助跨年衔接' AND status='待核实' AND json_extract(evidence,'$.delta') IS NULL"),1);
+}
+#[test]
+fn 七版_缺数合计保留且独立核算() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,1001,库存现金,8,0,0,8\n202601,2202,应付账款,-8,0,0,")]);
+    let r = reports::run(&mut c, &serde_json::json!({"from":202601,"to":202601})).unwrap();
+    let value = |key: &str| {
+        r["balance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == key)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(value("资产合计"), "8.00");
+    assert_eq!(r["reliability"]["2202"]["opening"], "有效数值");
+    assert_eq!(r["reliability"]["2202"]["closing"], "缺依据");
+    for k in ["应付账款", "流动负债合计", "负债合计", "平衡差额"] {
+        assert_eq!(value(k), "", "{k}");
+    }
+    let s = analysis::Suite::build(
+        &mut c,
+        &serde_json::json!({"from":202601,"to":202601,"kind":4}),
+    )
+    .unwrap();
+    assert!(s
+        .graph
+        .0
+        .iter()
+        .any(|n| n.name == "资产负债率" && n.value.is_none()));
+}
+
+#[test]
+fn 七版_结构隐藏无业务但保留真实零() {
+    let mut c = fresh();
+    save(&mut c,vec![
+        sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,1001,库存现金,0,0,0,0\n202601,1601,固定资产,0,0,0,0"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方\n20260101,1,1001,库存现金,2,0\n20260101,1,1001,库存现金,-2,0")]);
+    for show in [false, true] {
+        let s = analysis::Suite::build(
+            &mut c,
+            &serde_json::json!({"from":202601,"to":202601,"kind":0,"showInactive":show}),
+        )
+        .unwrap()
+        .data();
+        let names = s["names"].as_array().unwrap();
+        let pos = |k: &str| names.iter().position(|x| x == k);
+        assert_eq!(s["rows"][pos("货币资金").unwrap()][0][5], "有效数值");
+        assert_eq!(pos("固定资产").is_some(), show);
+        if show {
+            assert_eq!(s["rows"][pos("固定资产").unwrap()][0][5], "无业务");
+        }
+    }
+}

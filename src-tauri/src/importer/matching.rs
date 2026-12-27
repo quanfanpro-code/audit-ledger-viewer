@@ -1,7 +1,7 @@
 use super::{parse, Card, Sheet};
 use anyhow::{bail, ensure, Result};
 use rusqlite::Connection;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub type Totals = BTreeMap<String, (i128, i128)>;
 
@@ -69,8 +69,7 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
         SELECT p,rawp,code,coalesce(sum(dr),0),coalesce(sum(cr),0) FROM data GROUP BY p,rawp,code",
     )?;
     let mut months = BTreeMap::<i64, Totals>::new();
-    let mut adjustments = BTreeSet::new();
-    let mut extra = Totals::new();
+    let mut extra = BTreeMap::<String, Totals>::new();
     let mut source = "序时账";
     for k in [kind, other] {
         let mut rows = stmt.query((k, base + 1, base + 99))?;
@@ -78,13 +77,13 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
             let p: i64 = row.get(0)?;
             if p > base + 12 {
                 let raw: String = row.get(1)?;
-                adjustments.insert(
-                    raw.get(4..)
-                        .unwrap_or("")
-                        .trim_start_matches('-')
-                        .to_owned(),
+                let tag = raw[4..].trim_start_matches('-').to_string();
+                add(
+                    extra.entry(tag).or_default(),
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
                 );
-                add(&mut extra, row.get(2)?, row.get(3)?, row.get(4)?);
             } else {
                 add(
                     months.entry(p).or_default(),
@@ -118,43 +117,105 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
     for (i, (p, mut month)) in months.into_iter().enumerate() {
         month.retain(|_, v| *v != (0, 0));
         let december = p == base + 12;
-        for (code, (dr, cr)) in month.iter().chain(extra.iter().filter(|_| december)) {
+        for (code, (dr, cr)) in &month {
             let v = combined.entry(code.clone()).or_default();
             v.0 += dr;
             v.1 += cr;
         }
         combined.retain(|_, v| *v != (0, 0));
-        let single = !monthly.is_empty() && monthly == month;
-        if single {
-            hits.push((p, false))
-        }
-        // 只有一个月的资料时，两种区间相同，按单月认定。
-        if (i > 0 || !single || december && !extra.is_empty())
-            && !annual.is_empty()
-            && annual == combined
-        {
-            hits.push((p, true))
+        for (cumulative, target, base) in [(false, &monthly, &month), (true, &annual, &combined)] {
+            if target.is_empty() || !cumulative && has("累计借") && !has("借") && p % 100 != 1 {
+                continue;
+            }
+            if cumulative && i == 0 && *target == month && !monthly.is_empty() {
+                continue;
+            }
+            if !december || extra.is_empty() {
+                if target == base {
+                    hits.push((p, cumulative, String::new()))
+                }
+                continue;
+            }
+            // 只用独立金额证据确定每个调整期。不能唯一识别时交由用户指定。
+            let mut rest = target.clone();
+            let subtract = |dst: &mut Totals, src: &Totals| {
+                for (k, (d, t)) in src {
+                    let x = dst.entry(k.clone()).or_default();
+                    x.0 -= d;
+                    x.1 -= t;
+                }
+                dst.retain(|_, v| *v != (0, 0));
+            };
+            subtract(&mut rest, base);
+            let mut included = vec![];
+            let mut unresolved = extra.clone();
+            while !unresolved.is_empty() {
+                let known = unresolved.iter().find_map(|(tag, amounts)| {
+                    for (k, (d, t)) in amounts {
+                        for side in [0, 1] {
+                            let value = |x: &(i128, i128)| if side == 0 { x.0 } else { x.1 };
+                            let n = value(&(*d, *t));
+                            if n == 0 {
+                                continue;
+                            }
+                            let left = rest.get(k).map(value).unwrap_or(0);
+                            let (mut lo, mut hi) = (0, 0);
+                            for (other, lines) in &unresolved {
+                                if other != tag {
+                                    let x = lines.get(k).map(value).unwrap_or(0);
+                                    lo += x.min(0);
+                                    hi += x.max(0)
+                                }
+                            }
+                            if !(lo..=hi).contains(&left) {
+                                return Some((tag.clone(), true));
+                            }
+                            if !(lo..=hi).contains(&(left - n)) {
+                                return Some((tag.clone(), false));
+                            }
+                        }
+                    }
+                    None
+                });
+                let Some((tag, yes)) = known else { break };
+                let amounts = unresolved.remove(&tag).unwrap();
+                if yes {
+                    subtract(&mut rest, &amounts);
+                    included.push(tag)
+                }
+            }
+            if rest.is_empty() && unresolved.is_empty() {
+                included.sort();
+                let cover = if included.is_empty() {
+                    "12".into()
+                } else {
+                    included.join("、")
+                };
+                if card.cover.is_empty() || card.cover == cover {
+                    hits.push((p, cumulative, cover))
+                }
+            }
         }
     }
     ensure!(
         !hits.is_empty(),
-        "{year} 年余额表发生额与{source}核对不一致，请核对表内容或手动填写截止年月"
+        "{year} 年余额表发生额与{source}核对不一致，请核对调整期覆盖及表内容或手动填写截止年月"
     );
+    // 同一张表的两组发生额均核平，只有一个截止月。
+    if has("借")
+        && has("累计借")
+        && hits.len() == 2
+        && hits[0].0 == hits[1].0
+        && hits[0].2 == hits[1].2
+    {
+        hits.retain(|(_, annual, _)| *annual);
+    }
     ensure!(
         hits.len() == 1,
         "{year} 年有多个期间或口径与发生额相符，请手动填写截止年月并核对年度累计设置"
     );
-    let (p, cumulative) = hits[0];
-    if p == base + 12 && !adjustments.is_empty() {
-        let cover = if cumulative {
-            adjustments.into_iter().collect::<Vec<_>>().join("、")
-        } else {
-            "12".to_owned()
-        };
-        ensure!(
-            card.cover.is_empty() || card.cover == cover,
-            "调整期覆盖与发生额不一致，请核对已含调整期和截止年月"
-        );
+    let (p, cumulative, cover) = hits.pop().unwrap();
+    if !cover.is_empty() {
         card.cover = cover;
     }
     card.period = p.to_string();

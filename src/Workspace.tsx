@@ -101,6 +101,8 @@ export type Info = {
   count: number
 }
 export type Filter = {
+  rawPeriod?: string
+  adjustments?: string[]
   amountMode?: string
   amountTol?: string
   redOnly?: boolean
@@ -552,18 +554,11 @@ export function Workspace({
           }))
       })
       .catch(() => {})
-    void (async () => {
-      const tabId = 'issues'
-      const result = await call<Info>('query', { tabId, q: { page: '体检' } })
-      let checks = 0
-      for (let index = 0; alive && index < result.count; index += 512) {
-        const rows = await readPage(tabId, result.epoch, index)
-        checks += rows.filter(
-          (r) => r[result.colKeys?.indexOf('result') ?? 2] !== '相符',
-        ).length
-      }
-      if (alive) count((x) => ({ ...x, checks }))
-    })().catch(() => {})
+    void call<{ pending: number }>('auditOverview')
+      .then(({ pending }) => {
+        if (alive) count((x) => ({ ...x, checks: pending }))
+      })
+      .catch(() => {})
     return () => {
       alive = false
     }
@@ -1866,6 +1861,7 @@ function Pane({
             visible={visible}
             revision={book.revision}
             tabId={tabId}
+            estimate={book.estimate}
             periods={book.periods.flat()}
             bookPath={book.path}
             changeCategory={(name) => updateTab({ initial: name, title: name })}
@@ -1957,12 +1953,37 @@ function Pane({
             )}
             {page !== '凭证' && (
               <>
+                {q.rawPeriod && (
+                  <button
+                    title="清除原始期间"
+                    onClick={() => update({ rawPeriod: undefined })}
+                  >
+                    原始期间 {q.rawPeriod} ×
+                  </button>
+                )}
+                {q.adjustments && q.to % 100 === 12 && (
+                  <button
+                    title="恢复包含全部调整期"
+                    onClick={() => update({ adjustments: undefined })}
+                  >
+                    {q.adjustments.length
+                      ? '仅含 ' + q.adjustments.join('、')
+                      : '不含调整期'}{' '}
+                    ×
+                  </button>
+                )}
                 <PeriodPicker
                   start={book.start}
                   end={book.end}
                   from={q.from}
                   to={q.to}
-                  change={update}
+                  change={(v) =>
+                    update({
+                      ...v,
+                      rawPeriod: undefined,
+                      adjustments: undefined,
+                    })
+                  }
                 />
                 {journal ? (
                   <JournalTools

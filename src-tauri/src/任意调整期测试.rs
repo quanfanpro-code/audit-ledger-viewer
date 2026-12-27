@@ -44,6 +44,19 @@ fn 任意调整期_同日同号分开查汇总到十二月() {
         counterpart::jobs::store(&c, &r[0], &lines, &counterpart::split(&lines, 200), false)
             .unwrap();
     }
+    for (tags, count) in [(vec![], 2), (vec!["2026-AA".to_owned()], 4)] {
+        let page = query(
+            &c,
+            &Query {
+                from: 202612,
+                to: 202612,
+                adjustments_raw: Some(tags),
+                ..q("序时账")
+            },
+        )
+        .unwrap();
+        assert_eq!(page.len(), count);
+    }
     let a = json!({"from":202612,"to":202612,"code":"001"});
     let m = monthly::read(&c, &a).unwrap();
     assert_eq!(m.as_array().unwrap().len(), 1);
@@ -144,7 +157,7 @@ fn 任意调整期_旧版账套迁移保留整数凭证键() {
        INSERT INTO flows SELECT * FROM monthly;").unwrap();
     drop(old);
     let mut c = db::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 6);
+    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 7);
     save(&mut c, vec![voucher("AA", 5)]);
     drop(c);
     let c = db::open(&file).unwrap();
@@ -247,10 +260,11 @@ fn 任意调整期_已含部分的账表核对与跨年衔接() {
     balance(&mut c, 103, "AA");
     let issues = sets(
         &c,
-        "SELECT result FROM issues WHERE item='账表发生核对' AND p=202612",
+        "SELECT result FROM issues WHERE item='账表发生核对' AND p=202612 AND json_extract(evidence,'$.from')=202612",
     )
     .unwrap();
-    assert_eq!(issues, vec![vec!["相符".to_owned()]]);
+    assert_eq!(issues, vec![vec!["相符".to_owned()]; 2]);
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='账表发生核对' AND p=202612 AND status='待核实'"),2);
     save(
         &mut c,
         vec![sheet(
@@ -334,6 +348,20 @@ fn 任意调整期_同年多种标识的逐期核对与排除() {
             .iter()
             .any(|r| r[0] == key && r[1] == "逐凭证平衡" && r[2] == "相符"));
     }
+    let exact = query(
+        &c,
+        &Query {
+            raw_period: "2026-AA".into(),
+            ..q("序时账")
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.len(), 2);
+    assert!(exact
+        .read(&c, 0, 2)
+        .unwrap()
+        .iter()
+        .all(|r| r[10] == "2026-AA"));
     let all = db::query::candidates(&c, "8", "", 0).unwrap();
     for pair in all.windows(2) {
         assert_eq!(

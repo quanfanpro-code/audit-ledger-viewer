@@ -27,11 +27,48 @@ pub struct Card {
     pub sig: String,
     pub period: String,
     pub cover: String,
+    #[serde(default)]
+    pub year_start: bool,
     pub cumulative: bool,
     pub known: bool,
     pub warning: String,
     pub org: String,
     pub book: String,
+}
+pub fn dimension<'a>(label: &'a str, key: &'a str) -> &'a str {
+    let raw = label.split('#').next().unwrap_or(label);
+    let base = ["编码", "名称", "代码", "编号"]
+        .iter()
+        .find_map(|s| raw.strip_suffix(s))
+        .unwrap_or(raw)
+        .trim_end_matches(['·', '_', '-']);
+    if matches!(key, "项目" | "产品") && base.contains(key) && base != key {
+        base
+    } else {
+        key
+    }
+}
+
+// 部分旧模板将专栏的两列均留空，仅在明确的成对表头上补齐。
+pub fn paired_headers(card: &mut Card) {
+    for (i, label) in card.labels.iter().enumerate() {
+        let Some(kind) = label.strip_suffix("·编码") else {
+            continue;
+        };
+        if kind.is_empty()
+            || kind.contains("辅助")
+            || !card.fields.get(i).is_some_and(String::is_empty)
+        {
+            continue;
+        }
+        let name = format!("{kind}·名称");
+        if let Some(j) = card.labels.iter().position(|s| *s == name) {
+            if card.fields.get(j).is_some_and(String::is_empty) {
+                card.fields[i] = format!("维度:{kind}");
+                card.fields[j] = card.fields[i].clone();
+            }
+        }
+    }
 }
 pub fn field(s: &str) -> String {
     let has = |parts: &[&str]| parts.iter().any(|p| s.contains(p));
@@ -128,11 +165,17 @@ pub fn field(s: &str) -> String {
     } else if has(&["辅助类别", "辅助类型", "核算类别", "核算项目类别"]) {
         "类别"
     } else if has(&["产品", "项目"]) && !has(&["辅助项目", "核算项目", "行项目"]) {
-        return if s.contains("产品") {
-            "维度:产品".into()
-        } else {
-            "维度:项目".into()
-        };
+        return format!(
+            "维度:{}",
+            dimension(
+                s,
+                if s.contains("产品") {
+                    "产品"
+                } else {
+                    "项目"
+                }
+            )
+        );
     } else if has(&["辅助", "核算维度", "核算项目"]) {
         "辅助"
     } else if has(&[
@@ -160,7 +203,10 @@ pub fn field(s: &str) -> String {
     ]) {
         return format!(
             "维度:{}",
-            s.trim_end_matches("名称").trim_end_matches("编码")
+            s.trim_end_matches("名称")
+                .trim_end_matches("编码")
+                .trim_end_matches("编号")
+                .trim_end_matches("代码")
         );
     } else if has(&["分录号", "分录行", "行号"]) {
         "分录号"
@@ -398,6 +444,7 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         }
     }
     card.labels = labels;
+    paired_headers(&mut card);
     card.sample = s
         .rows
         .iter()
@@ -430,6 +477,7 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     }
     let range = Regex::new(r"((?:19|20)\d\d)年?\s*0?1[月期]?\s*(?:至|到|~|—|-)\s*(\d{1,2})[月期]")?
         .captures(&title);
+    card.year_start = range.is_some();
     if let Some(m) = &range {
         card.period = format!("{}{:0>2}", &m[1], &m[2])
     }

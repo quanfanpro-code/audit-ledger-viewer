@@ -557,9 +557,6 @@ td button,
   padding: 0;
   color: var(--accent, #165cd0);
 }
-td:nth-child(2) {
-  color: var(--accent, #2561b2);
-}
 .chart {
   display: block;
   width: 95%;

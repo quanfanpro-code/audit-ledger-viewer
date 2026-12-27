@@ -88,6 +88,8 @@ type Page = {
   auto: boolean
 }
 type Drill = {
+  rawPeriod?: string
+  adjustments?: string[]
   voucher?: string
   code?: string
   aux?: string
@@ -96,6 +98,7 @@ type Drill = {
   side?: string
 }
 export type Props = {
+  estimate?: boolean
   templates: () => void
   periods: string[]
   bookPath: string

@@ -148,7 +148,7 @@ function synthetic(path) {
     "insert into closing(id,amt,why,manual) select id,dr,'人工确认',1 from entries where no='999' and code='6001'",
   )
   db.exec(
-    "insert into issues(p,item,result,code,v,src,line,rawp) values(202601,'账表发生核对','借差 20.0000 贷差 0.0000','11220101','',1,1,'202601')",
+    "insert into issues(p,item,result,code,v,src,line,rawp,status,group_key,raw_period,dr_delta,cr_delta,evidence) values(202601,'账表发生核对','借差 20.0000 贷差 0.0000','11220101','',1,1,'202601','有差异','差异1','202601',200000,0,json_object('refDr',200001,'bookDr',1,'refCr',0,'bookCr',0))",
   )
   db.exec('INSERT INTO flows SELECT * FROM monthly;COMMIT')
   db.close()
@@ -214,7 +214,7 @@ try {
         ],
         [
           '科目余额表',
-          '公司,账簿,期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n甲,主,202602,001,应收账款,0,250.0001,0,250.0001\n甲,主,202602,00101,应收甲,0,220.0001,0,220.0001\n甲,主,202602,2202,应付账款,0,0,100,-100\n甲,主,202602,002,收入,0,0,150.0001,-150.0001',
+          '公司,账簿,期间,科目编码,科目名称,年初余额,借方发生额,贷方发生额,期末余额\n甲,主,202602,001,应收账款,0,250.0001,0,250.0001\n甲,主,202602,00101,应收甲,0,220.0001,0,220.0001\n甲,主,202602,2202,应付账款,0,0,100,-100\n甲,主,202602,002,收入,0,0,150.0001,-150.0001',
         ],
       ].map(([kind, body]) => {
         const file = kind + '.csv',
@@ -234,6 +234,7 @@ try {
       if (process.argv.includes('--cases')) {
         const db = new DatabaseSync(book.path)
         db.exec(`UPDATE entries SET dims='原文未拆分:甲' WHERE code='1002' AND p=202601;
+        INSERT INTO issues(p,rawp,raw_period,item,status,result,code,group_key) VALUES(202699,'2026-AA','2026-AA','调整期核验','待核实','原始调整期','11220101','AA');
         INSERT INTO pending(kind,summary,reason,original_key,tag,note) VALUES('分录','原分录','签名改变','旧记录','待复核','合同编号三');`)
         db.close()
       }
@@ -287,6 +288,21 @@ try {
           await p.locator('html').getAttribute('data-theme'),
           theme === '深色' ? '深色' : '经典蓝',
         )
+        if (/报表|资产负债表|利润表|映射-|体检|结构分析/.test(title)) {
+          const bad = await p
+            .locator('main.front td:nth-child(2):visible')
+            .evaluateAll(
+              (cells) =>
+                cells.filter((c) => {
+                  const style = getComputedStyle(c)
+                  return (
+                    style.color === style.backgroundColor ||
+                    style.color === 'rgba(0, 0, 0, 0)'
+                  )
+                }).length,
+            )
+          assert.equal(bad, 0, title + ' 第二列不可读')
+        }
         if (!split && (await grid.count())) {
           const dims = await grid.evaluate((el) => [
             el.scrollWidth,
@@ -363,7 +379,11 @@ try {
       }
       await test('R01', async () => {
         assert.equal(await grid.locator('.balanced').count(), 0)
-        assert.match(await grid.innerText(), /上下级科目金额不一致/)
+        assert.match(
+          await grid.innerText(),
+          /上下级科目金额不一致/,
+          await grid.innerText(),
+        )
         assert.match(await grid.innerText(), /30.00/)
       })
       await test('R04/Y16', async () => {
@@ -426,6 +446,17 @@ try {
       await nav('勾稽体检')
       await test('R02', async () => {
         await page
+          .getByRole('button', { name: '账表发生核对', exact: true })
+          .click()
+        const headers = await page.locator('thead th').allTextContents()
+        assert.deepEqual(
+          headers.slice(3, 9),
+          '余额表借方 余额表贷方 序时账借方 序时账贷方 借方差额 贷方差额'.split(
+            ' ',
+          ),
+        )
+
+        await page
           .locator('tr')
           .filter({ hasText: '账表发生核对' })
           .filter({ hasText: '00101' })
@@ -439,6 +470,47 @@ try {
         assert.match(sides[1], /科目余额表\.csv/)
         assert.match(await page.locator('dialog').innerText(), /202601.*202602/)
         await p.keyboard.press('Escape')
+        await exportAndCheck(
+          '勾稽体检',
+          'assert any(r[3]==220.0001 and r[5]==200.0001 and r[7]==20 for r in s.values)',
+        )
+      })
+      await test('双模式试算', async () => {
+        const path = join(dir, '增量序时账.csv')
+        writeFileSync(
+          path,
+          '\ufeff公司,账簿,期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额\n甲,主,202601,2026-01-02,记,1,00101,应收甲,更正,500,0\n甲,主,202603,2026-03-02,记,3,00101,应收甲,新增,100,0',
+        )
+        const cards = await pickFiles(
+          call,
+          [{ path, file: '增量序时账.csv' }],
+          app.pid,
+        )
+        // 文件由原生选择框读取，复用该批卡片进入界面试算。
+        await p.evaluate((cards) => {
+          window.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+            if (args?.op === 'pick') return Promise.resolve(cards)
+            if (args?.op === 'commit') window.submitted = args.a.key
+            return window.ledgerInvoke(cmd, args)
+          }
+        }, cards)
+        await btn('账套菜单').click()
+        await btn('导入前强制预览').click()
+        const dialog = p.getByRole('dialog', { name: '识别确认卡' })
+        await dialog.getByText(/更新试算.*拟写入 2 行/).waitFor()
+        const update = await dialog.locator('.checks').innerText()
+        await dialog.getByLabel('导入方式').selectOption('补新')
+        await dialog.getByText(/补新试算.*拟写入 1 行/).waitFor()
+        assert.notEqual(await dialog.locator('.checks').innerText(), update)
+        const submit = btn('只补新月份')
+        if (await submit.isDisabled())
+          await dialog
+            .getByText(/先导入查账/)
+            .locator('input')
+            .check()
+        await submit.click()
+        await p.getByRole('dialog', { name: '导入完成' }).waitFor()
+        assert.equal(await p.evaluate(() => window.submitted), '补新')
       })
       assert.deepEqual(checks, [])
       await p.close()
@@ -638,7 +710,7 @@ finally:app.Quit()`,
             else
               assert.match(
                 await page.locator('[data-depth="0"]').textContent(),
-                /无法计算/,
+                /无法计算|缺依据|—|无业务/,
               )
             await page.locator('[data-depth="2"]').last().click()
             await page.locator('tr.picked').first().waitFor()
@@ -710,12 +782,26 @@ finally:app.Quit()`,
         console.log('Task 11 通过')
       }
       await nav('勾稽体检')
-      await page
-        .getByRole('button', { name: '有差额', exact: true })
-        .waitFor({ timeout: 4000 })
-      await page.locator('tbody tr').first().waitFor()
-      await shots('勾稽体检')
+      await page.getByRole('table', { name: '检查结论' }).waitFor()
+      await shots('体检总览')
       if (!real) {
+        await page
+          .getByRole('button', { name: '账表发生核对', exact: true })
+          .click()
+        for (const state of [
+          '待核实',
+          '未执行',
+          '不适用',
+          '已相符',
+          '说明',
+          '有差异',
+        ]) {
+          await page.getByRole('button', { name: state, exact: true }).click()
+          if (state !== '有差异')
+            assert.equal(await page.locator('tbody tr').count(), 0)
+        }
+        await page.getByText('0.0001', { exact: true }).first().waitFor()
+        await shots('勾稽体检')
         await page.locator('td[data-diff]').first().dblclick()
         await page.locator('dialog .compare-check').waitFor()
         assert.equal(

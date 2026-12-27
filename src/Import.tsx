@@ -33,6 +33,7 @@ export interface Card {
   sample: string[]
   period: string
   cover: string
+  year_start?: boolean
   cumulative: boolean
   known: boolean
   warning: string
@@ -50,7 +51,11 @@ export type MappingChoice = {
   code: string
   item: string
 }
+type Mode = '更新' | '补新'
 export interface Trial {
+  modes?: Partial<
+    Record<Mode, { checks: string[][]; failed: number; saved: string[][] }>
+  >
   mapping?: {
     year: number
     version: string
@@ -106,16 +111,9 @@ export function Report({ t }: { t: Trial }) {
       <b>
         {t.org || '单位待确认'}　{t.book || '账簿待确认'} ·{' '}
         {t.saved && '导入前'}
-        {t.failed ? '试算差异或缺项 ' + t.failed + ' 项' : '试算未发现差异'}
+        {t.failed ? '试算待处理 ' + t.failed + ' 项' : '试算无待处理事项'}
       </b>
-      {t.failed > 0 && t.checks.some((r) => r[2] === '未提供完整资料') && (
-        <p>
-          试算按月检查。只提供季末或年末余额表时，其他月份缺少余额表也会列在这里。请分别查看缺项和实际差额。
-        </p>
-      )}
-      {!!t.uncertain && (
-        <p>有 {t.uncertain} 行涉及辅助账、日期、金额或调整期覆盖，请复核。</p>
-      )}
+      {!!t.uncertain && <p>有 {t.uncertain} 行的日期或金额不完整，请复核。</p>}
       {!!t.unmapped && (
         <p className="warn">
           还有 {t.unmapped} 个科目未映射，报表和分析可能不完整。请到“财务报表 →
@@ -128,14 +126,17 @@ export function Report({ t }: { t: Trial }) {
       )}
       <div className="compare">
         <div>
-          <b>本批　原始期间 / 有效行 / 借 / 贷 / 期末净额 / 来源序号</b>
+          <b>
+            本批　原始期间 / 有效行 / 借 / 贷 / 期末净额 / 来源序号 / 起始期 /
+            覆盖 / 已含调整期
+          </b>
           {t.totals.map((r, i) => (
             <div key={i}>{format(r)}</div>
           ))}
         </div>
         {!!t.overlap.length && (
           <div className="warn">
-            <b>原账重叠　原始期间 / 行 / 借 / 贷 / 期末净额</b>
+            <b>原账重叠　原始期间 / 行 / 借 / 贷 / 期末净额 / 起始期</b>
             {t.overlap.map((r, i) => (
               <div key={i}>{format(r)}</div>
             ))}
@@ -156,8 +157,11 @@ export function Report({ t }: { t: Trial }) {
       <p>按整张凭证排除　{t.excluded.map(format).join('、') || '无'}</p>
       <div className="checks">
         {t.checks.map((r, i) => (
-          <span className={r[2] === '相符' ? '' : 'warn'} key={i}>
-            {format(r.slice(0, 5))}
+          <span
+            className={['有差异', '待核实'].includes(r[7]) ? 'warn' : ''}
+            key={i}
+          >
+            {r[7]}　{format(r.slice(0, 5))}
           </span>
         ))}
       </div>
@@ -214,9 +218,15 @@ export function ImportPanel({
   close: () => void
 }) {
   const [cards, set] = useState(initial),
-    [t, show] = useState(trial),
+    [preview, show] = useState(trial),
+    [mode, chooseMode] = useState<Mode>('更新'),
     [error, fail] = useState(initialError),
     [index, pick] = useState(() => Math.max(0, firstIssue(initial)))
+  const result = preview?.modes?.[mode]
+  const t =
+    preview && result
+      ? { ...preview, failed: result.failed, checks: result.checks }
+      : preview
   const [edited, setEdited] = useState(false)
   const c = cards[index]
   const detail = useRef<HTMLDivElement>(null)
@@ -256,6 +266,7 @@ export function ImportPanel({
     setSelection({})
     setDefer(false)
     set(next.cards)
+    chooseMode('更新')
     show(next.trial)
     fail(next.error)
     const first = firstIssue(next.cards)
@@ -353,7 +364,7 @@ export function ImportPanel({
                 ?.scrollIntoView({ block: 'start' })
             }
           >
-            {t.failed ? '试算差异或缺项 ' + t.failed + ' 项' : '查看试算结果'}
+            {t.failed ? '试算待处理 ' + t.failed + ' 项' : '查看试算结果'}
           </button>
         )}
         <button onClick={close}>取消</button>
@@ -364,16 +375,27 @@ export function ImportPanel({
         ) : (
           <>
             {overlap && (
-              <button disabled={blocked} onClick={() => submit('补新')}>
-                只补新月份
-              </button>
+              <select
+                aria-label="导入方式"
+                value={mode}
+                onChange={(e) => chooseMode(e.target.value as Mode)}
+              >
+                <option value="更新">更新</option>
+                <option value="补新" disabled={!preview?.modes?.补新}>
+                  {preview?.modes?.补新 ? '补新' : '没有可补的新期间'}
+                </option>
+              </select>
             )}
             <button
               className="primary"
               disabled={blocked}
-              onClick={() => submit('更新')}
+              onClick={() => submit(mode)}
             >
-              {overlap ? '更新重叠月份并补新' : '确认导入'}
+              {overlap
+                ? mode === '更新'
+                  ? '更新重叠月份并补新'
+                  : '只补新月份'
+                : '确认导入'}
             </button>
           </>
         )}
@@ -803,7 +825,23 @@ export function ImportPanel({
               <small>本批未发现多维辅助核算，无需手动指定主维度。</small>
             ))}
           {t ? (
-            <Report t={t} />
+            <>
+              <p>
+                {mode}试算 ·{' '}
+                {result &&
+                  '拟写入 ' +
+                    result.saved.reduce((n, r) => n + Number(r[3]), 0) +
+                    ' 行 · '}
+                {t.failed
+                  ? '已暂停自动导入，请复核差异或待核实事项'
+                  : overlap
+                    ? '期间重叠，需手动确认导入方式'
+                    : t.direct
+                      ? '满足自动导入条件'
+                      : '需确认模板、单位、账簿、映射或资料完整性'}
+              </p>
+              <Report t={t} />
+            </>
           ) : (
             <p>
               请核对工作表、关键列、主体和期间。修改表头位置后请点“重新识别表头”，再重新试算。

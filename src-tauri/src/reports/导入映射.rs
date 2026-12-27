@@ -34,7 +34,7 @@ pub fn review(c: &Connection) -> Result<Vec<Review>> {
         c.prepare("SELECT DISTINCT p/100 FROM scope WHERE k IN ('B','J') ORDER BY 1")?;
     let mut stmt=c.prepare("SELECT code,name,0 AS priority,p FROM flows WHERE p BETWEEN ?1 AND ?2 AND rawp NOT IN (SELECT rawp FROM scope WHERE k='J')
     UNION ALL SELECT code,name,1,p FROM stage WHERE k='J' AND p BETWEEN ?1 AND ?2 GROUP BY p,code
-    UNION ALL SELECT code,name,2,p FROM entries WHERE k='B' AND p BETWEEN ?1 AND ?2 AND rawp NOT IN (SELECT rawp FROM scope WHERE k='B')
+    UNION ALL SELECT code,name,2,p FROM entries WHERE k='B' AND p BETWEEN ?1 AND ?2 AND (rawp,firstp) NOT IN (SELECT rawp,firstp FROM scope WHERE k='B')
     UNION ALL SELECT code,name,3,p FROM stage WHERE k='B' AND p BETWEEN ?1 AND ?2
     ORDER BY 1,3,4")?;
     for y in years.query_map([], |r| r.get::<_, i64>(0))? {

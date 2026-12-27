@@ -140,7 +140,7 @@ fn preview_amounts(table: &str) -> String {
     let subtotal = db::balance::aux_subtotal(table);
     let eligible = format!(
         "NOT {subtotal} AND NOT (h.k='B' AND EXISTS(
-        SELECT 1 FROM {table} d WHERE d.k='B' AND d.p=h.p AND d.rawp=h.rawp
+        SELECT 1 FROM {table} d WHERE d.k='B' AND d.p=h.p AND d.rawp=h.rawp AND d.firstp=h.firstp
         AND d.code>h.code AND d.code<h.code||char(1114111)))"
     );
     ["dr", "cr", "closing"]
@@ -269,8 +269,8 @@ impl Batch {
             }
         }
         tx.execute_batch(
-            "CREATE TEMP TABLE scope AS SELECT DISTINCT k,p,rawp FROM stage;
- CREATE UNIQUE INDEX temp.sk ON scope(k,rawp);
+            "CREATE TEMP TABLE scope AS SELECT DISTINCT k,p,rawp,firstp FROM stage;
+ CREATE UNIQUE INDEX temp.sk ON scope(k,rawp,firstp);
  DELETE FROM stage WHERE v IN (SELECT v FROM excluded);",
         )?;
         // 凭证已按状态排除，余额表按原来源编号逐张核对，集中返回待处理项。
@@ -294,7 +294,7 @@ impl Batch {
         tx.execute_batch(
             "CREATE INDEX temp.sp ON stage(k,p,code);
  CREATE INDEX temp.sraw ON stage(k,rawp,code);
- INSERT INTO scope SELECT DISTINCT k,p,rawp FROM stage WHERE k IN ('B','H');
+ INSERT INTO scope SELECT DISTINCT k,p,rawp,firstp FROM stage WHERE k IN ('B','H');
  CREATE INDEX temp.sv ON stage(v);",
         )?;
         self.dimensions = dimensions(&tx, "stage")?;
@@ -307,7 +307,7 @@ impl Batch {
         }
         let duplicates = sets(
             &tx,
-            "SELECT k,rawp,code FROM stage WHERE k IN ('B','H') GROUP BY k,rawp,code,dims HAVING count(*)>1 LIMIT 1",
+            "SELECT k,rawp,code FROM stage WHERE k IN ('B','H') GROUP BY k,rawp,firstp,code,dims HAVING count(*)>1 LIMIT 1",
         )?;
         if let Some(row) = duplicates.first() {
             anyhow::bail!(
@@ -321,40 +321,64 @@ impl Batch {
             !periods.is_empty(),
             "未识别到有效账表，请选择工作表并指定表头"
         );
-        for r in &periods {
-            audit::run(&tx, true, r[0].parse().ok().context("账表期间无效")?)?;
-        }
-        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{} FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp GROUP BY s.k,s.rawp",preview_amounts("entries")))?;
-        let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.rawp,e.rawp FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp WHERE s.firstp<s.p AND s.p%100<=12 AND s.k IN ('B','H')")?;
+        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{},s.firstp FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp AND s.firstp=h.firstp GROUP BY s.k,s.rawp,s.firstp",preview_amounts("entries")))?;
+        let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.rawp,e.rawp FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp AND e.p>e.firstp WHERE s.firstp<s.p AND s.p%100<=12 AND s.k IN ('B','H')")?;
         let changes = if overlap.is_empty() {
             vec![]
         } else {
             // 原表与新表按业务内容分组，保留真实重复行的出现次数，避免两张大表逐行互找。
             let identity="json_array(day,word,no,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,ref,cover,firstp,included)";
             sets(&tx,&format!("WITH versions AS (
-                SELECT k,rawp,{identity} AS value,1 AS n FROM entries WHERE (k,rawp) IN (SELECT k,rawp FROM scope)
-                UNION ALL SELECT k,rawp,{identity},-1 FROM stage
-            ), delta AS (SELECT k,rawp,value,sum(n) AS d FROM versions GROUP BY k,rawp,value)
-            SELECT k,rawp,sum(max(d,0)),sum(max(-d,0)) FROM delta GROUP BY k,rawp"))?
+                SELECT k,rawp,firstp,{identity} AS value,1 AS n FROM entries WHERE (k,rawp,firstp) IN (SELECT k,rawp,firstp FROM scope)
+                UNION ALL SELECT k,rawp,firstp,{identity},-1 FROM stage
+            ), delta AS (SELECT k,rawp,firstp,value,sum(n) AS d FROM versions GROUP BY k,rawp,firstp,value)
+            SELECT k,rawp,sum(max(d,0)),sum(max(-d,0)),firstp FROM delta GROUP BY k,rawp,firstp"))?
         };
         let totals = sets(
             &tx,
             &format!(
-                "SELECT k,rawp,count(*),{},-src FROM stage h GROUP BY k,rawp,src ORDER BY p",
+                "SELECT k,rawp,count(*),{},-src,firstp,cover,included FROM stage h GROUP BY k,rawp,firstp,src ORDER BY p,firstp",
                 preview_amounts("stage")
             ),
         )?;
-        let issues = sets(
-            &tx,
-            "SELECT rawp,item,result,code,v,-src,line FROM trial ORDER BY result='相符',p LIMIT 150",
-        )?;
-        let failed: i64 = tx.query_row(
-            "SELECT count(*) FROM trial WHERE result!='相符'",
-            [],
-            |r| r.get(0),
-        )?;
+        // 预览与提交读取同一份原始文本，红冲尾数和年初表头不能在试算时丢失。
+        tx.execute_batch("SAVEPOINT source_cards")?;
+        for (i, (sheet, card)) in self.sheets.iter().zip(&self.cards).enumerate() {
+            if card.kind.is_empty() {
+                continue;
+            }
+            let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
+            serde_json::to_writer(&mut zip, sheet)?;
+            tx.execute(
+                "INSERT INTO sources(id,file,sheet,sig,card,raw) VALUES(?,?,?,?,?,?)",
+                params![
+                    -(i as i64 + 1),
+                    sheet.file,
+                    sheet.sheet,
+                    card.sig,
+                    serde_json::to_string(card)?,
+                    zip.finish()?
+                ],
+            )?;
+        }
+        let mut modes = json!({});
+        for mode in ["更新", "补新"] {
+            if mode == "补新" && overlap.is_empty() {
+                modes[mode] = modes["更新"].clone();
+                continue;
+            }
+            tx.execute_batch("SAVEPOINT preview_mode")?;
+            let affected = Self::select(&tx, mode, &json!(changes))?;
+            if !affected.is_empty() {
+                modes[mode] = Self::apply(&tx, mode, affected, &BTreeMap::new())?;
+            }
+            tx.execute_batch("ROLLBACK TO preview_mode; RELEASE preview_mode")?;
+        }
+        tx.execute_batch("ROLLBACK TO source_cards;RELEASE source_cards")?;
+        let failed = modes["更新"]["failed"].as_i64().unwrap_or_default();
+        let issues = &modes["更新"]["checks"];
         let excluded = sets(&tx, "SELECT reason,count(*) FROM excluded GROUP BY reason")?;
-        let uncertain:i64=tx.query_row("SELECT count(*) FROM stage WHERE (k IN ('J','A') AND (day='' OR dr IS NULL AND cr IS NULL))  OR cover=0 OR k IN ('A','H')",[],|r|r.get(0))?;
+        let uncertain:i64=tx.query_row("SELECT count(*) FROM stage WHERE (k IN ('J','A') AND (day='' OR dr IS NULL AND cr IS NULL)) ",[],|r|r.get(0))?;
         let missing=sets(&tx,"SELECT src,line FROM stage WHERE k IN ('J','A') AND dr IS NULL AND cr IS NULL AND qty='' LIMIT 1")?;
         if let Some(row) = missing.first() {
             anyhow::bail!(
@@ -373,11 +397,94 @@ impl Batch {
             && failed == 0
             && uncertain == 0;
         tx.commit()?;
-        self.summary = json!({"org":self.org,"book":self.book,"overlap":overlap,"changes":changes,"cumulative":cumulative,"totals":totals,"checks":issues,"failed":failed,"excluded":excluded,"direct":direct,"uncertain":uncertain});
+        self.summary = json!({"modes":modes,"org":self.org,"book":self.book,"overlap":overlap,"changes":changes,"cumulative":cumulative,"totals":totals,"checks":issues,"failed":failed,"excluded":excluded,"direct":direct,"uncertain":uncertain});
         let mut preview = self.summary.clone();
         preview["mapping"] = json!(self.mapping);
         preview["dimensions"] = json!(self.dimensions);
         Ok(preview)
+    }
+    fn select(tx: &Connection, mode: &str, changes: &Value) -> Result<BTreeSet<i64>> {
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS revised(k TEXT,rawp TEXT,firstp INTEGER,PRIMARY KEY(k,rawp,firstp)); DELETE FROM revised;")?;
+        if mode == "更新" {
+            if let Some(changes) = changes.as_array() {
+                for row in changes {
+                    if row[2] != "0" || row[3] != "0" {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO revised SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM entries WHERE k=?1 AND rawp=?2 AND firstp=?3)",
+                            params![row[0].as_str(), row[1].as_str(),row[4].as_str()],
+                        )?;
+                    }
+                }
+            }
+        }
+        if mode == "补新" {
+            tx.execute_batch("DELETE FROM scope AS s WHERE EXISTS(SELECT 1 FROM entries e WHERE e.k=s.k AND e.rawp=s.rawp AND e.firstp=s.firstp);
+ DELETE FROM stage AS s WHERE NOT EXISTS(SELECT 1 FROM scope a WHERE a.k=s.k AND a.rawp=s.rawp AND a.firstp=s.firstp);")?;
+        }
+        let mut affected = BTreeSet::new();
+        for r in sets(&tx, "SELECT DISTINCT p FROM scope")? {
+            affected.insert(r[0].parse::<i64>().ok().context("账表期间无效")?);
+        }
+        Ok(affected)
+    }
+    fn apply(
+        tx: &Connection,
+        mode: &str,
+        mut affected: BTreeSet<i64>,
+        rules: &BTreeMap<String, String>,
+    ) -> Result<Value> {
+        if mode == "更新" {
+            audit::suspend_duplicates(&tx)?;
+        }
+        crate::closing::before(&tx)?;
+        // 只有替换旧分录才使已经覆盖该期的余额失效。新余额随后再写入。
+        tx.execute_batch("UPDATE entries AS b SET cover=-1 WHERE k IN ('B','H') AND EXISTS(
+ SELECT 1 FROM revised s JOIN scope t USING(k,rawp,firstp)
+ WHERE s.k=CASE b.k WHEN 'B' THEN 'J' ELSE 'A' END
+ AND (s.rawp=b.rawp OR (t.p BETWEEN b.firstp AND max(b.p,b.cover) AND t.rawp=CAST(t.p AS TEXT) AND (t.p%100<=12 OR b.cover>b.p))
+ OR s.rawp IN (SELECT value FROM json_each(b.included))));
+ DELETE FROM issues WHERE item='状态排除' AND rawp IN (SELECT rawp FROM scope WHERE k='J');
+ INSERT INTO issues(p,item,result,code,v,src,line,rawp,status,group_key,raw_period) SELECT p,'状态排除',reason,'',v,src,line,rawp,'说明',json_array(rawp,v),rawp FROM excluded WHERE rawp IN (SELECT rawp FROM scope);
+ DELETE FROM entries WHERE (k,rawp,firstp) IN (SELECT k,rawp,firstp FROM scope);
+ INSERT INTO entries SELECT * FROM stage ORDER BY rowid;
+ DELETE FROM flows WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');
+ INSERT INTO flows SELECT * FROM monthly WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');")?;
+        for row in sets(&tx,"SELECT DISTINCT p FROM entries WHERE k IN ('B','H') AND p/100 IN (SELECT p/100 FROM scope)")?{affected.insert(row[0].parse().ok().context("账表期间无效")?);}
+        if !rules.is_empty() {
+            dimensions(&tx, "entries")?;
+            // 规则按账套保存，同科目的旧月份也要同步刷新辅助待核提示。
+            let mut periods =
+                tx.prepare("SELECT DISTINCT p FROM entries WHERE code=? AND dims!=''")?;
+            for code in rules.keys() {
+                for p in periods.query_map([code], |row| row.get::<_, i64>(0))? {
+                    affected.insert(p?);
+                }
+            }
+        }
+        audit::link(tx, &affected)?;
+        // 人工记录的来源签名含独立辅助明细，必须先恢复主辅关联。
+        crate::closing::after(&tx)?;
+        if mode == "更新" {
+            audit::restore(&tx)?;
+        }
+
+        audit::refresh(tx, &affected)?;
+        let list = affected
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        tx.execute_batch(&format!("DELETE FROM trial;INSERT INTO trial SELECT * FROM issues WHERE p IN ({list}) OR (item IN ('跨年衔接','辅助跨年衔接') AND (p/100 IN(SELECT p/100 FROM scope) OR p/100-1 IN(SELECT p/100 FROM scope)))"))?;
+        let issues=sets(tx,"SELECT rawp,item,result,code,v,-src,line,status,group_key,row_count,dr_delta,cr_delta FROM trial ORDER BY status IN ('有差异','待核实') DESC,p LIMIT 150")?;
+        let failed: i64 = tx.query_row(
+            "SELECT count(DISTINCT group_key) FROM trial WHERE status IN ('有差异','待核实')",
+            [],
+            |r| r.get(0),
+        )?;
+        let checks=sets(tx,"SELECT p,item,status,count(*),sum(dr_delta),sum(cr_delta) FROM trial GROUP BY p,item,status ORDER BY p,item,status")?;
+        let amounts=sets(tx,"SELECT k,p/100,sum(dr),sum(cr),count(*) FROM entries WHERE p/100 IN(SELECT p/100 FROM scope) AND k IN ('J','A') GROUP BY k,p/100 ORDER BY k,p/100")?;
+        let saved=sets(tx,"SELECT k,rawp,firstp,count(*),sum(dr),sum(cr),sum(opening),sum(closing) FROM stage GROUP BY k,rawp,firstp ORDER BY k,rawp,firstp")?;
+        Ok(json!({"audit":checks,"checks":issues,"failed":failed,"amounts":amounts,"saved":saved}))
     }
     #[cfg(test)]
     pub fn commit(&self, c: &mut Connection, mode: &str) -> Result<Value> {
@@ -403,27 +510,7 @@ impl Batch {
         for (key, value) in [("单位", &self.org), ("账簿", &self.book)] {
             parse::single(&mut db::setting(&tx, key)?, value)?;
         }
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS revised(k TEXT,rawp TEXT,PRIMARY KEY(k,rawp)); DELETE FROM revised;")?;
-        if mode == "更新" {
-            if let Some(changes) = self.summary["changes"].as_array() {
-                for row in changes {
-                    if row[2] != "0" || row[3] != "0" {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO revised SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM entries WHERE k=?1 AND rawp=?2)",
-                            params![row[0].as_str(), row[1].as_str()],
-                        )?;
-                    }
-                }
-            }
-        }
-        if mode == "补新" {
-            tx.execute_batch("DELETE FROM scope AS s WHERE EXISTS(SELECT 1 FROM entries e WHERE e.k=s.k AND e.rawp=s.rawp) OR EXISTS(SELECT 1 FROM stage b JOIN entries e ON e.k=b.k AND e.firstp=b.firstp AND e.p BETWEEN b.firstp AND b.p-1 WHERE b.k=s.k AND b.rawp=s.rawp AND b.p%100<=12 AND b.p>b.firstp);
- DELETE FROM stage AS s WHERE NOT EXISTS(SELECT 1 FROM scope a WHERE a.k=s.k AND a.rawp=s.rawp);")?;
-        }
-        let mut affected = BTreeSet::new();
-        for r in sets(&tx, "SELECT DISTINCT p FROM scope")? {
-            affected.insert(r[0].parse::<i64>().ok().context("账表期间无效")?);
-        }
+        let affected = Self::select(&tx, mode, &self.summary["changes"])?;
         ensure!(!affected.is_empty(), "没有可补入的新期间，原账未变");
         let unmapped = 导入映射::save(&tx, &self.mapping, choices, defer, mode == "补新")?;
         db::put(&tx, "单位", &self.org)?;
@@ -469,41 +556,18 @@ impl Batch {
                 params![card.sig, mapping::template(card)?],
             )?;
         }
-        if mode == "更新" {
-            audit::suspend_duplicates(&tx)?;
-        }
-        crate::closing::before(&tx)?;
-        // 只有替换旧分录才使已经覆盖该期的余额失效。新余额随后再写入。
-        tx.execute_batch("UPDATE entries AS b SET cover=-1 WHERE k IN ('B','H') AND EXISTS(
- SELECT 1 FROM revised s JOIN scope t USING(k,rawp)
- WHERE s.k=CASE b.k WHEN 'B' THEN 'J' ELSE 'A' END
- AND (s.rawp=b.rawp OR (t.p BETWEEN b.firstp AND max(b.p,b.cover) AND t.rawp=CAST(t.p AS TEXT) AND (t.p%100<=12 OR b.cover>b.p))
- OR s.rawp IN (SELECT value FROM json_each(b.included))));
- DELETE FROM issues WHERE item='状态排除' AND rawp IN (SELECT rawp FROM scope WHERE k='J');
- INSERT INTO issues(p,item,result,code,v,src,line,rawp) SELECT p,'状态排除',reason,'',v,src,line,rawp FROM excluded WHERE rawp IN (SELECT rawp FROM scope);
- DELETE FROM entries WHERE (k,rawp) IN (SELECT k,rawp FROM scope);
- INSERT INTO entries SELECT * FROM stage ORDER BY rowid;
- DELETE FROM flows WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');
- INSERT INTO flows SELECT * FROM monthly WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');")?;
-        for row in sets(&tx,"SELECT DISTINCT p FROM entries WHERE k='B' AND EXISTS(SELECT 1 FROM scope WHERE scope.k='J' AND scope.p BETWEEN entries.firstp AND max(entries.p,entries.cover))")?{affected.insert(row[0].parse().ok().context("账表期间无效")?);}
-        if !rules.is_empty() {
-            dimensions(&tx, "entries")?;
-            // 规则按账套保存，同科目的旧月份也要同步刷新辅助待核提示。
-            let mut periods =
-                tx.prepare("SELECT DISTINCT p FROM entries WHERE code=? AND dims!=''")?;
-            for code in rules.keys() {
-                for p in periods.query_map([code], |row| row.get::<_, i64>(0))? {
-                    affected.insert(p?);
-                }
-            }
-        }
-        audit::refresh(&tx, &affected)?;
-        // 人工记录的来源签名含独立辅助明细，必须先恢复主辅关联。
-        crate::closing::after(&tx)?;
-        if mode == "更新" {
-            audit::restore(&tx)?;
-        }
+        let actual = Self::apply(&tx, mode, affected, rules)?;
+        let expected = &self.summary["modes"][mode];
+        ensure!(
+            expected["amounts"] == actual["amounts"]
+                && expected["saved"] == actual["saved"]
+                && (!rules.is_empty() || expected["audit"] == actual["audit"]),
+            "试算与提交范围或金额不一致，请重新试算"
+        );
         let mut result = self.summary.clone();
+        result["mode"] = json!(mode);
+        result["failed"] = actual["failed"].clone();
+        result["checks"] = actual["checks"].clone();
         result["unmapped"] = json!(unmapped);
         result["saved"] = json!(sets(
             &tx,

@@ -488,7 +488,7 @@ pub(super) fn aux_flows(c: &Connection) -> Result<String> {
 pub(crate) fn aux_subtotal(table: &str) -> String {
     format!(
         "(h.k='H' AND h.dims='' AND EXISTS(
-        SELECT count(*) FROM {table} d WHERE d.k='H' AND d.p=h.p AND d.rawp=h.rawp
+        SELECT count(*) FROM {table} d WHERE d.k='H' AND d.p=h.p AND d.rawp=h.rawp AND d.firstp=h.firstp
         AND d.code=h.code AND d.src=h.src AND d.dims!=''
         HAVING count(*)>0 AND coalesce(h.opening,h.closing,h.dr,h.cr) IS NOT NULL
         AND sum(d.opening) IS h.opening AND sum(d.closing) IS h.closing
@@ -645,7 +645,7 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
     } else {
         String::new()
     };
-    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included FROM entries h WHERE k='{kind}' AND {cond}{skip} ORDER BY id"))?;
+    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included FROM entries h WHERE k='{kind}' AND {cond}{skip} ORDER BY (cover>=0) DESC,(firstp={from}) DESC,(firstp=p) DESC,id"))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let key: (String, String) = (r.get(0)?, r.get(1)?);
@@ -657,11 +657,14 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         let a = accounts.entry(key).or_default();
         a.name = r.get(3)?;
         let x = a.points.entry((p, rawp.clone())).or_default();
-        anyhow::ensure!(
-            !x.b,
-            "{rawp} 期科目 {} 存在重复余额，请核实原表后重新导入",
-            r.get::<_, String>(0)?
-        );
+        if x.b {
+            anyhow::ensure!(
+                x.first != r.get::<_, i64>(8)?,
+                "{rawp} 期科目 {} 存在重复余额，请核实原表后重新导入",
+                r.get::<_, String>(0)?
+            );
+            continue;
+        }
         x.open = r.get(4)?;
         x.close = r.get(5)?;
         let (d, t) = (r.get::<_, Option<i64>>(6)?, r.get::<_, Option<i64>>(7)?);
@@ -832,6 +835,10 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
     if estimate {
         roll(&mut accounts, &periods, from, to, aux)?;
     }
+    let mut controls = BTreeMap::<(String, String), Vec<(String, i64, i64, Option<i64>)>>::new();
+    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening') FROM issues WHERE p/100 BETWEEN {from}/100 AND {to}/100 AND item IN ('年初冲突','年初依据','期末冲突','红冲归零') AND json_extract(evidence,'$.kind')='{kind}'"))?{
+        controls.entry((r[0].clone(),r[1].clone())).or_default().push((r[2].clone(),r[3].parse()?,r[4].parse()?,r[5].parse().ok()));
+    }
     let mut parents: Vec<(String, String)> = vec![];
     let mut result = vec![];
     let names = if q.full && !aux && from / 100 == to / 100 && until % 100 < 12 {
@@ -881,7 +888,7 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         {
             continue;
         }
-        let (open, close, mut label) = if a.flow_only {
+        let (mut open, mut close, mut label) = if a.flow_only {
             (None, None, String::from("余额见辅助分项，发生额按凭证列示"))
         } else {
             let (open, open_label) = amount_at(&accounts, a, &periods, from - 1, estimate, true)?;
@@ -891,6 +898,28 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
             }
             (open, close, label)
         };
+        if let Some(items) = controls.get(&(code.clone(), ds.clone())) {
+            for (item, p, f, verified) in items {
+                match item.as_str() {
+                    "红冲归零" if from == *f && to == *p => {
+                        open = Some(0);
+                        close = Some(0);
+                        label = "独立上级原表四项核平，红冲归零".into();
+                    }
+                    "期末冲突" if *p == to => {
+                        close = None;
+                        label = "同口径期末来源冲突".into();
+                    }
+                    "年初冲突" | "年初依据" if from == *f => {
+                        open = *verified;
+                        if open.is_none() {
+                            label.push_str(" · 年初依据待核");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let adjusted = end > to
             && periods
                 .range(normal(to + 1)..normal(end + 1))
@@ -958,6 +987,8 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         if let Some(x) = a.points.get(&normal(to)).filter(|x| {
             x.has_flow && x.first == from && x.cover >= 0 && !(adjusted && x.cover == 0)
         }) {
+            src = x.src;
+            line = x.line;
             dr = x.d;
             cr = x.t;
             available = true;
@@ -1256,7 +1287,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     Ok(t)
 }
 #[derive(Clone, Copy)]
-struct Amounts([Option<i64>; 4]);
+pub(super) struct Amounts(pub [Option<i64>; 4]);
 impl Default for Amounts {
     fn default() -> Self {
         Self([Some(0); 4])
@@ -1271,7 +1302,7 @@ impl Amounts {
             signed(r, 8)?,
         ]))
     }
-    fn add(&mut self, other: Self, subtract: bool) -> Result<()> {
+    pub(super) fn add(&mut self, other: Self, subtract: bool) -> Result<()> {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a = match (*a, b) {
                 (Some(x), Some(y)) => Some(

@@ -12,7 +12,7 @@ export const types =
   '报表结构分析 收入成本分析 期间费用分析 盈利能力分析 偿债能力分析 营运能力分析 成长能力分析 往来及集中度分析 趋势及异常波动分析 杜邦分析'.split(
     ' ',
   )
-type Cell = [number, number | null, boolean, string, string]
+type Cell = [number, number | null, boolean, string, string, Node['state']]
 type Obj = {
   key: string
   year: number
@@ -37,17 +37,26 @@ type Source = {
 type Data = {
   ticket: number
   columns: number[]
+  ratioCols: number[]
+  changeCols: (number | null)[]
+  detailRows: number[]
   headers: string[]
   names: string[]
   rows: Cell[][]
   hits: Record<string, string>
   note: string
-  periods: { label: string; from: number; to: number }[]
+  periods: { label: string; from: number; to: number; prior: number | null }[]
   options: {
     dupont?: Node[]
     annual?: Metric[]
     rankings?: Rank[]
-    bases: string[]
+    expenseBases: string[]
+    structure?: {
+      category: string
+      base: string
+      categories: Record<string, string[]>
+      basis: string
+    }
     notices: string[]
     objects?: Obj[]
     candidates?: string[]
@@ -76,7 +85,7 @@ const initial: Rule = {
 const fmt = (cell: Cell, copy = false) => {
   const [, v, p, , raw] = cell
   if (raw) return raw
-  if (v == null) return copy ? '' : '—'
+  if (v == null) return copy ? '' : cell[5] === '不适用' ? '—' : cell[5]
   if (copy)
     return p
       ? Number((v * 100).toPrecision(14)) + '%'
@@ -265,6 +274,96 @@ const rankHeaders = [
   '贷方发生',
   '余额',
 ]
+function StructureChart({
+  d,
+  ids,
+  pick,
+}: {
+  d: Data
+  ids: number[]
+  pick: (i: number, j: number) => void
+}) {
+  const [choice, choose] = useState<number>()
+  const [change, toggle] = useState(false)
+  const visible = ids.filter((i) => d.detailRows.includes(i))
+  const valid = (j: number | null) =>
+    j != null && visible.some((i) => d.rows[i][j][5] === '有效数值')
+  const pairs = d.changeCols.flatMap((j, i) => (valid(j) ? [i] : []))
+  const singles = d.ratioCols.flatMap((j, i) => (valid(j) ? [i] : []))
+  const options = pairs.length ? pairs : singles
+  const current =
+    choice != null && options.includes(choice) ? choice : options.at(-1)
+  const pp = change && !!pairs.length
+  const prior =
+    current != null && pairs.length ? d.periods[current].prior : null
+  const cols =
+    current == null
+      ? []
+      : pp
+        ? [d.changeCols[current]!]
+        : prior != null
+          ? [d.ratioCols[prior], d.ratioCols[current]]
+          : [d.ratioCols[current]]
+  const label = (i: number) => d.periods[i].from + '–' + d.periods[i].to
+  const rows = visible.flatMap((i) =>
+    cols.flatMap((j, k) => {
+      const v = d.rows[i][j][1]
+      return v == null
+        ? []
+        : [
+            {
+              i,
+              j,
+              label: d.names[i],
+              v,
+              series: k,
+              period: label(d.columns[j]),
+            },
+          ]
+    }),
+  )
+  return (
+    <>
+      <div className="line">
+        <select
+          aria-label="结构图期间"
+          value={current ?? ''}
+          disabled={options.length < 2}
+          onChange={(e) => choose(+e.target.value)}
+        >
+          {options.map((i) => (
+            <option key={i} value={i}>
+              {pairs.length ? label(d.periods[i].prior!) + ' / ' : ''}
+              {label(i)}
+            </option>
+          ))}
+        </select>
+        <button
+          disabled={!pairs.length}
+          aria-pressed={pp}
+          onClick={() => toggle(!pp)}
+        >
+          占比变动图（百分点）
+        </button>
+      </div>
+      <Ranking
+        title={
+          d.options.structure!.category +
+          ' · ' +
+          (pp
+            ? '占比变动（百分点）'
+            : cols.map((j) => label(d.columns[j])).join(' / ') +
+              ' · 占' +
+              d.options.structure!.base)
+        }
+        rows={rows}
+        pct={!pp}
+        points={pp}
+        open={(index) => pick(rows[index].i, rows[index].j)}
+      />
+    </>
+  )
+}
 function Plot({
   d,
   kind,
@@ -333,7 +432,7 @@ function Plot({
         }}
       />
     )
-  if (kind === 0 || kind === 7 || kind === 2) {
+  if (kind === 7 || kind === 2) {
     const fee = kind === 2,
       single = fee && d.periods.length === 1
     const list = fee
@@ -344,9 +443,7 @@ function Plot({
       : (rank?.names ?? d.names).map((label, i) => ({
           label,
           i,
-          v: rank
-            ? rank.rows[i][0][1]
-            : d.rows[i][latest + (kind === 0 ? (period ? 3 : 1) : 0)]?.[1],
+          v: rank ? rank.rows[i][0][1] : d.rows[i][latest]?.[1],
         }))
     const items = list
       .filter(
@@ -366,12 +463,9 @@ function Plot({
             ? '本期费用 · 元（仅一期，无法计算增量）'
             : fee
               ? '费用增量贡献 · 元'
-              : kind === 0
-                ? '报表结构 · 占所选分母 (%)'
-                : '往来集中度 · 元'
+              : '往来集中度 · 元'
         }
         rows={items}
-        pct={kind === 0}
         open={(i) => {
           const x = items[i]
           if (rank) explain(rank.rows[x.i][0][0], x.label)
@@ -458,6 +552,9 @@ export function Finance({
     ]),
     [first, setFirst] = useState(0),
     [last, setLast] = useState(9999)
+  const [structureCategory, setCategory] = useState('资产结构')
+  const [structureBase, setBase] = useState('')
+  const [showInactive, setInactive] = useState(false)
   const [bases, setBases] = useState<string[]>([]),
     [search, setSearch] = useState(''),
     [filter, setFilter] = useState(''),
@@ -506,7 +603,8 @@ export function Finance({
     ranges,
     first,
     last,
-    bases,
+    ...(kind === 0 ? { structureCategory, structureBase, showInactive } : {}),
+    ...(kind === 2 ? { expenseBases: bases } : {}),
     aliases,
     align,
     rules,
@@ -518,6 +616,7 @@ export function Finance({
   }
   const tag = useRef(0)
   const reset = () => {
+    anchor.current = [0, 0]
     skip(0)
     select([])
     columns([])
@@ -685,7 +784,23 @@ export function Finance({
           jobId: tabId,
           ticket: d.ticket,
           batch,
-          ...(batch ? {} : { rowsSelected: chosen, colsSelected: fields }),
+          exportScope: batch
+            ? '整表'
+            : selected.length || cols.length
+              ? '选区'
+              : filter ||
+                  (kind === 7 && limit) ||
+                  (kind === 8 && only && alerts)
+                ? '搜索筛选'
+                : '整表',
+          ...(batch
+            ? {
+                structureCategory,
+                structureBase,
+                showInactive,
+                expenseBases: bases,
+              }
+            : { rowsSelected: chosen, colsSelected: fields }),
         },
         progress,
       })
@@ -807,7 +922,7 @@ export function Finance({
   const pick = (i: number, j: number) => {
     if (i < 0 || j < 0) return
     setRow(i)
-    skip(Math.floor(i / 80) * 80)
+    skip(Math.floor(ids.indexOf(i) / 80) * 80)
     select([i])
     columns([])
     if (kind !== 9) void open(i, j)
@@ -866,7 +981,7 @@ export function Finance({
             showPlot(true)
             changeCategory?.(s)
             setFilter('')
-            setBases([])
+            setSearch('')
             setOnly(false)
             reset()
             say('')
@@ -998,7 +1113,52 @@ export function Finance({
             reset()
           }}
         />
-        {[0, 2].includes(kind) && (
+        {kind === 0 && d?.options.structure && (
+          <>
+            结构类别
+            {choices(
+              Object.keys(d.options.structure.categories),
+              d.options.structure.category,
+              (s) => {
+                setCategory(s)
+                setBase('')
+                setSearch('')
+                setFilter('')
+                reset()
+                setRow(0)
+                setPeriod(-1)
+                setData(undefined)
+                say('')
+              },
+              '结构类别',
+            )}
+            主分母
+            <select
+              aria-label="主分母"
+              value={d.options.structure.base}
+              onChange={(e) => setBase(e.target.value)}
+            >
+              {d.options.structure.categories[d.options.structure.category].map(
+                (k) => (
+                  <option key={k} value={k}>
+                    {k === '权益合计' && structureCategory === '净资产结构'
+                      ? '净资产合计'
+                      : k}
+                  </option>
+                ),
+              )}
+            </select>
+            <label>
+              <input
+                type="checkbox"
+                checked={showInactive}
+                onChange={(e) => setInactive(e.target.checked)}
+              />
+              显示无业务项目
+            </label>
+          </>
+        )}
+        {kind === 2 && (
           <>
             <details>
               <summary>选择分母</summary>
@@ -1009,7 +1169,7 @@ export function Finance({
                   onChange={(e) => setSearch(e.target.value)}
                 />
                 <button onClick={() => setBases([])}>恢复默认</button>
-                {d?.options.bases
+                {d?.options.expenseBases
                   .filter(
                     (k) =>
                       k.includes(search) ||
@@ -1266,7 +1426,8 @@ export function Finance({
             </details>
             {d.periods.some((p) => p.label.includes('含调整期数据')) &&
               '含调整期数据'}{' '}
-            · 表内{display.金额单位} · 图表元
+            · 表内{display.金额单位} ·{' '}
+            {kind === 0 ? '图表按占比或百分点显示' : '图表元'}
             <div className="spacer" />
             {kind === 1 && yearView && (
               <button
@@ -1277,7 +1438,7 @@ export function Finance({
                 {expanded.length ? '收起至年度' : '全部展开月度'}
               </button>
             )}
-            {[0, 7, 9].includes(kind) && (
+            {[7, 9].includes(kind) && (
               <select
                 aria-label={kind === 9 ? '杜邦期间' : '分析期间'}
                 value={period}
@@ -1294,7 +1455,9 @@ export function Finance({
               {plot ? '仅看明细表' : '显示图表'}
             </button>
           </div>
-          {plot && period >= 0 && peak ? (
+          {plot && kind === 0 && d.options.structure ? (
+            <StructureChart key={d.ticket} d={d} ids={ids} pick={pick} />
+          ) : plot && period >= 0 && peak ? (
             <Chart
               labels={d.periods.map((p) => String(p.from))}
               series={[{ name: feeName, values: values(d, feeIndex) }]}
@@ -1302,6 +1465,7 @@ export function Finance({
             />
           ) : (
             plot &&
+            kind !== 0 &&
             period >= 0 && (
               <Plot
                 d={d}
@@ -1588,11 +1752,17 @@ export function Finance({
                             d.names[i],
                           ) &&
                           !/率|占比|排名|比重/.test(d.headers[j])
-                            ? amount(cell[1], display)
+                            ? amount(
+                                cell[1],
+                                kind === 0 && cell[1] === 0
+                                  ? { ...display, 零值: '数字' }
+                                  : display,
+                              )
                             : undefined
                         return (
                           <td
                             key={j}
+                            data-state={cell[5]}
                             onMouseDown={(e) => {
                               if (e.button === 0) {
                                 e.preventDefault()
@@ -1631,9 +1801,7 @@ export function Finance({
                             onDoubleClick={() => void open(i, j)}
                           >
                             {cell[1] == null && !cell[4]
-                              ? cell[3]
-                                ? '无法计算'
-                                : '未提供'
+                              ? fmt(cell)
                               : pp
                                 ? f(cell[1]!) + ' 个百分点'
                                 : (value?.text ??

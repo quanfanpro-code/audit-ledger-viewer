@@ -25,6 +25,14 @@ pub struct Query {
     #[serde(alias = "dimKeys")]
     pub dim_keys: Vec<String>,
     pub page: String,
+    #[serde(alias = "rawPeriod")]
+    pub raw_period: String,
+    #[serde(alias = "auditItem")]
+    pub audit_item: String,
+    #[serde(alias = "auditStatus")]
+    pub audit_status: String,
+    #[serde(alias = "adjustments")]
+    pub adjustments_raw: Option<Vec<String>>,
     pub from: i64,
     pub to: i64,
     pub start: String,
@@ -92,6 +100,12 @@ pub fn money(x: i64) -> String {
 }
 pub fn numeric(s: &str) -> bool {
     [
+        "余额表借方",
+        "余额表贷方",
+        "序时账借方",
+        "序时账贷方",
+        "借方差额",
+        "贷方差额",
         "科目级次",
         "数量",
         "单价",
@@ -190,7 +204,13 @@ impl Table {
                         .unwrap_or_else(|| json!([field("code"), field("dims")]).to_string()),
                 )
             } else {
-                ("issue", json!(cells).to_string())
+                (
+                    "issue",
+                    self.row_ids
+                        .get(start + i)
+                        .cloned()
+                        .unwrap_or_else(|| json!(cells).to_string()),
+                )
             };
             let mut row = json!({"rowKind":kind,"rowId":id,"cells":cells});
             if let Some(extra) = self.row_meta.get(&id) {
@@ -584,6 +604,32 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             q.to + if q.to % 100 == 12 { 87 } else { 0 }
         ))
     }
+    if !q.raw_period.is_empty() {
+        let field = if q.page == "体检" {
+            "coalesce(raw_period,rawp)"
+        } else {
+            "rawp"
+        };
+        rules.push(format!("{field}={}", quote(&q.raw_period)))
+    }
+    if let Some(adjustments) = &q.adjustments_raw {
+        rules.push(format!(
+            "(p%100<=12 OR rawp IN ({}))",
+            adjustments
+                .iter()
+                .map(|x| quote(x))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if q.page == "体检" {
+        if !q.audit_item.is_empty() {
+            rules.push(format!("item={}", quote(&q.audit_item)))
+        }
+        if !q.audit_status.is_empty() {
+            rules.push(format!("status={}", quote(&q.audit_status)))
+        }
+    }
     let period = rules.join(" AND ");
     ensure!(
         q.from == 0 || q.to == 0 || q.from <= q.to,
@@ -591,13 +637,13 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     );
     if q.page == "体检" {
         let mut t = Table::small(
-            "原始期间|检查项目|结果与差异|科目编码|凭证标识|源表号|行号|来源文件|工作表",
+            "原始期间|检查项目|结果与差异|科目编码|凭证标识|源表号|行号|来源文件|工作表|余额表借方|余额表贷方|序时账借方|序时账贷方|借方差额|贷方差额",
         );
-        t.col_keys = "rawp|item|result|code|voucherKey|src|line|file|sheet"
+        t.col_keys = "rawp|item|result|code|voucherKey|src|line|file|sheet|refDr|refCr|bookDr|bookCr|drDelta|crDelta"
             .split('|')
             .map(String::from)
             .collect();
-        t.rows=sets(c,&format!("SELECT rawp,item,result,code,v,src,line,s.file,s.sheet,evidence,p FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
+        t.rows=sets(c,&format!("SELECT coalesce(raw_period,rawp),item,result,code,v,src,line,s.file,s.sheet,json_patch(coalesce(evidence,'{{}}'),json_object('issueId',issues.rowid,'status',status,'groupKey',group_key,'rowCount',row_count,'rawPeriod',coalesce(raw_period,rawp),'drDelta',dr_delta,'crDelta',cr_delta)),p FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY status IN ('待核实','有差异') DESC,p,item",if period.is_empty(){"1"}else{&period}))?;
         let sources = sets(c, "SELECT id,file,sheet FROM sources")?
             .into_iter()
             .map(|r| (r[0].clone(), r))
@@ -613,7 +659,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
                 "账表发生核对" => ["序时账", "科目余额表"],
                 "科目余额变动" => ["期初加借减贷", "原表期末"],
                 "辅助余额核对" => ["科目余额表", "辅助余额表"],
-                "跨年衔接" => ["上年期末含调整", "本年期初"],
+                "跨年衔接" | "辅助跨年衔接" => ["上年期末含调整", "本年期初"],
                 "辅助分配" => ["主账", "辅助明细"],
                 _ => ["借方", "贷方"],
             };
@@ -668,39 +714,59 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
                 "bookCr",
                 "refDr",
                 "refCr",
+                "drDelta",
+                "crDelta",
+                "delta",
             ] {
                 if let Some(n) = data[k].as_i64() {
                     data[k] = json!(money(n));
                 }
             }
-            t.row_meta.insert(json!(row).to_string(), data);
+            for key in ["refDr", "refCr", "bookDr", "bookCr", "drDelta", "crDelta"] {
+                row.push(if row[1] == "账表发生核对" {
+                    data[key].as_str().unwrap_or_default().into()
+                } else {
+                    String::new()
+                })
+            }
+            let id = format!("体检:{}", data["issueId"]);
+            row.push(id.clone());
+            t.row_meta.insert(id, data);
         }
-        if balance::enabled(c)? && super::audit::journal_only(c)? {
-            t.rows.insert(
-                0,
-                vec![
-                    "".into(),
-                    "余额来源".into(),
-                    format!("{}，未与原余额表核对", balance::SOURCE),
-                    "".into(),
-                    "".into(),
-                    "".into(),
-                    "".into(),
-                    "".into(),
-                    "".into(),
-                ],
+        if period.is_empty() && balance::enabled(c)? && super::audit::journal_only(c)? {
+            let mut row = vec![String::new(); 15];
+            row[1] = "余额来源".into();
+            row[2] = format!("{}，未与原余额表核对", balance::SOURCE);
+            row.push("余额来源".into());
+            t.row_meta.insert(
+                "余额来源".into(),
+                json!({"status":"说明","groupKey":"余额来源","rowCount":0}),
             );
+            t.rows.insert(0, row);
         }
-        t.rows.extend(sets(
-            c,
-            "SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','' FROM pending",
-        )?);
+        if period.is_empty()
+            || (q.audit_item.is_empty() || q.audit_item == "挂起")
+                && (q.audit_status.is_empty() || q.audit_status == "待核实")
+                && q.raw_period.is_empty()
+                && q.from == 0
+                && q.to == 0
+        {
+            for mut r in sets(c,"SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','',rowid FROM pending")?{
+                let id=r.pop().unwrap();
+                r.resize(15,String::new());
+                r.push(format!("挂起:{id}"));
+                t.row_meta.insert(format!("挂起:{id}"),json!({"issueId":format!("挂起:{id}"),"status":"待核实","groupKey":format!("挂起:{id}"),"rowCount":1}));
+                t.rows.push(r);
+            }
+        }
         t.rows.retain(|r| {
-            r.join(" ").contains(&q.search)
+            r[..15].join(" ").contains(&q.search)
                 && r[2].contains(&q.include)
                 && (q.exclude.is_empty() || !r[2].contains(&q.exclude))
         });
         t.sort(q);
+        // 仅以独立编号绑定证据。两张表同一行的六列金额也可能完全相同。
+        t.row_ids = t.rows.iter_mut().map(|r| r.pop().unwrap()).collect();
         return Ok(t);
     }
     if q.page == "余额" || q.page == "辅助余额" {
@@ -841,7 +907,12 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             rules.push(format!("instr({col},{})>0", quote(s)))
         }
     }
-    for term in q.excludes.iter().chain([&q.exclude]).filter(|s| !s.is_empty()) {
+    for term in q
+        .excludes
+        .iter()
+        .chain([&q.exclude])
+        .filter(|s| !s.is_empty())
+    {
         rules.push(format!("instr(memo,{})=0", quote(term)))
     }
     if q.side == "借" {

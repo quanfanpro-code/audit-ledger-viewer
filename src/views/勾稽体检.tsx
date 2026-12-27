@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Props } from '../Stage'
 import { readAll, type Info } from '../Workspace'
 import { call } from '../Import'
-import { Money, exportSheet } from '../components/报表归属'
+import { exportSheet } from '../components/报表归属'
 type Source = {
   label?: string
   file?: string
@@ -19,6 +19,14 @@ type Evidence = string[] & {
   refCr?: string
   from?: number
   to?: number
+  rawPeriod?: string
+  status?: string
+  issueId?: string | number
+  rowCount?: number
+  proof?: boolean[]
+  parent?: string
+  members?: string[][]
+  delta?: string
   cover?: number
   included?: string[]
   adjustments?: string[]
@@ -42,20 +50,130 @@ function sources(first?: Source, all?: Source[]) {
       .join('、') || '未提供'
   )
 }
-const states = ['全部', '有差额', '待核', '未提供', '已相符']
-function state(r: string[]) {
-  const s = r[2]
-  return s === '相符'
-    ? 4
-    : /未提供|缺少分月资料/.test(s)
-      ? 3
-      : /待核|未确定/.test(s)
-        ? 2
-        : /差额|借差|借贷不平|不等于/.test(s)
-          ? 1
-          : 2
+const states = [
+  '全部',
+  '有差异',
+  '待核实',
+  '未执行',
+  '不适用',
+  '已相符',
+  '说明',
+]
+type Group = {
+  item: string
+  status: string
+  pending: number
+  count: number
+  rowCount: number
+}
+type Overview = { groups: Group[]; coverage: string[][]; pending: number }
+const amounts =
+  '余额表借方 余额表贷方 序时账借方 序时账贷方 借方差额 贷方差额'.split(' ')
+function OverviewTable({
+  data,
+  open,
+  estimate,
+}: {
+  data: Overview
+  open: (item: string) => void
+  estimate: boolean
+}) {
+  const groups = new Map<string, Group[]>()
+  for (const g of data.groups)
+    groups.set(g.item, [...(groups.get(g.item) ?? []), g])
+  const years = [...new Set(data.coverage.map((r) => r[0]))]
+  const types = ['序时账', '月表', '累计表', '辅助明细', '辅助余额', '调整期']
+  return (
+    <section className="stage">
+      <div className="bar">
+        <strong>体检总览</strong>待处理 {data.pending} 项（有差异、待核实）
+      </div>
+      <div className="sheet">
+        <table aria-label="资料覆盖">
+          <thead>
+            <tr>
+              <th>年度</th>
+              {types.map((k) => (
+                <th key={k}>{k}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {years.map((y) => {
+              const rows = data.coverage.filter((r) => r[0] === y)
+              const only =
+                rows.some((r) => r[1] === '序时账') &&
+                !rows.some((r) => ['月表', '累计表'].includes(r[1]))
+              return (
+                <tr key={y}>
+                  <td>{y}</td>
+                  {types.map((k) => {
+                    const labels = rows
+                      .filter((r) => r[1] === k)
+                      .map((r) =>
+                        k === '累计表'
+                          ? r[3] +
+                            '–' +
+                            r[2] +
+                            (r[3] === y + '01' && r[2] === y + '12'
+                              ? ' 年度累计'
+                              : '')
+                          : k === '调整期'
+                            ? r[2]
+                            : r[2].replace(y, '').replace(/^-/, ''),
+                      )
+                    return (
+                      <td key={k} style={{ whiteSpace: 'normal' }}>
+                        {only && k === '月表'
+                          ? '纯序时账，账表核对未执行，' +
+                            (estimate
+                              ? '按期初为零推算余额，未与原余额表核对'
+                              : '未启用余额推算')
+                          : [...new Set(labels)].join('、') || '—'}
+                      </td>
+                    )
+                  })}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+        <div className="band">
+          点击检查项目查看明细。累计表按实际覆盖区间核对，缺少月表的月份不作月表核对。
+        </div>
+        <table aria-label="检查结论">
+          <thead>
+            <tr>
+              {['检查项目', '结论', '待处理事项数', '事项数', '涉及行数'].map(
+                (k) => (
+                  <th key={k}>{k}</th>
+                ),
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {[...groups].map(([item, gs]) => (
+              <tr key={item} onClick={() => open(item)}>
+                <td>
+                  <button>{item}</button>
+                </td>
+                <td>{gs.map((g) => g.status + ' ' + g.count).join(' · ')}</td>
+                {(['pending', 'count', 'rowCount'] as const).map((key) => (
+                  <td className="num" key={key}>
+                    {gs.reduce((n, g) => n + g[key], 0)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
 }
 export function Checks(p: Props) {
+  const [overview, summary] = useState<Overview>()
+  const [item, open] = useState('')
   const [rows, set] = useState<Evidence[]>([]),
     [selected, show] = useState<Evidence>(),
     [filter, choose] = useState(0),
@@ -66,8 +184,16 @@ export function Checks(p: Props) {
   useEffect(() => {
     let live = true
     async function load() {
+      if (!item) {
+        const data = await call<Overview>('auditOverview')
+        if (live) summary(data)
+        return
+      }
       const tabId = p.tabId
-      const info = await call<Info>('query', { tabId, q: { page: '体检' } }),
+      const info = await call<Info>('query', {
+          tabId,
+          q: { page: '体检', auditItem: item },
+        }),
         list = await readAll(tabId, info)
       if (!live) return
       set(list)
@@ -76,34 +202,67 @@ export function Checks(p: Props) {
     return () => {
       live = false
     }
-  }, [p.visible, p.revision])
+  }, [p.visible, p.revision, item])
   useEffect(() => {
     if (selected) dialog.current?.showModal()
   }, [selected])
+  if (!item)
+    return overview ? (
+      <OverviewTable data={overview} estimate={!!p.estimate} open={open} />
+    ) : (
+      <div className="band">{msg || '正在读取体检总览…'}</div>
+    )
+  const flow = item === '账表发生核对'
+  const headers = [
+    '核对项目',
+    '期间',
+    '科目编码',
+    ...(flow ? amounts : ['账簿金额', '对照金额', '差额']),
+    '状态',
+    '结果与依据',
+    '涉及行数',
+    '编号',
+    '来源',
+  ]
+  const numeric = (j: number) => j >= 3 && j < (flow ? 9 : 6)
+  const cols = (r: Evidence) => [
+    r[1],
+    r.from && r.to && r.from !== r.to ? r.from + '–' + r.to : r[0],
+    r[3],
+    ...(flow
+      ? r.slice(9, 15)
+      : [r.bookAmount ?? '', r.refAmount ?? '', r.delta ?? '']),
+    r.status ?? '',
+    r[2],
+    String(r.rowCount ?? ''),
+    String(r.issueId ?? ''),
+    r.bookSource
+      ? sources(r.bookSource, r.bookSources) +
+        ' / ' +
+        sources(r.refSource, r.refSources)
+      : r.slice(7, 9).join(' '),
+  ]
   const list = rows.filter(
-    (r) => (!filter || filter === state(r)) && r.join(' ').includes(query),
+    (r) =>
+      (!filter || r.status === states[filter]) &&
+      (!query || cols(r).join(' ').includes(query)),
   )
-  const cols = (r: Evidence) => {
-    return [
-      r[1],
-      r.from && r.to && r.from !== r.to ? r.from + '–' + r.to : r[0],
-      r[3],
-      r.bookAmount ?? '',
-      r.refAmount ?? '',
-      state(r) === 4 ? '0' : r[2],
-      states[state(r)],
-      r.bookSource
-        ? sources(r.bookSource, r.bookSources) +
-          ' / ' +
-          sources(r.refSource, r.refSources)
-        : r.slice(7).join(' '),
-    ]
-  }
-  const headers =
-    '核对项目 期间 科目编码 账簿金额 对照金额 差额与依据 状态 来源'.split(' ')
   return (
     <section className="stage">
       <div className="bar">
+        <button
+          onClick={() => {
+            open('')
+            set([])
+            choose(0)
+            find('')
+            skip(0)
+            say('')
+          }}
+        >
+          返回总览
+        </button>
+        <strong>{item}</strong>
         {states.map((s, i) => (
           <button
             aria-pressed={filter === i}
@@ -132,7 +291,7 @@ export function Checks(p: Props) {
               headers,
               rows: list.map(cols),
               colMeta: headers.map((_, j) => ({
-                role: [3, 4].includes(j) ? 'amount' : 'text',
+                role: numeric(j) ? 'amount' : 'text',
               })),
             })
               .then(say)
@@ -143,7 +302,7 @@ export function Checks(p: Props) {
         </button>
       </div>
       <div className="band">
-        借贷平衡按借方与贷方并列，账表发生按借方列示，双击查看两方及贷方发生。
+        双击查看依据和原账。账表发生差额＝余额表－序时账，跨年差额＝本年期初－上年期末。
         {msg}
       </div>
       <div className="sheet">
@@ -168,17 +327,18 @@ export function Checks(p: Props) {
                 {cols(r).map((s, j) => (
                   <td
                     key={j}
-                    data-diff={j === 5 && state(r) === 1 ? '' : undefined}
+                    data-diff={
+                      j === 5 && r.status === '有差异' ? '' : undefined
+                    }
                     title={s}
                     className={
-                      j === 3 || j === 4
-                        ? 'num'
-                        : state(r) === 1 && j >= 5
-                          ? 'bad'
-                          : ''
+                      (numeric(j) ? 'num ' : '') +
+                      (r.status === '有差异' && j === (flow ? 9 : 6)
+                        ? 'bad'
+                        : '')
                     }
                   >
-                    {j === 3 || j === 4 ? s ? <Money v={s} /> : '未提供' : s}
+                    {s}
                   </td>
                 ))}
               </tr>
@@ -246,6 +406,37 @@ export function Checks(p: Props) {
             })}
           </div>
           <p>{selected[2]}</p>
+          {selected.proof && (
+            <p>
+              独立上级 {selected.parent}　
+              {[
+                '期间完整',
+                '借贷各自归零',
+                '无其他未决差异',
+                '上级四项相符',
+                '结转明确',
+                '余额独立证实',
+              ]
+                .map(
+                  (k, i) => k + ' ' + (selected.proof![i] ? '通过' : '未通过'),
+                )
+                .join(' · ')}
+            </p>
+          )}
+          {!!selected.members?.length && (
+            <details>
+              <summary>涉及分录 {selected.members.length} 行</summary>
+              {selected.members.map((m) => (
+                <p key={m[0]}>
+                  {m[3]} · 分录 {m[0]}{' '}
+                  <button onClick={() => p.source(String(m[1]), String(m[2]))}>
+                    来源 {m[1]} 第 {m[2]} 行
+                  </button>
+                </p>
+              ))}
+            </details>
+          )}
+
           <div className="bar">
             {+selected[5] > 0 && (
               <button
@@ -259,14 +450,23 @@ export function Checks(p: Props) {
             )}
             <button
               onClick={() => {
-                const n = Number(selected[0])
+                const interval =
+                  selected.from !== selected.to ||
+                  (flow &&
+                    selected.to &&
+                    selected.rawPeriod === String(selected.to) &&
+                    selected.to % 100 <= 12)
                 show(undefined)
                 p.drill({
                   voucher: selected[4],
                   code: selected[3],
-                  ...(n
-                    ? { from: selected.from ?? n, to: selected.to ?? n }
-                    : {}),
+                  ...(interval
+                    ? {
+                        from: selected.from,
+                        to: selected.to,
+                        adjustments: selected.adjustments,
+                      }
+                    : { from: 0, to: 0, rawPeriod: selected.rawPeriod }),
                 })
               }}
             >

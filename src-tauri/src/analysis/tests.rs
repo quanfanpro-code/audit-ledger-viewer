@@ -148,10 +148,11 @@ fn 结构比缺一列不影响另一列() {
         for (k, n) in [("固定资产", x), ("非流动资产合计", y), ("资产合计", z)] {
             f.ids.insert(k.into(), g.input(k, &n.to_string()));
             f.bases.insert(k.into(), "资产合计".into());
+            f.order.push(k.into());
         }
         fs.push(f)
     }
-    let a = json!({"from":202501,"to":202501,"bases":["非流动资产合计","资产合计"]});
+    let a = json!({"from":202501,"to":202501,"structureBase":"非流动资产合计"});
     let ps = periods(
         &a,
         &Set::from([202401, 202501]),
@@ -166,10 +167,76 @@ fn 结构比缺一列不影响另一列() {
         let row = &t.rows[t.names.iter().position(|n| n == "固定资产").unwrap()];
         let v = |j: usize| g.0[row[j]].value;
         assert_eq!(v(1), if missing { None } else { Some(0.2) });
-        assert_eq!(v(2), Some(0.08));
-        assert_eq!(v(6), Some(0.2));
-        assert_eq!(v(8), Some(0.08));
-        assert_eq!(v(9), Some(0.));
-        assert!(!g.0[row[9]].percent)
+        assert_eq!(v(5), Some(0.2));
+        assert_eq!(v(6), if missing { None } else { Some(0.) });
+        let b = json!({"structureBase":"资产合计"});
+        let t = sheets::project(&mut g, &fs, &ps, 0, &b).unwrap();
+        let row = &t.rows[t.names.iter().position(|n| n == "固定资产").unwrap()];
+        assert_eq!(g.0[row[1]].value, Some(0.08));
+        assert_eq!(g.0[row[5]].value, Some(0.08));
+        assert_eq!(g.0[row[6]].value, Some(0.));
+        assert!(!g.0[row[6]].percent);
     }
+}
+
+#[test]
+fn 七版_五态值及负分母() {
+    let mut g = Graph::default();
+    let na = g.blank("不可比", State::不适用, "不同制度");
+    let idle = g.blank("空行", State::无业务, "没有余额与发生额");
+    let missing = g.input("缺少期初", "");
+    let zero = g.input("红冲", "0");
+    let a = g.input("本期", "20");
+    let b = g.input("上期", "-100");
+    let signed = g.op("占比", "ratio", &[a, b]);
+    assert_eq!(g.0[signed].value, Some(-0.2));
+    assert!(g.0[signed].reason.contains("负"));
+    let rate = g.op("同比", "rate", &[a, b]);
+    assert_eq!(g.0[rate].value, Some(1.2));
+    for (x, y, expect) in [
+        (zero, a, State::有效数值),
+        (idle, a, State::无业务),
+        (missing, a, State::缺依据),
+        (a, zero, State::无法计算),
+        (na, a, State::不适用),
+    ] {
+        let id = g.op("占比", "ratio", &[x, y]);
+        assert_eq!(g.0[id].state, expect);
+    }
+}
+#[test]
+fn 七版_跨制度不可比与主分母不逐期回退() {
+    let mut g = Graph::default();
+    g.blank("不适用", State::不适用, "");
+    let mut fs = vec![];
+    for (v, n) in [
+        ("银行·旧准则", "100"),
+        ("银行·新准则", ""),
+        ("银行·新准则", "200"),
+    ] {
+        let mut f = Frame {
+            version: v.into(),
+            ..Default::default()
+        };
+        for (k, x) in [
+            ("利息净收入", n),
+            ("手续费及佣金收入", "20"),
+            ("利息收入", "300"),
+        ] {
+            f.ids.insert(k.into(), g.input(k, x));
+            f.bases.insert(k.into(), "营业收入".into());
+            f.order.push(k.into());
+        }
+        fs.push(f)
+    }
+    let a = json!({"from":202601,"to":202601,"structureCategory":"损益结构"});
+    let ms = Set::from([202401, 202501, 202601]);
+    let ps = periods(&a, &ms, &ms).unwrap();
+    let t = sheets::project(&mut g, &fs, &ps, 0, &a).unwrap();
+    let r = &t.rows[1];
+    assert_eq!(g.0[r[1]].value, Some(0.2));
+    assert_eq!(g.0[r[5]].state, State::缺依据);
+    assert_eq!(g.0[r[6]].state, State::不适用);
+    assert_eq!(g.0[r[10]].value, Some(0.1));
+    assert_eq!(g.0[r[11]].state, State::缺依据);
 }

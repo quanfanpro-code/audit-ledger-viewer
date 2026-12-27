@@ -11,7 +11,8 @@ fn sample() -> Connection {
             ("1405", "库存商品", 1200000, 0, 0),
             ("1601", "固定资产", 800000, 0, 0),
             ("1701", "无形资产", 3200000, 0, 0),
-            ("4001", "实收资本", -10600000, 0, 0),
+            ("2202", "应付账款", -1000000, 0, 0),
+            ("4001", "实收资本", -9600000, 0, 0),
             ("6001", "主营业务收入", 0, 0, 1000000),
             ("6401", "主营业务成本", 0, 600000, 0),
             ("660201", "管理费用—工资", 0, 800000, 0),
@@ -42,7 +43,7 @@ fn sample() -> Connection {
 #[test]
 fn 分析_跨年对照结构与公式实测() {
     let mut c = sample();
-    let mut a = json!({"from":202501,"to":202501,"kind":0,"batch":true,"bases":["流动资产合计","资产合计","非流动资产合计"],"align":[{"year":2023,"code":"660206","name":"业务招待费"},{"year":2023,"code":"660207","name":"业务招待费"}]});
+    let mut a = json!({"from":202501,"to":202501,"kind":0,"batch":true,"structureCategory":"资产结构","structureBase":"流动资产合计","align":[{"year":2023,"code":"660206","name":"业务招待费"},{"year":2023,"code":"660207","name":"业务招待费"}]});
     let suite = Suite::build(&mut c, &a).unwrap();
     assert_eq!(suite.sheets.len(), 10);
     let firms = &suite.sheets[7];
@@ -56,9 +57,20 @@ fn 分析_跨年对照结构与公式实测() {
             .unwrap()
     };
     assert_eq!(get("存货", 1), 0.2);
-    assert_eq!(get("存货", 2), 0.12);
-    assert_eq!(get("固定资产", 3), 0.2);
-    assert_eq!(get("固定资产", 2), 0.08);
+    for (key, den, expected) in [
+        ("存货", "资产合计", 0.12),
+        ("固定资产", "非流动资产合计", 0.2),
+        ("固定资产", "资产合计", 0.08),
+    ] {
+        let other = Suite::build(
+            &mut c,
+            &json!({"from":202501,"to":202501,"kind":0,"structureBase":den}),
+        )
+        .unwrap();
+        let t = &other.sheets[0];
+        let i = t.names.iter().position(|n| n == key).unwrap();
+        assert_eq!(other.graph.0[t.rows[i][1]].value, Some(expected));
+    }
     let fees = &suite.sheets[2];
     let i = fees
         .names
@@ -72,15 +84,84 @@ fn 分析_跨年对照结构与公式实测() {
     let dir = path("验收");
     fs::create_dir(&dir).unwrap();
     println!("阶段三目录 {}", dir.display());
-    let data = excel::render(&suite.graph, &suite.sheets, &json!({}), |_| Ok(())).unwrap();
+    a["exportScope"] = json!("整表");
+    let suite = Suite::build(&mut c, &a).unwrap();
+    // 直接留存取数引擎的值，独立于 XLSX 写入及公式缓存。
+    let truth = suite
+        .sheets
+        .iter()
+        .map(|t| {
+            let values = t
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&id| {
+                            let n = &suite.graph.0[id];
+                            if n.value.is_none() && json!(n.state) == "缺依据" {
+                                json!("缺依据")
+                            } else {
+                                json!(n.value)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            json!({"title":t.title,"names":t.names,"headers":t.headers,"values":values})
+        })
+        .collect::<Vec<_>>();
+    fs::write(dir.join("十类.json"), serde_json::to_vec(&truth).unwrap()).unwrap();
+    let data = excel::render(&suite.graph, &suite.sheets, &a, |_| Ok(())).unwrap();
     fs::write(dir.join("十类.xlsx"), data).unwrap();
     let out = read(&dir.join("十类.xlsx")).unwrap();
-    assert_eq!(out.len(), 11);
-    assert_eq!(out[1].rows[4][1], "400000");
-    assert_eq!(out[1].rows[5][1], "0.4");
+    assert_eq!(out.len(), 15);
+    assert_eq!(out[5].rows[4][1], "400000");
+    assert_eq!(out[5].rows[5][1], "0.4");
+    for (key, scope) in [
+        ("结构整表", "整表"),
+        ("结构选区", "选区"),
+        ("结构搜索", "搜索筛选"),
+    ] {
+        let t = &suite.sheets[0];
+        let mut args = json!({"exportScope":scope});
+        if scope != "整表" {
+            args["rowsSelected"] = json!(t
+                .names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| matches!(n.as_str(), "存货" | "流动资产合计"))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>());
+        }
+        let bytes = excel::render(&suite.graph, &suite.sheets[..1], &args, |_| Ok(())).unwrap();
+        fs::write(dir.join(format!("{key}.xlsx")), bytes).unwrap();
+    }
+    let mut mixed = fresh();
+    save(&mut mixed,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,1002,银行存款,0,110,30,80\n202601,6001,主营业务收入,0,0,100,-100\n202601,660301,财务费用—利息收入,0,0,10,-10\n202601,660302,财务费用—利息费用,0,30,0,30")]);
+    db::put(&mixed, "制度:2026", "一般企业·2026列报").unwrap();
+    let args = json!({"from":202601,"to":202601,"kind":0,"structureCategory":"损益结构","exportScope":"整表"});
+    let s = Suite::build(&mut mixed, &args).unwrap();
+    let data = excel::render(&s.graph, &s.sheets, &args, |_| Ok(())).unwrap();
+    fs::write(dir.join("混合列报.xlsx"), data).unwrap();
+    let mut edge = fresh();
+    save(&mut edge,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202401,1002,银行存款,-200,0,0,-200\n202401,1405,库存商品,100,0,0,100\n202501,1002,银行存款,-100,0,0,-100\n202501,1405,库存商品,100,0,0,100\n202601,1002,银行存款,1234567890123.4567,0,0,1234567890123.4567\n202601,1405,库存商品,100,0,0,100")]);
+    let args = json!({"from":202601,"to":202601,"kind":0,"exportScope":"整表"});
+    let s = Suite::build(&mut edge, &args).unwrap();
+    fs::write(
+        dir.join("边界.xlsx"),
+        excel::render(&s.graph, &s.sheets, &args, |_| Ok(())).unwrap(),
+    )
+    .unwrap();
+    save(&mut edge, vec![journal(202301, 100)]);
+    let s = Suite::build(&mut edge, &args).unwrap();
+    fs::write(
+        dir.join("缺依据.xlsx"),
+        excel::render(&s.graph, &s.sheets, &args, |_| Ok(())).unwrap(),
+    )
+    .unwrap();
     a["kind"] = json!(2);
     a["batch"] = json!(false);
-    a["bases"] = json!([]);
+    a["expenseBases"] = json!([]);
     let suite = Suite::build(&mut c, &a).unwrap();
     let s = &suite.sheets[0];
     let idx = s
@@ -88,7 +169,10 @@ fn 分析_跨年对照结构与公式实测() {
         .iter()
         .position(|k| k.contains("业务招待费"))
         .unwrap();
-    for (key, p) in [("局部", json!({"rowsSelected":[idx]})), ("整表", json!({}))] {
+    for (key, p) in [
+        ("局部", json!({"exportScope":"选区","rowsSelected":[idx]})),
+        ("整表", json!({})),
+    ] {
         let bytes = excel::render(&suite.graph, &suite.sheets, &p, |_| Ok(())).unwrap();
         fs::write(dir.join(format!("{key}.xlsx")), bytes).unwrap()
     }
@@ -323,7 +407,8 @@ fn 十年真实入库逐月季度及缺月() {
         let n = if quarter { 40 } else { 120 };
         assert_eq!(s.periods.len(), n);
         let t = &s.sheets[0];
-        let id = t.rows[0][t.columns.iter().position(|&j| j == n - 1).unwrap()];
+        let revenue = t.names.iter().position(|x| x == "营业收入").unwrap();
+        let id = t.rows[revenue][t.columns.iter().position(|&j| j == n - 1).unwrap()];
         assert_eq!(s.graph.0[id].value, Some(if quarter { 333. } else { 112. }));
         let bytes = excel::render(&s.graph, &s.sheets, &json!({}), |_| Ok(())).unwrap();
         let file = path("xlsx");

@@ -21,8 +21,18 @@ pub fn calc(op: &str, v: &[f64]) -> Option<f64> {
     };
     n.is_finite().then_some(n)
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+pub enum State {
+    有效数值,
+    无业务,
+    缺依据,
+    无法计算,
+    #[default]
+    不适用,
+}
 #[derive(Default, Clone)]
 pub struct Node {
+    pub state: State,
     pub name: String,
     pub value: Option<f64>,
     pub raw: String,
@@ -41,15 +51,28 @@ impl Graph {
         self.0.push(node);
         id
     }
+    pub fn blank(&mut self, name: &str, state: State, reason: &str) -> Id {
+        self.push(Node {
+            name: name.into(),
+            state,
+            reason: reason.into(),
+            ..Default::default()
+        })
+    }
     pub fn input(&mut self, name: &str, x: &str) -> Id {
         let value = x.parse::<f64>().ok();
         self.push(Node {
             name: name.into(),
+            state: if value.is_some() {
+                State::有效数值
+            } else {
+                State::缺依据
+            },
             raw: x.into(),
             value,
             unsafe_num: value.is_some() && crate::exporter::long(x),
             reason: if value.is_none() {
-                "缺少取数或不适用".into()
+                "缺少取数依据".into()
             } else {
                 String::new()
             },
@@ -65,14 +88,27 @@ impl Graph {
             return self.op(name, op, &partial);
         }
         if deps.is_empty() || op == "rank" && deps.len() < 2 {
-            return 0;
+            return self.blank(name, State::不适用, "没有适用的比较对象");
         }
         let nums = deps
             .iter()
             .map(|&i| self.0[i].value)
             .collect::<Option<Vec<_>>>();
         let value = nums.as_ref().and_then(|v| calc(op, v));
-        let reason = if value.is_some() {
+        let state = if value.is_some() {
+            State::有效数值
+        } else {
+            [State::缺依据, State::不适用, State::无法计算, State::无业务]
+                .into_iter()
+                .find(|s| deps.iter().any(|&i| self.0[i].state == *s))
+                .unwrap_or(State::无法计算)
+        };
+        let reason = if value.is_some()
+            && matches!(op, "ratio" | "turn")
+            && self.0[deps[1]].value.is_some_and(|n| n < 0.)
+        {
+            "分母为负，按实际符号计算"
+        } else if value.is_some() {
             ""
         } else if op == "cagr" {
             "首末值非正、缺数或年数无效"
@@ -96,7 +132,16 @@ impl Graph {
             percent: matches!(op, "rate" | "cagr")
                 || name.ends_with('率') && !name.ends_with("周转率")
                 || op != "pp" && name.starts_with("占"),
-            reason: reason.into(),
+            state,
+            reason: if let Some(n) = deps
+                .iter()
+                .map(|&i| &self.0[i])
+                .find(|n| n.value.is_none() && n.state == state)
+            {
+                format!("{}：{}", n.name, n.reason)
+            } else {
+                reason.into()
+            },
             unsafe_num: deps.iter().any(|&i| self.0[i].unsafe_num),
             ..Default::default()
         })

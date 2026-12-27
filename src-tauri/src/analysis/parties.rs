@@ -14,7 +14,8 @@ fn identity(y: i64, d: &str) -> Option<Value> {
             continue;
         }
         let (code, name) = obj
-            .split_once([' ', '|', '_', '-'])
+            .split_once(' ')
+            .or_else(|| obj.split_once(['|', '_', '-']))
             .filter(|(s, _)| s.is_ascii() && !s.is_empty())
             .unwrap_or(("", obj));
         if result.is_some() {

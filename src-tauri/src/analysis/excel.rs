@@ -68,8 +68,12 @@ pub fn render(
     base.set_formula_result_default("")
         .set_name("计算基准")?
         .set_column_width(0, 54)?
-        .set_column_width(1, 24)?;
-    base.write_row(0, 0, ["来源 / 冻结的原口径", "基准值"])?;
+        .set_column_width(1, 32)?
+        .set_column_width(2, 24)?;
+    base.write_row(0, 0, ["来源 / 冻结的原口径", "主分母 / 状态", "基准值"])?;
+    let value_col = 2;
+    let partial = matches!(a["exportScope"].as_str(), Some("选区" | "搜索筛选"));
+    let mut shared = Map::new();
     let mut line = 1;
     let mut count = 0;
     let head = Format::new()
@@ -78,10 +82,48 @@ pub fn render(
         .set_background_color(0x20476b)
         .set_text_wrap();
     for t in sheets {
+        if !t.base.is_empty() {
+            let current = a["structureCategory"] == t.title
+                || (strv(&a["structureCategory"]).is_empty() && t.title == "资产结构");
+            base.write_string(
+                line,
+                0,
+                format!(
+                    "{} · {} · {}",
+                    t.title,
+                    if current {
+                        "当前选择"
+                    } else {
+                        "默认口径"
+                    },
+                    a["exportScope"].as_str().unwrap_or("整表")
+                ),
+            )?;
+            base.write_string(line, 1, &t.base)?;
+            line += 1;
+            if !partial {
+                for (i, row) in t.rows.iter().enumerate() {
+                    for (j, &id) in row.iter().enumerate() {
+                        if id != 0 && (j == 0 || t.columns[j - 1] != t.columns[j]) {
+                            shared.entry(id).or_insert_with(|| {
+                                format!("'{}'!{}{}", t.title, col(j as u16 + 1), i + 3)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for t in sheets {
         let rows = selected(&a["rowsSelected"], t.rows.len())?;
         let cols = selected(&a["colsSelected"], t.headers.len())?;
         ensure!(cols.len() < 16384, "超过 Excel 列数限制");
-        let partial = rows.len() != t.rows.len() || cols.len() != t.headers.len();
+        ensure!(
+            partial
+                || rows.iter().copied().eq(0..t.rows.len())
+                    && cols.iter().copied().eq(0..t.headers.len()),
+            "局部导出须指定选区或搜索筛选"
+        );
         for (part, chunk) in rows
             .chunks(crate::exporter::CAP)
             .chain(rows.is_empty().then_some(&[][..]))
@@ -133,7 +175,11 @@ pub fn render(
                 s.set_column_width(x, if h.chars().count() > 14 { 27 } else { 19 })?
                     .write_string_with_format(1, x, h, &head)?;
             }
-            let mut refs = Map::new();
+            let mut refs = if !t.base.is_empty() {
+                shared.clone()
+            } else {
+                Map::new()
+            };
             for (y, &i) in chunk.iter().enumerate() {
                 for (x, &j) in cols.iter().enumerate() {
                     let id = t.rows[i][j];
@@ -152,7 +198,7 @@ pub fn render(
                             .or_insert_with(|| {
                                 queue.push((d, line));
                                 line += 1;
-                                format!("'计算基准'!B{line}")
+                                format!("'计算基准'!{}{line}", col(value_col))
                             })
                             .clone()
                     })
@@ -177,6 +223,23 @@ pub fn render(
                         continue;
                     }
                     let n = &g.0[id];
+                    if n.state == State::缺依据 && !t.columns.is_empty() {
+                        s.write_string(y, x as u16 + 1, "缺依据")?;
+                        continue;
+                    }
+                    if let Some(link) = refs
+                        .get(&id)
+                        .filter(|r| !r.starts_with(&format!("'{name}'!")))
+                    {
+                        if n.value.is_some() && !n.unsafe_num {
+                            let linked = Node {
+                                op: "sum".into(),
+                                ..n.clone()
+                            };
+                            write(s, y, x as u16 + 1, &linked, Some(vec![link.clone()]))?;
+                            continue;
+                        }
+                    }
                     let mut deps = args(n, &mut refs, &mut queue);
                     // 局部占比不反推全表分母，比较数取导出时的原值。
                     if partial
@@ -295,7 +358,10 @@ pub fn render(
                 let n = &g.0[d];
                 base.write_string(y, 0, format!("{name} · {}", n.name))?;
                 let links = (!partial).then(|| args(n, &mut refs, &mut queue));
-                write(&mut base, y, 1, n, links)?;
+                if !n.reason.is_empty() {
+                    base.write_string(y, 1, &n.reason)?;
+                }
+                write(&mut base, y, value_col, n, links)?;
             }
         }
     }
@@ -606,7 +672,7 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
                     ids.entry(k.clone()).or_insert_with(|| g.input(k, strv(v)));
                 }
             }
-            let mut r = json!({"catalog":info["catalog"],"accounts":info["accounts"],"settings":info["settings"]});
+            let mut r = json!({"presentationParts":info["presentationParts"],"catalog":info["catalog"],"accounts":info["accounts"],"settings":info["settings"]});
             if a["metadata"].is_null() && a["forms"].is_object() {
                 r["settings"] = json!({"forms":a["forms"]})
             }

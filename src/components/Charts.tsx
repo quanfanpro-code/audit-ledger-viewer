@@ -143,10 +143,12 @@ export function Chart({
 export function Ranking({
   rows,
   pct,
+  points,
   open,
   title,
 }: {
-  rows: { label: string; v: number }[]
+  rows: { label: string; v: number; series?: number; period?: string }[]
+  points?: boolean
   pct?: boolean
   open: (i: number) => void
   title: string
@@ -154,10 +156,11 @@ export function Ranking({
   const max = scale(rows.map((x) => x.v)),
     signed = rows.some((x) => x.v < 0),
     zero = signed ? 595 : 285
-  const step = 174 / Math.max(1, rows.length)
+  const height = Math.max(222, rows.length * 23 + 48)
+  const step = (height - 48) / Math.max(1, rows.length)
   return (
-    <div className="chart">
-      <svg viewBox="0 0 1080 222" aria-label={title}>
+    <div className="chart" style={{ overflowY: 'auto', maxHeight: '33vh' }}>
+      <svg viewBox={'0 0 1080 ' + height} style={{ height }} aria-label={title}>
         <text x="16" y="18">
           {title}
         </text>
@@ -165,11 +168,11 @@ export function Ranking({
           x1={zero}
           x2={zero}
           y1="29"
-          y2="212"
+          y2={height - 10}
           stroke="var(--muted)"
           className="zero"
         />
-        {rows.map(({ label, v }, i) => {
+        {rows.map(({ label, v, series, period }, i) => {
           const w = (Math.abs(v) / max) * (signed ? 310 : 620)
           return (
             <g
@@ -177,16 +180,29 @@ export function Ranking({
               transform={'translate(0 ' + (32 + step * (i + 0.5)) + ')'}
               onClick={() => open(i)}
             >
-              <title>{label}</title>
+              <title>
+                {label} {period}
+              </title>
+              {period && (
+                <circle cx="8" cy="0" r="4" fill={colors[series ?? 0]} />
+              )}
               <text x="16" y="4">
-                {label.slice(0, 19)}
+                {period
+                  ? label.slice(0, 10) + ' · ' + period
+                  : label.slice(0, 19)}
               </text>
               <rect
                 x={v < 0 ? zero - w : zero}
                 y={-Math.min(10, step * 0.34)}
                 width={w}
                 height={Math.min(20, step * 0.68)}
-                fill={v < 0 ? 'var(--danger)' : 'var(--accent)'}
+                fill={
+                  series != null
+                    ? colors[series]
+                    : v < 0
+                      ? 'var(--danger)'
+                      : 'var(--accent)'
+                }
                 rx="2"
               />
               <text
@@ -195,7 +211,7 @@ export function Ranking({
                 y="4"
                 textAnchor="end"
               >
-                {pct ? percent(v) : number(v)}
+                {pct ? percent(v) : number(v) + (points ? ' 个百分点' : '')}
               </text>
             </g>
           )
@@ -210,6 +226,7 @@ export function Ranking({
   )
 }
 export type Node = {
+  state: '有效数值' | '无业务' | '缺依据' | '无法计算' | '不适用'
   name: string
   value: V
   id: number
@@ -233,7 +250,9 @@ export function Dupont({
       h = leaf ? 66 : 48
     const v =
       n.value == null
-        ? '无法计算'
+        ? n.state === '不适用'
+          ? '—'
+          : n.state
         : leaf
           ? amount(n.value, p).text
           : id < 2

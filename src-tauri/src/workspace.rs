@@ -301,7 +301,17 @@ impl Session {
             "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
-            "tags" => crate::closing::edit(c, &a),
+            "auditOverview" => audit::overview(c),
+            "tags" => {
+                let tx = c.transaction()?;
+                let result = crate::closing::edit(&tx, &a)?;
+                audit::refresh_where(
+                    &tx,
+                    &format!("p/100=(SELECT p/100 FROM entries WHERE id={id})"),
+                )?;
+                tx.commit()?;
+                Ok(result)
+            }
             "pairGroups" => crate::counterpart::jobs::groups(c, &a),
             "pairs" => crate::counterpart::jobs::list(c, &a),
             "manual" => crate::counterpart::jobs::manual(c, &a),
@@ -345,6 +355,7 @@ impl Session {
                         a["rule"].as_str().unwrap_or(""),
                     )?;
                     importer::dimensions(&tx, "entries")?;
+                    audit::refresh_where(&tx, &format!("code={}", query::quote(key)))?;
                 }
                 tx.commit()?;
                 self.summary()
@@ -681,7 +692,15 @@ fn save_snapshot(
                 a["ticket"].as_u64() == Some(s.tabs[0].finance_id),
                 "请刷新分析"
             );
+            ensure!(
+                matches!(
+                    a["exportScope"].as_str(),
+                    Some("整表" | "选区" | "搜索筛选")
+                ),
+                "请明确导出范围"
+            );
             if a["batch"] == true {
+                ensure!(a["exportScope"] == "整表", "合并导出须使用整表");
                 let mut c = Connection::open_with_flags(
                     &s.path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -97,7 +97,7 @@ fn 复核_正常十二期被替换不得沿用覆盖不明的月末余额() {
     save(&mut c, vec![journal(202612, 80)]);
     assert_eq!(
         scalar(&c, "SELECT count(*) FROM entries WHERE k='B' AND cover=-1"),
-        2
+        4
     );
     assert_eq!(query(&c, &q("余额")).unwrap().rows[0][9], "");
 }
@@ -243,7 +243,7 @@ fn 复核_拒绝未来版本时文件保持原样() {
         .unwrap()
         .execute_batch(
             "CREATE TABLE schema_version(id INTEGER PRIMARY KEY,version INTEGER);
-         INSERT INTO schema_version VALUES(1,7);",
+         INSERT INTO schema_version VALUES(1,8);",
         )
         .unwrap();
     let original = fs::read(&p).unwrap();
@@ -766,11 +766,16 @@ fn 防静默_账表同一月份不应多拿另一月的净额() {
 fn 防静默_跨年科目同码变项不得合并为分母() {
     let mut c = fresh();
     save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202512,1002,银行存款,0,100,0,100\n202512,6001,主营业务收入,0,0,100,-100\n202601,1002,银行存款,100,0,20,80\n202601,6001,管理费用,0,20,0,20\n202601,4104,利润分配,-100,0,0,-100")]);
-    let s=crate::analysis::Suite::build(&mut c,&json!({"from":202512,"to":202601,"mode":"自定义期间","ranges":[[202512,202601]],"bases":["科目:6001"],"kind":0})).unwrap();
+    let s=crate::analysis::Suite::build(&mut c,&json!({"from":202512,"to":202601,"mode":"自定义期间","ranges":[[202512,202601]],"expenseBases":["科目:6001"],"kind":2})).unwrap();
     let t = &s.sheets[0];
     let i = t.names.iter().position(|x| x == "营业收入").unwrap();
     assert_eq!(s.graph.0[t.rows[i][1]].value, None);
     assert!(s.options["notices"].to_string().contains("6001"));
+    assert!(crate::analysis::Suite::build(
+        &mut c,
+        &json!({"from":202601,"to":202601,"kind":0,"structureBase":"科目:6001"})
+    )
+    .is_err());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn sets(c: &Connection, sql: &str) -> Result<Vec<Vec<String>>> {
     let mut st = c.prepare(sql)?;
@@ -134,25 +135,21 @@ pub fn journal_only(c: &Connection) -> Result<bool> {
 }
 
 // 试算与正式体检共用一套检查，缺资料不能判为相符。
-pub fn run(c: &Connection, trial: bool, p: i64) -> Result<()> {
-    let (rows, out) = if trial {
-        ("stage", "trial")
-    } else {
-        ("entries", "issues")
-    };
-    if !trial {
-        c.execute("DELETE FROM issues WHERE p=? AND item!='状态排除'", [p])?;
-    }
+fn run(c: &Connection, p: i64) -> Result<()> {
+    c.execute(
+        "DELETE FROM issues WHERE p=? AND item NOT IN ('状态排除','升级核验')",
+        [p],
+    )?;
     if p % 100 == 99 {
-        for key in sets(c, &format!("SELECT DISTINCT rawp FROM {rows} WHERE p={p}"))? {
-            run_period(c, trial, p, &key[0], rows, out)?;
+        for key in sets(c, &format!("SELECT DISTINCT rawp FROM entries WHERE p={p}"))? {
+            run_period(c, p, &key[0])?;
         }
         return Ok(());
     }
-    run_period(c, trial, p, &p.to_string(), rows, out)
+    run_period(c, p, &p.to_string())
 }
-
-fn run_period(c: &Connection, trial: bool, p: i64, key: &str, rows: &str, out: &str) -> Result<()> {
+fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
+    let rows = "entries";
     let mut sql = String::new();
     let key = super::query::quote(key);
     let rows = if p % 100 == 99 {
@@ -160,24 +157,25 @@ fn run_period(c: &Connection, trial: bool, p: i64, key: &str, rows: &str, out: &
     } else {
         rows.to_owned()
     };
-    let mut add = |select: &str| {
+    let mut add = |state: &str, select: &str| {
         let select = select
             .replace('#', &p.to_string())
             .replace('@', &rows)
             .replace("KEY_LITERAL", &key);
         sql.push_str(&format!(
-            "INSERT INTO {out}(p,item,result,code,v,src,line,evidence,rawp) SELECT *,{key} FROM ({select});\n"
+            "INSERT INTO issues(p,item,result,code,v,src,line,evidence,rawp,raw_period,status,group_key,row_count) SELECT *,{key},{key},{state},json_array(item,CASE WHEN item!='多维辅助' THEN {key} END,json_extract(evidence,'$.from'),code,CASE WHEN item LIKE '辅助%' OR item='导入范围' THEN src END,coalesce(json_extract(evidence,'$.object'),v)),coalesce(json_extract(evidence,'$.rows'),1) FROM (WITH parts(p,item,result,code,v,src,line,evidence) AS ({select}) SELECT * FROM parts);\n"
         ))
     };
-    if !trial {
-        add("SELECT #,'导入范围',count(*)||' 行','', '',src,min(line),NULL FROM @ WHERE k IN ('J','B','A','H') AND p=# GROUP BY src");
+    {
+        add("'说明'","SELECT #,'导入范围',count(*)||' 行','', '',src,min(line),json_object('rows',count(*)) FROM @ WHERE k IN ('J','B','A','H') AND p=# GROUP BY src");
     }
-    add("SELECT #,'序时账全表',CASE WHEN count(*)=0 THEN '未提供' WHEN coalesce(sum(dr),0)=coalesce(sum(cr),0) THEN '相符' ELSE printf('差额 %.4f',(coalesce(sum(dr),0)-coalesce(sum(cr),0))/10000.0) END,'','',src,min(line),json_object('sources',group_concat(DISTINCT src),'bookAmount',CASE WHEN count(*)>0 THEN coalesce(sum(dr),0) END,'refAmount',CASE WHEN count(*)>0 THEN coalesce(sum(cr),0) END) FROM @ WHERE k='J' AND p=#");
-    add("SELECT #,'凭证借贷','借贷不平 '||printf('%.4f',(coalesce(sum(dr),0)-coalesce(sum(cr),0))/10000.0),code,v,src,min(line),json_object('sources',group_concat(DISTINCT src),'bookAmount',coalesce(sum(dr),0),'refAmount',coalesce(sum(cr),0)) FROM @ WHERE k='J' AND p=# GROUP BY v HAVING coalesce(sum(dr),0)!=coalesce(sum(cr),0) OR count(dr)+count(cr)=0");
-    add("SELECT #,'逐凭证平衡',CASE WHEN EXISTS(SELECT 1 FROM @ WHERE k='J' AND p=#) THEN '相符' ELSE '未提供' END,'','',0,0,NULL WHERE NOT EXISTS(SELECT 1 FROM OUTTAB WHERE rawp=KEY_LITERAL AND item='凭证借贷')".replace("OUTTAB",out).as_str());
-    add("SELECT #,'疑似重复',count(*)||' 行，保留原记录',code,v,src,min(line),NULL FROM @ WHERE k='J' AND p=# GROUP BY v,day,code,memo,dr,cr,dims,ref HAVING count(*)>1");
-    add("SELECT #,'辅助待核',dims,code,v,src,line,NULL FROM @ WHERE k IN ('J','B','A','H') AND p=# AND (dims LIKE '%未拆分:%' OR dims LIKE '%原文%' OR main='待核' OR ((name LIKE '%应收%' OR code LIKE '1122%') AND dims!='' AND party=''))");
-    let leaf="k='B' AND p=# AND NOT EXISTS(SELECT 1 FROM @ b WHERE b.k='B' AND b.p=# AND b.code>a.code AND b.code<a.code||char(1114111))";
+    let compared="CASE WHEN json_extract(evidence,'$.bookAmount') IS NULL OR json_extract(evidence,'$.refAmount') IS NULL THEN '未执行' WHEN json_extract(evidence,'$.bookAmount')=json_extract(evidence,'$.refAmount') THEN '已相符' WHEN json_extract(evidence,'$.scope')=0 THEN '待核实' ELSE '有差异' END";
+    add(compared,"SELECT #,'序时账全表',CASE WHEN count(*)=0 THEN '未提供' WHEN coalesce(sum(dr),0)=coalesce(sum(cr),0) THEN '相符' ELSE printf('差额 %.4f',(coalesce(sum(dr),0)-coalesce(sum(cr),0))/10000.0) END,'','',src,min(line),json_object('rows',count(*),'sources',group_concat(DISTINCT src),'bookAmount',CASE WHEN count(*)>0 THEN coalesce(sum(dr),0) END,'refAmount',CASE WHEN count(*)>0 THEN coalesce(sum(cr),0) END) FROM @ WHERE k='J' AND p=#");
+    add("'有差异'","SELECT #,'凭证借贷','借贷不平 '||printf('%.4f',(coalesce(sum(dr),0)-coalesce(sum(cr),0))/10000.0),code,v,src,min(line),json_object('rows',count(*),'sources',group_concat(DISTINCT src),'bookAmount',coalesce(sum(dr),0),'refAmount',coalesce(sum(cr),0)) FROM @ WHERE k='J' AND p=# GROUP BY v HAVING coalesce(sum(dr),0)!=coalesce(sum(cr),0) OR count(dr)+count(cr)=0");
+    add("CASE WHEN json_extract(evidence,'$.rows')>0 THEN '已相符' ELSE '未执行' END","SELECT #,'逐凭证平衡',CASE WHEN EXISTS(SELECT 1 FROM @ WHERE k='J' AND p=#) THEN '相符' ELSE '未提供' END,'','',0,0,json_object('rows',(SELECT count(*) FROM @ WHERE k='J' AND p=#)) WHERE NOT EXISTS(SELECT 1 FROM issues WHERE rawp=KEY_LITERAL AND item='凭证借贷')");
+    add("'待核实'","SELECT #,'疑似重复',count(*)||' 行，保留原记录',code,v,src,min(line),json_object('rows',count(*),'object',min(id),'members',json_group_array(json_array(id,src,line,rawp))) FROM @ WHERE k='J' AND p=# GROUP BY v,day,code,memo,dr,cr,dims,ref HAVING count(*)>1");
+    add("'待核实'","SELECT #,'辅助待核',dims,code,v,src,line,json_object('id',id,'object',dims) FROM @ WHERE k IN ('J','B','A','H') AND p=# AND (dims LIKE '%未拆分:%' OR dims LIKE '%原文%')");
+    let leaf="k='B' AND p=# AND NOT EXISTS(SELECT 1 FROM @ b WHERE b.k='B' AND b.p=# AND b.firstp=a.firstp AND b.code>a.code AND b.code<a.code||char(1114111))";
     for (label, calc, valid) in [
         ("期初", "sum(opening)", "count(opening)"),
         (
@@ -197,54 +195,28 @@ fn run_period(c: &Connection, trial: bool, p: i64, key: &str, rows: &str, out: &
             };
             (format!("sum(max({col},0))"), format!("sum(max(-{col},0))"))
         };
-        add(&format!("SELECT #,'余额表{label}平衡',CASE WHEN count(*)=0 OR {valid}<count(*) THEN '未提供完整资料' WHEN {calc}=0 THEN '相符' ELSE printf('差额 %.4f',({calc})/10000.0) END,'','',src,min(line),json_object('sources',group_concat(DISTINCT src),'bookAmount',CASE WHEN {valid}=count(*) AND count(*)>0 THEN coalesce({debit},0) END,'refAmount',CASE WHEN {valid}=count(*) AND count(*)>0 THEN coalesce({credit},0) END,'from',min(firstp)) FROM @ a WHERE {leaf}"))
+        add(compared,&format!("SELECT #,'余额表{label}平衡',CASE WHEN count(*)=0 OR {valid}<count(*) THEN '未提供完整资料' WHEN {calc}=0 THEN '相符' ELSE printf('差额 %.4f',({calc})/10000.0) END,'','',src,min(line),json_object('rows',count(*),'sources',group_concat(DISTINCT src),'bookAmount',CASE WHEN {valid}=count(*) AND count(*)>0 THEN coalesce({debit},0) END,'refAmount',CASE WHEN {valid}=count(*) AND count(*)>0 THEN coalesce({credit},0) END,'from',min(firstp)) FROM @ a WHERE {leaf} GROUP BY firstp"))
     }
-    add("SELECT #,'科目余额变动','期初加净发生不等于期末',code,'',src,line,json_object('bookAmount',opening+coalesce(dr,0)-coalesce(cr,0),'refAmount',closing,'from',firstp,'bookDr',dr,'bookCr',cr,'cover',cover,'included',json(included),'kind',k) FROM @ WHERE k IN ('B','H') AND p=# AND opening+coalesce(dr,0)-coalesce(cr,0)<>closing");
-    // 差异和相符摘要取自同一组金额。按各科目的累计起点取数，调整期保留原始标识。
-    add(&format!("WITH b AS (
-        SELECT code,sum(dr) d,sum(cr) t,min(firstp) f,src,min(line) line,cover,included,group_concat(DISTINCT src) srcs FROM @ a WHERE {leaf} GROUP BY code
-    ), journal AS (
-        SELECT j.code,sum(j.dr) d,sum(j.cr) t,j.src,min(j.p) start,min(j.line) line,group_concat(DISTINCT j.src) srcs,
-            group_concat(DISTINCT CASE WHEN j.p%100>12 THEN j.rawp END) adj
-        FROM @ j LEFT JOIN b ON b.code=j.code
-        WHERE j.k='J' AND j.p BETWEEN coalesce((SELECT min(f) FROM b),#) AND #+CASE WHEN #%100=12 THEN 87 ELSE 0 END
-        AND (j.p BETWEEN coalesce(b.f,(SELECT min(f) FROM b),#) AND # OR
-             j.p># AND (j.rawp IN (SELECT value FROM json_each(b.included)) OR j.p<=b.cover AND j.rawp=CAST(j.p AS TEXT)))
-        GROUP BY j.code
-    ), pairs AS (
-        SELECT coalesce(b.code,j.code) code,coalesce(b.f,j.start) firstp,b.cover,b.included,j.adj,
-               j.src js,j.line jl,b.src bs,b.line bl,j.srcs jss,b.srcs bss,
-               CASE WHEN j.code IS NOT NULL THEN coalesce(j.d,0) END jd,
-               CASE WHEN j.code IS NOT NULL THEN coalesce(j.t,0) END jc,
-               CASE WHEN b.code IS NOT NULL THEN coalesce(b.d,0) END bd,
-               CASE WHEN b.code IS NOT NULL THEN coalesce(b.t,0) END bc
-        FROM b FULL JOIN journal j USING(code)
-    ), diff AS (SELECT * FROM pairs WHERE jd IS NULL OR bd IS NULL OR jd!=bd OR jc!=bc),
-    shown AS (
-        SELECT *,CASE WHEN jd IS NULL OR bd IS NULL THEN '未匹配' ELSE printf('借差 %.4f 贷差 %.4f',(bd-jd)/10000.0,(bc-jc)/10000.0) END result FROM diff
-        UNION ALL
-        SELECT '',min(firstp),max(cover),NULL,group_concat(adj),min(js),NULL,min(bs),NULL,group_concat(jss),group_concat(bss),sum(jd),sum(jc),sum(bd),sum(bc),
-               CASE WHEN count(*)=0 THEN '未提供' ELSE '相符' END FROM pairs HAVING NOT EXISTS(SELECT 1 FROM diff)
-    )
-    SELECT #,'账表发生核对',result,code,'',coalesce(bs,js),coalesce(bl,jl),
-        json_object('from',firstp,'cover',cover,'included',json(included),'adj',adj,
-            'bookAmount',jd,'refAmount',bd,'bookDr',jd,'bookCr',jc,'refDr',bd,'refCr',bc,
-            'bookSrc',js,'bookLine',jl,'refSrc',bs,'refLine',bl,'bookIds',jss,'refIds',bss) FROM shown"));
-    add("SELECT #,'累计覆盖','缺少分月资料，累计额不能作本月发生额','','',src,min(line),NULL FROM @ WHERE k='B' AND p=# AND firstp<p AND (SELECT count(DISTINCT p) FROM @ WHERE k='J' AND p BETWEEN (#/100)*100+1 AND #)<#%100 HAVING count(*)>0");
+    add("'有差异'","SELECT #,'科目余额变动','期初加净发生不等于期末',code,'',src,line,json_object('object',dims,'bookAmount',opening+coalesce(dr,0)-coalesce(cr,0),'refAmount',closing,'from',firstp,'bookDr',dr,'bookCr',cr,'cover',cover,'included',json(included),'kind',k) FROM @ WHERE k IN ('B','H') AND p=# AND opening+coalesce(dr,0)-coalesce(cr,0)<>closing");
+    add("'说明'","SELECT #,'多维辅助',count(*)||' 行挂接多个维度',code,'',src,min(line),json_object('rows',count(*)) FROM @ WHERE p=# AND instr(dims,'；')>0 AND dims NOT LIKE '%未拆分:%' AND dims NOT LIKE '%原文%' GROUP BY code");
     let subtotal = super::balance::aux_subtotal("@");
-    add(&format!("SELECT #,'辅助余额核对',CASE WHEN b.code IS NULL OR b.enabled IN ('否','未启用','0') THEN '范围未确定' WHEN b.closing IS NULL OR h.x IS NULL THEN '未提供期末' WHEN b.closing=h.x THEN '相符' WHEN b.enabled='' AND NOT EXISTS(SELECT 1 FROM @ j WHERE j.p=# AND j.k='J' AND j.code=b.code AND j.dims!='') THEN printf('范围待核，差 %.4f',(b.closing-h.x)/10000.0) ELSE printf('差额 %.4f',(b.closing-h.x)/10000.0) END,h.code,'',h.src,h.line,json_object('bookAmount',b.closing,'refAmount',h.x,'refIds',h.srcs,'bookSrc',b.src,'bookLine',b.line,'from',b.firstp,'cover',b.cover,'included',json(b.included)) FROM (SELECT code,sum(closing) x,src,min(line) line,group_concat(DISTINCT src) srcs FROM @ h WHERE k='H' AND p=# AND NOT {subtotal} GROUP BY code) h LEFT JOIN @ b ON b.k='B' AND b.p=# AND b.code=h.code"));
-    add("SELECT #,'辅助余额核对','未提供或范围待核',b.code,'',b.src,b.line,json_object('bookAmount',b.closing,'refAmount',NULL,'refSrc',NULL,'refLine',NULL) FROM @ b WHERE b.p=# AND b.k='B' AND b.enabled IN ('是','启用','1') AND NOT EXISTS(SELECT 1 FROM @ h WHERE h.p=# AND h.k='H' AND h.code=b.code)");
-    if !trial {
-        add("SELECT #,'辅助范围','未提供辅助余额，无法核对','','',0,0,NULL WHERE NOT EXISTS(SELECT 1 FROM @ WHERE p=# AND k='H')");
-        add("SELECT #,'调整期覆盖',CASE WHEN cover<0 THEN '原表已失效，请重核' ELSE '是否已含调整期待核' END,code,'',src,line,NULL FROM @ WHERE k IN ('B','H') AND p=# AND #%100=12 AND cover<=0 AND EXISTS(SELECT 1 FROM entries j WHERE j.k='J' AND j.p BETWEEN #+1 AND #+87)");
-        add("SELECT #,'辅助关联','未唯一匹配 '||dims,code,v,src,line,NULL FROM @ WHERE k='A' AND p=# AND link IS NULL");
-        add("SELECT #,'辅助冲突',j.dims||' / '||a.dims,a.code,a.v,a.src,a.line,NULL FROM @ a JOIN entries j ON j.id=a.link WHERE a.k='A' AND a.p=# AND a.extra LIKE '冲突%'");
-        add("SELECT #,'辅助分配','与主账金额不一致',a.code,a.v,a.src,min(a.line),json_object('bookAmount',j.dr,'refAmount',sum(a.dr),'bookDr',j.dr,'bookCr',j.cr,'refDr',sum(a.dr),'refCr',sum(a.cr),'bookSrc',j.src,'bookLine',j.line) FROM @ a JOIN entries j ON j.id=a.link WHERE a.k='A' AND a.p=# GROUP BY a.link HAVING coalesce(sum(a.dr),0)<>coalesce(j.dr,0) OR coalesce(sum(a.cr),0)<>coalesce(j.cr,0)");
+    add(compared,&format!("SELECT #,'辅助余额核对',CASE WHEN b.code IS NULL OR b.enabled IN ('否','未启用','0') THEN '范围未确定' WHEN b.closing IS NULL OR h.x IS NULL THEN '未提供期末' WHEN b.closing=h.x THEN '相符' WHEN b.enabled='' AND NOT EXISTS(SELECT 1 FROM @ j WHERE j.p=# AND j.k='J' AND j.code=b.code AND j.dims!='') THEN printf('范围待核，差 %.4f',(b.closing-h.x)/10000.0) ELSE printf('差额 %.4f',(b.closing-h.x)/10000.0) END,h.code,'',h.src,h.line,json_object('rows',h.n+(b.code IS NOT NULL),'bookAmount',b.closing,'refAmount',h.x,'refIds',h.srcs,'bookSrc',b.src,'bookLine',b.line,'scope',CASE WHEN b.code IS NULL OR b.enabled IN ('否','未启用','0') OR b.enabled='' AND NOT EXISTS(SELECT 1 FROM @ j WHERE j.p=# AND j.k='J' AND j.code=b.code AND j.dims!='') THEN 0 ELSE 1 END,'from',h.firstp,'cover',b.cover,'included',json(b.included)) FROM (SELECT code,firstp,count(*) n,CASE WHEN count(closing)=count(*) THEN sum(closing) END x,src,min(line) line,group_concat(DISTINCT src) srcs FROM @ h WHERE k='H' AND p=# AND NOT {subtotal} GROUP BY code,firstp) h LEFT JOIN @ b ON b.k='B' AND b.p=# AND b.code=h.code AND b.firstp=h.firstp"));
+    add(compared,"SELECT #,'辅助余额核对','未提供或范围待核',b.code,'',b.src,b.line,json_object('from',b.firstp,'bookAmount',b.closing,'refAmount',NULL,'refSrc',NULL,'refLine',NULL) FROM @ b WHERE b.p=# AND b.k='B' AND b.enabled IN ('是','启用','1') AND NOT EXISTS(SELECT 1 FROM @ h WHERE h.p=# AND h.k='H' AND h.code=b.code AND h.firstp=b.firstp)");
+    {
+        add("'未执行'","SELECT #,'辅助范围','未提供辅助余额，无法核对','','',0,0,json_object('rows',0) WHERE NOT EXISTS(SELECT 1 FROM @ WHERE p=# AND k='H')");
+        add("'待核实'","SELECT #,'调整期覆盖',CASE WHEN cover<0 THEN '原表已失效，请重核' ELSE '是否已含调整期待核' END,code,'',src,line,json_object('from',firstp,'object',dims,'kind',k) FROM @ WHERE k IN ('B','H') AND p=# AND (cover<0 OR #%100=12 AND cover=0 AND EXISTS(SELECT 1 FROM entries j WHERE j.k IN ('J','A') AND j.p BETWEEN #+1 AND #+87))");
+        add("'待核实'","SELECT #,'辅助关联','未唯一匹配 '||dims,code,v,src,line,json_object('id',id,'object',dims) FROM @ WHERE k='A' AND p=# AND link IS NULL");
+        add("'待核实'","SELECT #,'辅助冲突',j.dims||' / '||a.dims,a.code,a.v,a.src,a.line,json_object('object',a.dims,'id',a.id) FROM @ a JOIN entries j ON j.id=a.link WHERE a.k='A' AND a.p=# AND a.extra LIKE '冲突%'");
+        add("'有差异'","SELECT #,'辅助分配','与主账金额不一致',a.code,a.v,a.src,min(a.line),json_object('rows',count(*)+1,'object',a.link,'bookAmount',j.dr,'refAmount',sum(a.dr),'bookDr',j.dr,'bookCr',j.cr,'refDr',sum(a.dr),'refCr',sum(a.cr),'bookSrc',j.src,'bookLine',j.line) FROM @ a JOIN entries j ON j.id=a.link WHERE a.k='A' AND a.p=# GROUP BY a.link HAVING coalesce(sum(a.dr),0)<>coalesce(j.dr,0) OR coalesce(sum(a.cr),0)<>coalesce(j.cr,0)");
     }
     c.execute_batch(&sql)?;
+
+    if p % 100 == 12 {
+        c.execute("INSERT INTO issues(p,item,result,rawp,raw_period,status,group_key,row_count) SELECT ?1,'调整期覆盖','未涉及调整期',?1,?1,'不适用',json_array('调整期覆盖',?1),0 WHERE NOT EXISTS(SELECT 1 FROM entries WHERE p BETWEEN ?1+1 AND ?1+87 OR p=?1 AND (cover<0 OR cover>p OR included!='[]'))",[p])?;
+    }
     Ok(())
 }
-pub fn refresh(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
+pub fn link(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
     for &p in periods {
         c.execute_batch(&format!("UPDATE entries SET extra='' WHERE k='A' AND p={p}; UPDATE entries AS a SET link=(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM entries j WHERE j.k='J' AND j.v=a.v AND j.code=a.code AND j.day=a.day AND (a.ref='' OR j.ref=a.ref)) WHERE a.k='A' AND a.p={p};
  UPDATE entries AS j SET extra=coalesce((SELECT group_concat(a.dims,'；') FROM entries a WHERE a.link=j.id),'') WHERE j.k='J' AND j.p={p} AND (extra!='' OR EXISTS(SELECT 1 FROM entries WHERE p={p} AND k='A'));"))?;
@@ -278,36 +250,819 @@ pub fn refresh(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             };
             update.execute(params![label, r.get::<_, i64>(0)?])?;
         }
-        run(c, false, p)?;
-        if p % 100 > 12
-            && !periods.contains(&(p / 100 * 100 + 12))
-            && c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND p=?)",
-                [p / 100 * 100 + 12],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            run(c, false, p / 100 * 100 + 12)?;
+    }
+    Ok(())
+}
+
+pub fn refresh(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
+    let mut affected = periods.clone();
+    for p in periods {
+        if p % 100 > 12 {
+            affected.insert(p / 100 * 100 + 12);
         }
     }
-    carry(c)
-}
-// 旧版只保存了差额，升级时从原分录重算，不改原账或勾选。
-pub(super) fn rebuild_evidence(c: &Connection) -> Result<()> {
-    let periods = sets(
-        c,
-        "SELECT DISTINCT p FROM issues WHERE item!='状态排除' AND p IS NOT NULL",
-    )?;
-    if periods.is_empty() {
-        return Ok(());
+    for p in &affected {
+        run(c, *p)?;
     }
-    for r in periods {
-        run(c, false, r[0].parse()?)?;
+    for &p in &affected {
+        if p % 100 <= 12 {
+            compare(c, p)?;
+        }
     }
-    carry(c)
-}
-fn carry(c: &Connection) -> Result<()> {
-    c.execute_batch("DELETE FROM issues WHERE item='跨年衔接';
- INSERT INTO issues SELECT b.p,'跨年衔接',CASE WHEN a.closing IS NULL OR b.opening IS NULL OR a.cover<0 OR a.cover=0 AND EXISTS(SELECT 1 FROM flows WHERE p BETWEEN a.p+1 AND a.p+87) THEN '待核' WHEN a.closing+coalesce(f.net,0)=b.opening THEN '相符' ELSE printf('差额 %.4f',(a.closing+coalesce(f.net,0)-b.opening)/10000.0) END,b.code,'',b.src,b.line,b.rawp,json_object('bookAmount',a.closing+coalesce(f.net,0),'refAmount',b.opening,'from',b.p-89,'cover',a.cover,'included',json(a.included),'adj',f.adj,'bookIds',f.srcs,'bookSrc',a.src,'bookLine',a.line) FROM entries b LEFT JOIN entries a ON a.k='B' AND a.code=b.code AND a.p=b.p-89 LEFT JOIN (SELECT a.id,group_concat(DISTINCT f.src) srcs,group_concat(DISTINCT f.rawp) adj,sum(coalesce(f.dr,0)-coalesce(f.cr,0)) net FROM entries a JOIN flows f ON a.code=f.code AND f.p BETWEEN a.p+1 AND a.p+87 AND (f.p>a.cover OR f.rawp!=CAST(f.p AS TEXT)) AND f.rawp NOT IN (SELECT value FROM json_each(a.included)) WHERE a.k='B' AND a.p%100=12 GROUP BY a.id) f ON f.id=a.id WHERE b.k='B' AND b.p%100=1;")?;
+    reconcile(c, &affected)?;
     Ok(())
+}
+
+use super::balance::Amounts;
+
+fn record(
+    c: &Connection,
+    p: i64,
+    item: &str,
+    status: &str,
+    result: &str,
+    code: &str,
+    ev: Value,
+) -> Result<()> {
+    let key = json!([
+        item,
+        ev["from"],
+        p,
+        ev["cover"],
+        ev["included"],
+        code,
+        ev["kind"],
+        ev["object"]
+    ]);
+    let delta = |side: &str| -> Result<Option<i64>> {
+        let a = ev[format!("ref{side}")].as_i64();
+        let b = ev[format!("book{side}")].as_i64();
+        Ok(a.zip(b)
+            .map(|(x, y)| i64::try_from(i128::from(x) - i128::from(y)))
+            .transpose()?)
+    };
+    c.execute("INSERT INTO issues(p,rawp,raw_period,item,status,result,code,v,src,line,evidence,group_key,row_count,dr_delta,cr_delta)
+        VALUES(?1,CAST(?1 AS TEXT),CAST(coalesce(?13,?1) AS TEXT),?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,?12)",
+        params![p,item,status,result,code,ev["refSrc"].as_i64().or(ev["bookSrc"].as_i64()),ev["refLine"].as_i64().or(ev["bookLine"].as_i64()),ev.to_string(),key.to_string(),ev["rows"].as_i64().unwrap_or(1),delta("Dr")?,delta("Cr")?,ev["rawSource"].as_i64()])?;
+    Ok(())
+}
+
+// 用原表金额文本复核。各小数位分别累加再进位，避免再次四舍五入。
+fn original_zero(c: &Connection, code: &str, members: &[Value]) -> Result<bool> {
+    let mut totals = [BTreeMap::<i32, i128>::new(), BTreeMap::new()];
+    let mut cache = BTreeMap::new();
+    for m in members {
+        let (Some(src), Some(line)) = (m[1].as_i64(), m[2].as_u64()) else {
+            return Ok(false);
+        };
+        if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(src) {
+            let Ok(sheet) = crate::importer::raw(c, src) else {
+                return Ok(false);
+            };
+            e.insert(sheet);
+        }
+        let (s, card) = &cache[&src];
+        let Some(r) = s.rows.get((line as usize).wrapping_sub(1)) else {
+            return Ok(false);
+        };
+        let get = |k: &str| {
+            card.fields
+                .iter()
+                .position(|x| x == k)
+                .and_then(|i| r.get(i))
+                .map(|s| s.trim())
+                .unwrap_or("")
+        };
+        if card.kind != "J" || get("科目编码") != code {
+            return Ok(false);
+        }
+        let mut seen = false;
+        for (ix, k) in ["借", "贷"].iter().enumerate() {
+            let mut raw = get(k);
+            if raw.is_empty()
+                && matches!(
+                    (ix, get("方向")),
+                    (0, "借" | "借方" | "D" | "S") | (1, "贷" | "贷方" | "C" | "H")
+                )
+            {
+                raw = get("金额")
+            }
+            let Ok(value) = crate::importer::parse::amount(raw) else {
+                return Ok(false);
+            };
+            if value.unwrap_or(0) != m[4 + ix].as_i64().unwrap_or(0) {
+                return Ok(false);
+            }
+            if value.is_none() {
+                continue;
+            }
+            seen = true;
+            let sign = if raw.contains(['-', '−', '(', '（']) {
+                -1
+            } else {
+                1
+            };
+            let raw = raw.replace(
+                [',', '，', '￥', ' ', '-', '−', '(', ')', '（', '）', '+'],
+                "",
+            );
+            let pos = raw.find('.').unwrap_or(raw.len()) as i32;
+            for (i, digit) in raw.bytes().filter(|b| *b != b'.').enumerate() {
+                *totals[ix].entry(i as i32 - pos).or_default() += sign * i128::from(digit - b'0');
+            }
+        }
+        if !seen {
+            return Ok(false);
+        }
+    }
+    Ok(totals.iter().all(|digits| {
+        let mut carry = 0;
+        for n in digits.values().rev() {
+            carry += n;
+            if carry % 10 != 0 {
+                return false;
+            }
+            carry /= 10
+        }
+        carry == 0
+    }))
+}
+
+fn independent(
+    c: &Connection,
+    source: &Value,
+    code: &str,
+    first: i64,
+    p: i64,
+    control: Amounts,
+) -> Result<bool> {
+    use crate::importer::{
+        parse::{amount, signed_balance},
+        raw,
+    };
+    let (Some(id), Some(line)) = (source[1].as_i64(), source[2].as_u64()) else {
+        return Ok(false);
+    };
+    let Ok((s, card)) = raw(c, id) else {
+        return Ok(false);
+    };
+    let Some(row) = s.rows.get((line as usize).wrapping_sub(1)) else {
+        return Ok(false);
+    };
+    let get = |k: &str| {
+        card.fields
+            .iter()
+            .position(|x| x == k)
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim())
+            .unwrap_or("")
+    };
+    if card.kind != "B" || get("科目编码") != code {
+        return Ok(false);
+    }
+    let cumulative = first < p || card.cumulative && first % 100 == 1;
+    let opening = if cumulative || p % 100 == 1 {
+        signed_balance(&get, "年初")?.or(signed_balance(&get, "期初")?)
+    } else {
+        signed_balance(&get, "期初")?
+    };
+    let pref = if cumulative && card.fields.iter().any(|k| k == "累计借") {
+        "累计"
+    } else {
+        ""
+    };
+    let dr = amount(get(&format!("{pref}借")))?;
+    let cr = amount(get(&format!("{pref}贷")))?;
+    Ok([
+        opening,
+        dr.or(cr.map(|_| 0)),
+        cr.or(dr.map(|_| 0)),
+        signed_balance(&get, "期末")?,
+    ] == control.0)
+}
+fn compare(c: &Connection, p: i64) -> Result<()> {
+    let year = p / 100 * 100;
+    let ranges=sets(c,&format!("SELECT DISTINCT firstp,cover,included FROM entries WHERE k='B' AND p={p} ORDER BY firstp"))?;
+    if ranges.is_empty() {
+        record(
+            c,
+            p,
+            "账表发生核对",
+            "未执行",
+            "未提供月表，累计表按覆盖区间核对",
+            "",
+            json!({"rows":0}),
+        )?;
+    }
+    for r in ranges {
+        let first = r[0].parse::<i64>()?;
+        let cover = r[1].parse::<i64>()?;
+        let included: Vec<String> = serde_json::from_str(&r[2])?;
+        let mut balances = BTreeMap::new();
+        let mut refs = BTreeMap::new();
+        let mut parents = BTreeMap::<String, Amounts>::new();
+        let mut stack = Vec::<String>::new();
+        let mut stmt=c.prepare("SELECT code,opening,dr,cr,closing,id,src,line,rawp FROM entries WHERE k='B' AND p=? AND firstp=? AND cover=? AND included=? ORDER BY code")?;
+        let mut rows = stmt.query(params![p, first, cover, r[2]])?;
+        while let Some(x) = rows.next()? {
+            let code: String = x.get(0)?;
+            let (d, t): (Option<i64>, Option<i64>) = (x.get(2)?, x.get(3)?);
+            let a = Amounts([x.get(1)?, d.or(t.map(|_| 0)), t.or(d.map(|_| 0)), x.get(4)?]);
+            while stack.last().is_some_and(|k| !code.starts_with(k)) {
+                stack.pop();
+            }
+            if let Some(parent) = stack.last() {
+                parents.entry(parent.clone()).or_default().add(a, false)?;
+            }
+            stack.push(code.clone());
+            refs.insert(
+                code.clone(),
+                json!([
+                    x.get::<_, i64>(5)?,
+                    x.get::<_, Option<i64>>(6)?,
+                    x.get::<_, Option<i64>>(7)?,
+                    x.get::<_, String>(8)?
+                ]),
+            );
+            balances.insert(code, a);
+        }
+        let mut controls = BTreeMap::new();
+        for (code, &sum) in &parents {
+            let mut delta = balances[code];
+            delta.add(sum, true)?;
+            let states = delta.0.map(|v| match v {
+                Some(0) => "相符",
+                Some(_) => "差异",
+                None => "缺依据",
+            });
+            let source = &refs[code];
+            let ok = states == ["相符"; 4];
+            controls.insert(code.clone(), (states, ok));
+            if !ok {
+                record(
+                    c,
+                    p,
+                    "上下级核对",
+                    if states.contains(&"差异") {
+                        "有差异"
+                    } else {
+                        "待核实"
+                    },
+                    "按期初、借、贷、期末逐项核对",
+                    code,
+                    json!({"from":first,"states":states,"delta":delta.0,"refSrc":source[1],"refLine":source[2]}),
+                )?;
+            }
+        }
+        let mut journal = BTreeMap::<String, Vec<Value>>::new();
+        let mut months = BTreeSet::new();
+        let mut unknown = false;
+        let until = if p % 100 == 12 { year + 99 } else { p };
+        let mut stmt=c.prepare("SELECT e.id,src,line,rawp,dr,cr,p,code,z.why,z.amt FROM entries e LEFT JOIN closing z ON z.id=e.id WHERE k='J' AND p BETWEEN ? AND ? ORDER BY p,e.id")?;
+        let mut rows = stmt.query((first, until))?;
+        while let Some(x) = rows.next()? {
+            let raw: String = x.get(3)?;
+            let m: i64 = x.get(6)?;
+            if m > p {
+                unknown |= cover == 0;
+                if !included.contains(&raw) && (m > cover || raw != m.to_string()) {
+                    continue;
+                }
+            } else {
+                months.insert(m);
+            }
+            journal.entry(x.get(7)?).or_default().push(json!([
+                x.get::<_, i64>(0)?,
+                x.get::<_, Option<i64>>(1)?,
+                x.get::<_, Option<i64>>(2)?,
+                raw,
+                x.get::<_, Option<i64>>(4)?,
+                x.get::<_, Option<i64>>(5)?,
+                x.get::<_, Option<String>>(8)?,
+                x.get::<_, Option<i64>>(9)?
+            ]));
+        }
+        let complete = months.len() as i64 == p - first + 1;
+        if !complete && first < p {
+            record(
+                c,
+                p,
+                "累计覆盖",
+                "待核实",
+                "缺少分月资料，累计额不能作本月发生额",
+                "",
+                json!({"from":first,"months":months}),
+            )?;
+        }
+        if journal.is_empty() {
+            record(
+                c,
+                p,
+                "账表发生核对",
+                "未执行",
+                "未提供序时账",
+                "",
+                json!({"from":first,"rows":0}),
+            )?;
+            continue;
+        }
+        let keys = journal
+            .keys()
+            .chain(balances.keys().filter(|k| !parents.contains_key(*k)))
+            .collect::<BTreeSet<_>>();
+        for code in keys {
+            let members = journal.get(code).map(Vec::as_slice).unwrap_or_default();
+            let amount = |i: usize| -> Result<Option<i64>> {
+                Ok(
+                    if members.is_empty()
+                        || members.iter().any(|x| x[4].is_null() && x[5].is_null())
+                    {
+                        None
+                    } else {
+                        Some(
+                            members
+                                .iter()
+                                .filter_map(|x| x[i].as_i64())
+                                .map(i128::from)
+                                .sum::<i128>()
+                                .try_into()?,
+                        )
+                    },
+                )
+            };
+            let (jd, jc) = (amount(4)?, amount(5)?);
+            let b = balances.get(code);
+            let (bd, bc) = (b.and_then(|v| v.0[1]), b.and_then(|v| v.0[2]));
+            let src = refs.get(code).unwrap_or(&Value::Null);
+            let j = members.first().unwrap_or(&Value::Null);
+            let ids = members
+                .iter()
+                .filter_map(|x| x[1].as_i64())
+                .map(|x| x.to_string())
+                .collect::<BTreeSet<_>>();
+            let adj = members
+                .iter()
+                .filter_map(|x| x[3].as_str())
+                .filter(|x| x.parse::<i64>().is_err() || x.parse::<i64>().is_ok_and(|m| m > p))
+                .collect::<BTreeSet<_>>();
+            let mut ev = json!({"from":first,"kind":"B","cover":cover,"included":included,"adj":adj.into_iter().collect::<Vec<_>>().join(","),"bookAmount":jd,"bookDr":jd,"bookCr":jc,"refAmount":bd,"refDr":bd,"refCr":bc,"bookSrc":j[1],"bookLine":j[2],"bookIds":ids.into_iter().collect::<Vec<_>>().join(","),"refSrc":src[1],"refLine":src[2],"reference":src,"rows":members.len()+usize::from(b.is_some()),"members":members.iter().map(|m|&m.as_array().unwrap()[..4]).collect::<Vec<_>>()});
+            let reliable = complete && !unknown && cover >= 0;
+            let mut status = "待核实";
+            let mut result = "未匹配".to_string();
+            if let (Some(d), Some(t), Some(x), Some(y)) = (bd, bc, jd, jc) {
+                if reliable {
+                    if (d, t) == (x, y) {
+                        status = "已相符";
+                        result = "相符".into();
+                    } else {
+                        status = "有差异";
+                        result = format!(
+                            "借差 {:.4} 贷差 {:.4}",
+                            (i128::from(d) - i128::from(x)) as f64 / 10000.,
+                            (i128::from(t) - i128::from(y)) as f64 / 10000.
+                        );
+                    }
+                } else {
+                    result = "区间或调整期覆盖待核".into();
+                }
+            } else if reliable && members.is_empty() && (bd, bc) == (Some(0), Some(0)) {
+                status = "已相符";
+                result = "静止科目".into();
+            } else if b.is_none() && (jd, jc) == (Some(0), Some(0)) {
+                let parent = controls
+                    .keys()
+                    .filter(|k| code.starts_with(*k))
+                    .max_by_key(|k| k.len());
+                let original = parent.is_some_and(|k| {
+                    controls[k].1
+                        && independent(c, &refs[k], k, first, p, balances[k]).unwrap_or(false)
+                });
+                let single = parent.is_some_and(|k| {
+                    journal
+                        .keys()
+                        .filter(|x| x.starts_with(k) && !balances.contains_key(*x))
+                        .count()
+                        == 1
+                });
+                let known = members
+                    .iter()
+                    .all(|x| !x[6].as_str().is_some_and(|s| s.contains("待核")));
+                let removed = members
+                    .iter()
+                    .filter_map(|x| x[7].as_i64())
+                    .map(i128::from)
+                    .sum::<i128>();
+                ev["transfer"] = json!(i64::try_from(removed)?);
+                ev["actualNet"] = json!(if known {
+                    Some(i64::try_from(-removed)?)
+                } else {
+                    None
+                });
+                let exact = original_zero(c, code, members)?;
+                let clean=!c.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=?1 AND p/100=?2 AND (cover<0 OR opening!=0 OR closing!=0)
+                 UNION ALL SELECT 1 FROM issues WHERE code=?1 AND p/100=?2 AND status IN ('有差异','待核实') AND item NOT IN ('账表发生核对','跨年衔接','辅助跨年衔接','年初依据','年初冲突','期末冲突'))",params![code,p/100],|x|x.get::<_,bool>(0))?;
+                let proof = [
+                    reliable,
+                    exact,
+                    clean && complete,
+                    original,
+                    known,
+                    single && original && clean,
+                ];
+                ev["proof"] = json!(proof);
+                ev["parent"] = json!(parent);
+                ev["control"] = json!(parent.map(|k| controls[k].0));
+                ev["parentSource"] = json!(parent.map(|k| &refs[k]));
+                ev["flowZero"] = json!(proof[..5].iter().all(|&x| x));
+                ev["balanceZero"] = json!(proof.iter().all(|&x| x));
+                if ev["balanceZero"] == true {
+                    status = "已相符";
+                    result = "红冲归零".into();
+                    record(
+                        c,
+                        p,
+                        "红冲归零",
+                        "说明",
+                        "上级原表扣除其余下级，唯一期初及期末余数均为零",
+                        code,
+                        ev.clone(),
+                    )?;
+                }
+            }
+            record(c, p, "账表发生核对", status, &result, code, ev)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Anchor {
+    n: Option<i64>,
+    name: String,
+    dims: String,
+    src: Option<i64>,
+    line: Option<i64>,
+    p: i64,
+    cover: i64,
+    included: Vec<String>,
+    adj: Vec<String>,
+}
+
+fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
+    let years = periods
+        .iter()
+        .flat_map(|p| [p / 100, p / 100 + 1])
+        .collect::<BTreeSet<_>>();
+    let aliases = crate::analysis::active_aliases(c)?;
+    for y in years {
+        let jan = y * 100 + 1;
+        let dec = jan - 89;
+        c.execute("DELETE FROM issues WHERE p/100=? AND item IN ('跨年衔接','辅助跨年衔接','年初冲突','年初依据','期末冲突')",[y])?;
+        for kind in ["B", "H"] {
+            let aux = kind == "H";
+            let item = if aux {
+                "辅助跨年衔接"
+            } else {
+                "跨年衔接"
+            };
+            let object = |yr: i64, dims: &str| {
+                dims.split('；')
+                    .map(|part| {
+                        if let Some((id, _)) = aliases.get(&format!("{yr}:{part}")) {
+                            return format!("合并:{id}");
+                        }
+                        let Some((k, v)) = part.split_once(':') else {
+                            return part.into();
+                        };
+                        format!("{k}:{}", v.split_once(' ').map_or(v, |(code, _)| code))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；")
+            };
+            let mut old = BTreeMap::new();
+            let mut new = BTreeMap::new();
+            let mut endings = BTreeMap::new();
+            let mut conflicts = BTreeSet::new();
+            let mut unverified = vec![];
+            let has_adj = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('A','J') AND p BETWEEN ? AND ?)",
+                (dec + 1, dec + 87),
+                |r| r.get::<_, bool>(0),
+            )?;
+            let filter = if aux {
+                super::balance::aux_flows(c)?
+            } else {
+                "k='J'".into()
+            };
+            // 没有可核平的辅助明细时不能把科目调整额分给某个对象。
+            let mut unallocated = BTreeMap::<String, Vec<(i64, String)>>::new();
+            if aux && has_adj {
+                for r in sets(c,&format!("WITH lines AS (
+                    SELECT p,rawp,code,sum(dr) d,sum(cr) t FROM entries WHERE k='J' AND p BETWEEN {dec}+1 AND {dec}+87 GROUP BY rawp,code),
+                    detail AS (SELECT rawp,code,sum(dr) d,sum(cr) t FROM entries WHERE ({filter}) AND dims!='' AND p BETWEEN {dec}+1 AND {dec}+87 GROUP BY rawp,code)
+                    SELECT p,rawp,code FROM lines j LEFT JOIN detail h USING(rawp,code)
+                    WHERE h.code IS NULL OR coalesce(j.d,0)<>coalesce(h.d,0) OR coalesce(j.t,0)<>coalesce(h.t,0)"))?{
+                    unallocated.entry(r[2].clone()).or_default().push((r[0].parse()?,r[1].clone()));
+                }
+            }
+            let mut adjustments = BTreeMap::<(i64, String), Vec<(i64, String, String, i64)>>::new();
+            for r in sets(c,&format!("SELECT p,rawp,code,coalesce(dims,''),coalesce(dr,0)-coalesce(cr,0) FROM entries WHERE ({filter}) AND (p BETWEEN {dec}+1 AND {dec}+87 OR p BETWEEN {jan}+12 AND {jan}+98)"))?{
+                let p:i64=r[0].parse()?;
+                adjustments.entry((p/100,r[2].clone())).or_default().push((p,r[1].clone(),r[3].clone(),r[4].parse()?));
+            }
+            let mut stmt=c.prepare(&format!("SELECT p,firstp,code,coalesce(name,''),coalesce(dims,''),opening,closing,cover,included,src,line,dr,cr,
+                (SELECT CASE WHEN json_valid(card) THEN card END FROM sources s WHERE s.id=h.src)
+                FROM entries h WHERE k=?1 AND (p=?2 OR p BETWEEN ?3 AND ?3+11) AND NOT {} ORDER BY p,firstp",super::balance::aux_subtotal("entries")))?;
+            let mut rows = stmt.query(params![kind, dec, jan])?;
+            let mut cards = BTreeMap::new();
+            let mut months = BTreeSet::new();
+            for r in sets(
+                c,
+                &format!("SELECT DISTINCT p FROM flows WHERE p BETWEEN {jan} AND {jan}+11"),
+            )? {
+                months.insert(r[0].parse::<i64>()?);
+            }
+            while let Some(r) = rows.next()? {
+                let (p, first, code, dims): (i64, i64, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?);
+                let key = (code.clone(), object(p / 100, &dims));
+                let cover: i64 = r.get(7)?;
+                let mut a = Anchor {
+                    n: r.get(6)?,
+                    name: if aux { dims.clone() } else { r.get(3)? },
+                    dims: dims.clone(),
+                    src: r.get(9)?,
+                    line: r.get(10)?,
+                    p,
+                    cover,
+                    included: serde_json::from_str(&r.get::<_, String>(8)?)?,
+                    adj: vec![],
+                };
+                let evidence = |other: &Anchor| json!({"from":jan,"kind":kind,"dims":dims,"object":key.1,"bookSrc":other.src,"bookLine":other.line,"refSrc":a.src,"refLine":a.line,"rows":2});
+                if p != dec && first == jan && cover >= 0 {
+                    let mut start = a.clone();
+                    start.n = r.get(5)?;
+                    let card = cards.entry(a.src).or_insert_with(|| {
+                        r.get::<_, String>(13).ok().and_then(|v| {
+                            serde_json::from_str::<crate::importer::mapping::Card>(&v).ok()
+                        })
+                    });
+                    if p != jan
+                        && !card
+                            .as_ref()
+                            .is_some_and(|m| m.fields.iter().any(|x| x.starts_with("年初")))
+                    {
+                        let (d, t): (Option<i64>, Option<i64>) = (r.get(11)?, r.get(12)?);
+                        let checked = start.n.zip(a.n).is_some_and(|(o, b)| {
+                            (d.is_some() || t.is_some())
+                                && i128::from(o) + i128::from(d.unwrap_or(0))
+                                    - i128::from(t.unwrap_or(0))
+                                    == i128::from(b)
+                        });
+                        let proven = card.as_ref().is_some_and(|m| {
+                            m.labels.iter().any(|x| x.contains("本年累计"))
+                                || m.year_start
+                                || m.matched.contains("年度累计")
+                                    && (jan..=p).all(|x| months.contains(&x))
+                        });
+                        if !checked || !proven {
+                            if start.n.is_some() {
+                                unverified.push((p, key.clone(), evidence(&start)));
+                            }
+                            start.n = None;
+                        }
+                    }
+                    let prev = new.entry(key.clone()).or_insert_with(|| start.clone());
+                    if prev.n.is_none() && !conflicts.contains(&(0, key.clone())) {
+                        *prev = start.clone();
+                    }
+                    if prev.n != start.n && prev.n.is_some() && start.n.is_some() {
+                        record(
+                            c,
+                            p,
+                            "年初冲突",
+                            "待核实",
+                            "不同原表年初余额冲突",
+                            &code,
+                            evidence(prev),
+                        )?;
+                        conflicts.insert((0, key.clone()));
+                        prev.n = None;
+                    }
+                }
+                if cover < 0 {
+                    a.n = None;
+                }
+                if p % 100 == 12 {
+                    if cover == 0
+                        && (p == dec && has_adj || adjustments.keys().any(|(yr, _)| *yr == p / 100))
+                    {
+                        a.n = None;
+                    }
+                    if p == dec
+                        && unallocated.get(&code).is_some_and(|missing| {
+                            missing.iter().any(|(m, raw)| {
+                                !a.included.contains(raw) && (*m > cover || raw != &m.to_string())
+                            })
+                        })
+                    {
+                        a.n = None;
+                    }
+                    if let Some(flows) = adjustments.get(&(p / 100, code.clone())) {
+                        for (m, raw, ds, n) in flows {
+                            if a.included.contains(raw) || *m <= cover && raw == &m.to_string() {
+                                continue;
+                            }
+                            if aux {
+                                let parts = object(p / 100, ds);
+                                if !key
+                                    .1
+                                    .split('；')
+                                    .all(|part| parts.split('；').any(|v| v == part))
+                                {
+                                    continue;
+                                }
+                            }
+                            a.n = a.n.and_then(|x| x.checked_add(*n));
+                            a.adj.push(raw.clone());
+                        }
+                    }
+                }
+                let prev = endings.entry((p, key.clone())).or_insert_with(|| a.clone());
+                if prev.n.is_none() && !conflicts.contains(&(p, key.clone())) {
+                    *prev = a.clone();
+                }
+                if prev.n != a.n && prev.n.is_some() && a.n.is_some() {
+                    if p != dec {
+                        record(
+                            c,
+                            p,
+                            "期末冲突",
+                            "待核实",
+                            "统一调整期后期末余额不一致",
+                            &code,
+                            evidence(prev),
+                        )?;
+                    }
+                    conflicts.insert((p, key.clone()));
+                    prev.n = None;
+                }
+                if p == dec {
+                    old.insert(key, prev.clone());
+                }
+            }
+            // 仍提示单张原表证据不足，有其他已核实年初时保留其金额。
+            for (p, key, mut ev) in unverified {
+                ev["verifiedOpening"] = json!(new[&key].n);
+                ev["rows"] = json!(1);
+                record(
+                    c,
+                    p,
+                    "年初依据",
+                    "待核实",
+                    "累计表年初起点或带符号勾稽未确认",
+                    &key.0,
+                    ev,
+                )?;
+            }
+            if old.is_empty() || new.is_empty() {
+                if !old.is_empty() || !new.is_empty() || aux {
+                    let adjacent = c.query_row(
+                        "SELECT count(DISTINCT p/100)=2 FROM entries WHERE p/100 IN (?1,?1-1)",
+                        [y],
+                        |x| x.get::<_, bool>(0),
+                    )?;
+                    if adjacent {
+                        record(
+                            c,
+                            jan,
+                            item,
+                            "未执行",
+                            "缺上年期末表或本年年初表",
+                            "",
+                            json!({"kind":kind,"rows":0}),
+                        )?;
+                    }
+                }
+                continue;
+            }
+            let keys = old.keys().chain(new.keys()).collect::<BTreeSet<_>>();
+            let mut deltas = BTreeMap::new();
+            for k in &keys {
+                let n = |x: Option<&Anchor>| x.map_or(Some(0), |v| v.n);
+                let delta = n(new.get(*k))
+                    .zip(n(old.get(*k)))
+                    .and_then(|(a, b)| a.checked_sub(b));
+                deltas.insert(*k, delta);
+            }
+            for key in &keys {
+                let (a, b) = (old.get(*key), new.get(*key));
+                let d = deltas[key];
+                let name_changed = a.zip(b).is_some_and(|(x, y)| {
+                    !x.name.is_empty() && !y.name.is_empty() && x.name != y.name
+                });
+                let mut explained = false;
+                if !aux && d.is_some_and(|x| x != 0) {
+                    let mut last = String::new();
+                    let mut sum = Some(0i128);
+                    for (k, n) in &deltas {
+                        if k.0 != key.0
+                            && k.0.starts_with(&key.0)
+                            && (last.is_empty() || !k.0.starts_with(&last))
+                        {
+                            sum = sum.zip(*n).map(|(s, x)| s + i128::from(x));
+                            last = k.0.clone();
+                        }
+                    }
+                    explained = !last.is_empty() && sum == d.map(i128::from);
+                }
+                let tag = if a.is_none() {
+                    "新增"
+                } else if b.is_none() {
+                    "消失"
+                } else if name_changed {
+                    "同编码名称变化"
+                } else if d == Some(0) {
+                    "相符"
+                } else {
+                    "金额变化"
+                };
+                let (status, result) = match d {
+                    None => ("待核实", "待核".to_owned()),
+                    Some(0) if name_changed => ("待核实", tag.into()),
+                    Some(0) => ("已相符", "相符".into()),
+                    Some(_) if explained => ("说明", "上级差额已由直接下级解释".into()),
+                    Some(n) => ("有差异", format!("{tag} {}", super::query::money(n))),
+                };
+                let recode = if a.is_none() || b.is_none() {
+                    let other = if a.is_none() { &old } else { &new };
+                    let name = &a.or(b).unwrap().name;
+                    if aux {
+                        let label = |s: &str| {
+                            s.split('；')
+                                .map(|v| v.split_once(' ').map_or(v, |(_, n)| n))
+                                .collect::<Vec<_>>()
+                                .join("；")
+                        };
+                        other
+                            .iter()
+                            .find(|(k, x)| {
+                                k.0 == key.0 && !name.is_empty() && label(&x.name) == label(name)
+                            })
+                            .map(|(k, _)| &k.1)
+                    } else {
+                        other
+                            .iter()
+                            .find(|(k, x)| k.0 != key.0 && !name.is_empty() && x.name == *name)
+                            .map(|(k, _)| &k.0)
+                    }
+                } else {
+                    None
+                };
+                let offset = d.filter(|n| *n != 0).and_then(|n| {
+                    deltas
+                        .iter()
+                        .find(|(_, v)| **v == n.checked_neg())
+                        .map(|(k, _)| &k.0)
+                });
+                let source = b.or(a).unwrap();
+                record(
+                    c,
+                    jan,
+                    item,
+                    status,
+                    &result,
+                    &key.0,
+                    json!({"kind":kind,"object":key.1,"dims":source.dims,"change":tag,"nameChanged":name_changed,"prior":a.map(|x|&x.name),"current":b.map(|x|&x.name),"delta":d,"offset":offset,"possibleRecode":recode,"from":dec,"cover":a.map(|x|x.cover),"included":a.map(|x|&x.included),"adj":a.map(|x|x.adj.join(",")),"bookAmount":a.and_then(|x|x.n),"refAmount":b.and_then(|x|x.n),"bookSrc":a.and_then(|x|x.src),"bookLine":a.and_then(|x|x.line),"refSrc":b.and_then(|x|x.src),"refLine":b.and_then(|x|x.line),"rawSource":source.p,"rows":usize::from(a.is_some())+usize::from(b.is_some())}),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn overview(c: &Connection) -> Result<Value> {
+    let mut groups = vec![];
+    let mut pending = 0i64;
+    for r in sets(c,"WITH data AS (
+        SELECT item,status,group_key,row_count FROM issues
+        UNION ALL SELECT '挂起','待核实','挂起:'||rowid,1 FROM pending)
+        SELECT item,status,count(DISTINCT group_key),sum(row_count) FROM data GROUP BY item,status ORDER BY item,status")?{
+        let count:i64=r[2].parse()?;
+        let todo=if matches!(r[1].as_str(),"有差异"|"待核实"){count}else{0};
+        pending+=todo;
+        groups.push(json!({"item":r[0],"status":r[1],"count":count,"pending":todo,"rowCount":r[3].parse::<i64>()?}));
+    }
+    let coverage=sets(c,"SELECT DISTINCT p/100,CASE WHEN p%100>12 THEN '调整期' WHEN k='J' THEN '序时账' WHEN k='A' THEN '辅助明细' WHEN k='H' THEN '辅助余额' WHEN firstp=p THEN '月表' ELSE '累计表' END,rawp,firstp,cover,included FROM entries ORDER BY 1,2,3,4")?;
+    Ok(json!({"coverage":coverage,"groups":groups,"pending":pending}))
+}
+pub fn refresh_where(c: &Connection, predicate: &str) -> Result<()> {
+    let ps = sets(
+        c,
+        &format!("SELECT DISTINCT p FROM entries WHERE {predicate}"),
+    )?
+    .into_iter()
+    .map(|r| r[0].parse())
+    .collect::<Result<_, _>>()?;
+    refresh(c, &ps)
 }

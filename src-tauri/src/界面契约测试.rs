@@ -234,7 +234,7 @@ fn 旧版账套升级后勾选备注持久化() {
         r.get::<_, i64>(0)
     })
     .unwrap()
-        == 6
+        == 7
     {
         c.execute_batch("alter table issues drop column evidence;alter table pending drop column note;alter table pending drop column tag;alter table pending drop column original_key;alter table marks drop column tag;alter table marks drop column note;update schema_version set version=4").unwrap();
     }
@@ -890,7 +890,7 @@ fn r01_父子差额及漏报不能核平() {
 ('B',202601,'202601',202601,202601,'1001','现金','',0,1000000,0,1000000,1,1,'','',''),
 ('B',202601,'202601',202601,202601,'100101','现金甲','',0,700000,0,700000,1,2,'','',''),
 ('B',202601,'202601',202601,202601,'2202','应付','',0,0,1000000,-1000000,1,3,'','','')").unwrap();
-    db::audit::run(&c, false, 202601).unwrap();
+    db::audit::refresh(&c, &[202601].into()).unwrap();
     assert!(q(&c, json!({"page":"体检"}))
         .rows
         .iter()
@@ -1078,13 +1078,40 @@ fn y07_十二期独立排名后仍可联查并导出十表() {
         json!({"tabId":"主表","ticket":v["ticket"],"index":rankings[11]["rows"][0][0][0]}),
     );
     req["batch"] = json!(true);
+    req["exportScope"] = json!("整表");
     req["rankMode"] = json!("latest");
     let suite = crate::analysis::Suite::build(s.db.as_mut().unwrap(), &req).unwrap();
-    let w = xlsx(
+    let mut w = xlsx(
         crate::analysis::excel::render(&suite.graph, &suite.sheets, &req, |_| Ok(())).unwrap(),
         "十表",
     );
-    assert_eq!(w.sheet_names().len(), 11);
+    let mut names = suite
+        .sheets
+        .iter()
+        .map(|t| t.title.clone())
+        .collect::<Vec<_>>();
+    names.push("计算基准".into());
+    assert_eq!(w.sheet_names(), names);
+    assert_eq!(names.len(), 15);
+    assert_eq!(
+        &names[..5],
+        ["资产结构", "负债结构", "权益结构", "资本结构", "损益结构"]
+    );
+    let values = w.worksheet_range("收入成本分析").unwrap();
+    assert_eq!(values[(2, 0)].to_string(), "营业收入");
+    assert_eq!(values[(2, 1)].to_string(), "100");
+    assert_eq!(values[(4, 1)].to_string(), "50");
+    assert!(w
+        .worksheet_formula("收入成本分析")
+        .unwrap()
+        .rows()
+        .flatten()
+        .any(|s| s.contains("B3-B4")));
+    assert!(w
+        .worksheet_range("计算基准")
+        .unwrap()
+        .rows()
+        .any(|r| r[1].to_string() == "资产合计"));
 }
 
 #[test]
@@ -1164,7 +1191,7 @@ fn r08_签名变化与旧账重复均可恢复标签备注() {
 fn r08_旧五版已有挂起记录原样保留() {
     let c = sample();
     let path = c.path().unwrap().to_string();
-    if db::audit::sets(&c, "select version from schema_version").unwrap()[0][0] == "6" {
+    if db::audit::sets(&c, "select version from schema_version").unwrap()[0][0] == "7" {
         c.execute_batch("alter table issues drop column evidence;alter table pending drop column note;alter table pending drop column tag;alter table pending drop column original_key;update schema_version set version=5").unwrap();
     }
     c.execute_batch("insert into pending(kind,summary,reason) values('凭证','旧签名','待核')")
@@ -1261,6 +1288,11 @@ insert into entries(k,p,rawp,firstp,cover,code,name,opening,dr,cr,closing,src,li
     assert_eq!(r["cells"][2], "借差 20.0000 贷差 0.0000");
     assert_eq!(r["bookAmount"], "200.0001");
     assert_eq!(r["refAmount"], "220.0001");
+    assert_eq!(r["status"], "有差异");
+    assert_eq!(
+        &r["cells"].as_array().unwrap()[9..],
+        &["220.0001", "0.00", "200.0001", "0.00", "20.00", "0.00"]
+    );
     assert_eq!(r["bookDr"], "200.0001");
     assert_eq!(r["refCr"], "0.00");
     assert_eq!(r["from"], 202601);
@@ -1284,6 +1316,7 @@ insert into entries(k,p,rawp,firstp,cover,code,name,opening,dr,cr,closing,src,li
     let r = get("202701", "跨年衔接");
     assert_eq!(r["bookAmount"], "4.00");
     assert_eq!(r["refAmount"], "5.00");
+    assert_eq!(r["delta"], "1.00");
     assert_eq!(r["adjustments"], json!(["2026-AA"]));
 }
 
@@ -1336,7 +1369,7 @@ fn r09_写盘中关账等待退出且不留下文件() {
 #[test]
 fn r02_升级旧账可直接查看原有体检金额() {
     let c = sample();
-    db::audit::run(&c, false, 202601).unwrap();
+    db::audit::refresh(&c, &[202601].into()).unwrap();
     let path = c.path().unwrap().to_owned();
     c.execute_batch("alter table issues drop column evidence; alter table pending drop column note;alter table pending drop column tag;alter table pending drop column original_key;update schema_version set version=5").unwrap();
     drop(c);
@@ -1490,7 +1523,7 @@ insert into entries(k,p,rawp,firstp,cover,code,dr,cr,src,line,v) values
 ('J',202601,'202601',202601,202601,'1001',1000001,0,1,9,'1'),
 ('J',202602,'202602',202602,202602,'1001',1000000,0,2,2,'2'),
 ('B',202602,'202602',202601,202602,'1001',2200001,0,3,5,'')").unwrap();
-    db::audit::run(&c, false, 202602).unwrap();
+    db::audit::refresh(&c, &[202602].into()).unwrap();
     let page = q(&c, json!({"page":"体检","search":"账表发生核对"}))
         .page(&c, 0)
         .unwrap();
@@ -1503,6 +1536,7 @@ insert into entries(k,p,rawp,firstp,cover,code,dr,cr,src,line,v) values
         .collect::<Vec<_>>();
     ids.sort();
     assert_eq!(ids, [1, 2]);
+    assert_eq!(r["rowCount"], 3);
     assert_eq!(r["refSources"][0]["file"], "累计余额");
 }
 
@@ -1513,9 +1547,30 @@ fn 批次二_整张带出不重复且多条件排除() {
     db::audit::mark(&mut c, "凭证", "v2").unwrap();
     db::audit::mark(&mut c, "分录", "1").unwrap();
     assert_eq!(q(&c, json!({"page":"分录清单"})).len(), 1);
-    assert_eq!(q(&c, json!({"page":"分录清单","includeWhole":true})).len(), 2);
-    assert_eq!(q(&c, json!({"page":"序时账","exclude":"冲","excludes":["余"]})).len(), 1);
+    assert_eq!(
+        q(&c, json!({"page":"分录清单","includeWhole":true})).len(),
+        2
+    );
+    assert_eq!(
+        q(
+            &c,
+            json!({"page":"序时账","exclude":"冲","excludes":["余"]})
+        )
+        .len(),
+        1
+    );
     let mut s = session(c);
-    let v = ask(&mut s, "query", json!({"q":{"page":"序时账","excludes":["余"]}}));
-    assert_eq!(ask(&mut s, "copyStart", json!({"epoch":v["epoch"],"rects":[],"mode":"整表"})), 3);
+    let v = ask(
+        &mut s,
+        "query",
+        json!({"q":{"page":"序时账","excludes":["余"]}}),
+    );
+    assert_eq!(
+        ask(
+            &mut s,
+            "copyStart",
+            json!({"epoch":v["epoch"],"rects":[],"mode":"整表"})
+        ),
+        3
+    );
 }

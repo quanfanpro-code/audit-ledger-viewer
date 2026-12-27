@@ -191,6 +191,17 @@ export async function verify({
     )
     assert.doesNotMatch(await page.innerText(), /72,078.00/)
   })
+  await test('调整期原文联查', async () => {
+    await nav('勾稽体检')
+    await btn('调整期核验').click()
+    await page.getByText('2026-AA', { exact: true }).dblclick()
+    await btn('查明细').click()
+    const grid = p.locator('main.front .grid:visible')
+    await grid.locator('[data-row-id]').first().waitFor()
+    assert.equal(await grid.getAttribute('aria-rowcount'), '1')
+    assert.match(await grid.innerText(), /记-9/)
+    await btn('原始期间 2026-AA ×').waitFor()
+  })
   await test('Y07', async () => {
     await analysis('往来及集中度分析')
     await label('比较方式').selectOption('分月分季度')
@@ -227,7 +238,7 @@ export async function verify({
       .waitFor({ timeout: 15000 })
     await promisify(execFile)(py, [
       '-c',
-      'import sys,openpyxl;assert len(openpyxl.load_workbook(sys.argv[1]).sheetnames)==11',
+      'import sys,openpyxl;w=openpyxl.load_workbook(sys.argv[1]);assert len(w.sheetnames)==15 and w.sheetnames[:5]==["资产结构","负债结构","权益结构","资本结构","损益结构"] and w.sheetnames[-1]=="计算基准";assert any(c.data_type=="f" for r in w["收入成本分析"] for c in r)',
       path,
     ])
   })

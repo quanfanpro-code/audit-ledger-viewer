@@ -37,6 +37,85 @@ pub fn defaults() -> Vec<Group> {
     }
     rules
 }
+pub(crate) fn upgrade(c: &Connection) -> Result<()> {
+    use crate::db::audit::sets;
+    let rows = sets(
+        c,
+        "SELECT rowid,yr,version,point,code,object,data FROM adjustments",
+    )?;
+    let mut targets = BTreeMap::<(String, String, String, String, String), Vec<usize>>::new();
+    let mut changes = vec![];
+    for (i, r) in rows.iter().enumerate() {
+        let mut options = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let obj = |dims: &str, party: &str| {
+            if r[5].contains(" / ") {
+                format!("{party} / {}", part(dims, &["合同"]).unwrap_or(""))
+            } else {
+                party.to_owned()
+            }
+        };
+        let mut stmt=c.prepare("SELECT o.dims,o.party,e.dims,e.party FROM original o JOIN entries e USING(id) WHERE o.code=?1 AND o.p/100=CAST(?2 AS INTEGER) AND o.k='H' AND (o.p<=CAST(?3 AS INTEGER) OR o.firstp=CAST(?3 AS INTEGER)+1)")?;
+        let mut rs = stmt.query([&r[4], &r[1], &r[3]])?;
+        while let Some(x) = rs.next()? {
+            let v = |n| x.get::<_, Option<String>>(n).map(Option::unwrap_or_default);
+            let old = obj(&v(0)?, &v(1)?);
+            let new = obj(&v(2)?, &v(3)?);
+            if old == r[5] {
+                options.insert(new.clone());
+            }
+            sources.insert((old, new));
+        }
+        if r[5].is_empty() && sources.is_empty() {
+            options.insert(String::new());
+        }
+        let mut target = None;
+        if options.len() == 1 {
+            let to = options.pop_first().unwrap();
+            let key = |s: String| (r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone(), s);
+            let many = sources.iter().any(|(a, b)| b == &to && a != &r[5]);
+            let occupied = rows
+                .iter()
+                .any(|x| x[1..5] == r[1..5] && x[5] == to && x[0] != r[0]);
+            targets.entry(key(to.clone())).or_default().push(i);
+            if !many && !occupied {
+                target = Some(to)
+            }
+        }
+        changes.push(target);
+    }
+    for ids in targets.values().filter(|v| v.len() > 1) {
+        for &i in ids {
+            changes[i] = None;
+        }
+    }
+    for (r, to) in rows.iter().zip(changes) {
+        let mut data: Value = serde_json::from_str(&r[6])?;
+        let valid =
+            data.get("id").is_none() || data["id"] == json!([r[3].parse::<i64>()?, r[4], r[5]]);
+        if let Some(to) = to.filter(|_| valid) {
+            if to != r[5] {
+                if data.get("id").is_some() {
+                    data["id"][2] = json!(to);
+                }
+                c.execute(
+                    "UPDATE adjustments SET object=?,data=? WHERE rowid=?",
+                    params![to, data.to_string(), r[0]],
+                )?;
+            }
+            let saved:String=c.query_row("SELECT data FROM adjustments WHERE yr=? AND version=? AND point=? AND code=? AND object=?",params![r[1],r[2],r[3],r[4],to],|x|x.get(0))?;
+            ensure!(
+                serde_json::from_str::<Value>(&saved)? == data,
+                "重分类内容改变"
+            );
+        } else {
+            c.execute("INSERT INTO pending(kind,summary,reason,original_key) VALUES('重分类',?,'升级后对象缺失、冲突或不唯一，已停用',?)",params![r[6],json!(r[1..6]).to_string()])?;
+            c.execute("DELETE FROM adjustments WHERE rowid=?", [&r[0]])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn save(c: &Connection, y: i64, v: &str, e: &Value) -> Result<Value> {
     let id = &e["id"];
     let p = id[0].as_i64().context("缺少时点")?;
@@ -82,6 +161,7 @@ pub fn apply(
     t: &mut Totals,
     v: &str,
     warnings: &mut BTreeSet<String>,
+    unavailable: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
     let aux = balance::for_reclass(c, q)?.rows;
     let mut out = vec![];
@@ -91,7 +171,7 @@ pub fn apply(
         ensure!(matches!(g.dir, -1 | 1), "请选择余额方向");
         let dest = target(&g.target, cat, local, g.dir)?;
         for (code, r) in local {
-            if !raw.contains_key(code) || g.source != *code && g.source != format!("@{}", r.item) {
+            if g.source != *code && g.source != format!("@{}", r.item) {
                 continue;
             }
             ensure!(
@@ -102,6 +182,20 @@ pub fn apply(
             );
             let contract = matches!(dest, "合同资产" | "合同负债")
                 || matches!(r.item.as_str(), "合同资产" | "合同负债");
+            if !raw.contains_key(code) && !unavailable.contains(&r.item) {
+                continue;
+            }
+            let mut block = |to: &str| {
+                unavailable.insert(r.item.clone());
+                unavailable.insert(to.to_owned());
+                if to == "合同负债" {
+                    unavailable.insert("其他流动负债".into());
+                }
+            };
+            if !raw.contains_key(code) {
+                block(dest);
+                continue;
+            }
             let main = crate::db::setting(c, &format!("rule:{code}"))?;
             if let Some(prev) = granularities.insert((code, g.dir), contract) {
                 ensure!(
@@ -191,6 +285,10 @@ pub fn apply(
                 objects.entry(String::new()).or_default().0 += raw[code] - sum;
                 unknown = true
             }
+            if (missing_aux || unknown) && !objects.values().any(|(n, _, _, _)| n.signum() == g.dir)
+            {
+                block(dest);
+            }
             if missing_aux || unknown {
                 warnings.insert(format!("{p} {code} 重分类待核，分户余额缺失或与总账不符"));
             }
@@ -242,6 +340,7 @@ pub fn apply(
                 let included = !pending && edit["include"].as_bool().unwrap_or(true);
                 let source=c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (min(p,p/100*100+12)<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?;
                 if pending {
+                    block(to);
                     warnings.insert(format!(
                         "{p} {code} 重分类待核，未纳入本项调整，请查看重分类明细"
                     ));

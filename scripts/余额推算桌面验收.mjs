@@ -10,7 +10,9 @@ import assert from 'node:assert/strict'
 
 const book = resolve(output, '余额推算-' + Date.now() + '.auditbook')
 copyFileSync(resolve(process.argv[2]), book, constants.COPYFILE_EXCL)
-const exe = resolve('src-tauri/target/debug/audit-ledger-viewer.exe')
+const exe = resolve(
+  process.argv[3] || 'src-tauri/target/debug/audit-ledger-viewer.exe',
+)
 console.log(book)
 for (const restart of [false, true]) {
   const server = createServer()
@@ -206,6 +208,10 @@ for (const restart of [false, true]) {
         .first()
         .waitFor()
       await nav('勾稽体检')
+      await p.getByText('体检总览', { exact: true }).waitFor()
+      const summary = await p.locator('.stage:visible').innerText()
+      assert.match(summary, /纯序时账，账表核对未执行/)
+      assert.doesNotMatch(summary, /账表发生核对[^\n]*已相符|账表已相符/)
       await p
         .getByText(/未与原余额表核对/)
         .first()

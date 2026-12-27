@@ -393,8 +393,8 @@ DELETE FROM allocation WHERE v IN (SELECT v FROM previous_pair);"))?;
         // 仅核对本次覆盖的同科目、同往来对象。各原始调整期影响12月末。
         c.execute_batch(&format!("CREATE TEMP TABLE IF NOT EXISTS stale_move(id INTEGER PRIMARY KEY);DELETE FROM stale_move;
  WITH versions AS (
- SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp) sig,1 n FROM entries WHERE (k,rawp) IN(SELECT k,rawp FROM revised) AND code IN(SELECT code FROM adjustments)
- UNION ALL SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp),-1 FROM stage WHERE (k,rawp) IN(SELECT k,rawp FROM revised) AND code IN(SELECT code FROM adjustments)
+ SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp) sig,1 n FROM entries WHERE (k,rawp,firstp) IN(SELECT k,rawp,firstp FROM revised) AND code IN(SELECT code FROM adjustments)
+ UNION ALL SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp),-1 FROM stage WHERE (k,rawp,firstp) IN(SELECT k,rawp,firstp FROM revised) AND code IN(SELECT code FROM adjustments)
  ),delta AS(SELECT k,p,code,dims,firstp,sig FROM versions GROUP BY k,p,code,sig HAVING sum(n)<>0)
  INSERT OR IGNORE INTO stale_move SELECT z.rowid FROM adjustments z JOIN delta d ON d.code=z.code AND d.p/100=z.yr
  WHERE (min(d.p,z.yr*100+12)<=z.point OR d.k IN ('B','H') AND d.firstp=z.point+1)

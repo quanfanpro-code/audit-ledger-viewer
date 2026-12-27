@@ -41,6 +41,9 @@ const FEES: [&str; 4] = ["销售费用", "管理费用", "研发费用", "财务
 #[derive(Default)]
 pub struct Frame {
     pub ids: Map<String, Id>,
+    version: String,
+    order: Vec<String>,
+    meaning: Map<String, Value>,
     pub bases: Map<String, String>,
     pub info: Set<String>,
     pub warnings: Set<String>,
@@ -64,7 +67,7 @@ impl Frame {
         let node = |k: &str| {
             let id = self.id(k);
             let n = &g.0[id];
-            let mut v = json!({"name":k,"id":id,"value":n.value,"reason":n.reason});
+            let mut v = json!({"name":k,"id":id,"value":n.value,"state":n.state,"reason":n.reason});
             if let Some(key) = match k {
                 "平均总资产" => Some("资产合计"),
                 "平均所有者权益" => Some("权益合计"),
@@ -149,9 +152,11 @@ impl Frame {
             } else {
                 12
             };
+            let days = g.input("期间月数×365", &(365 * months).to_string());
+            let year = g.input("全年月数", "12");
             self.ids.insert(
                 "周转折算天数".into(),
-                g.input("周转折算天数", &(365. * months as f64 / 12.).to_string()),
+                g.op("周转折算天数", "ratio", &[days, year]),
             );
         }
         for k in ["应收账款", "存货", "应付账款", "总资产"] {
@@ -262,6 +267,7 @@ fn frame(
     let mut same_forms = true;
     let mut blocked = false;
     let mut meanings = Map::new();
+    let mut presentation = Vec::new();
     let mut changed = Set::new();
     let mut allocations = Map::<(String, String), i128>::new();
     for y in p.from / 100..=p.to / 100 {
@@ -276,6 +282,20 @@ fn frame(
             )?
         };
         let v = strv(&r["version"]);
+        f.version = v.into();
+        let mut order = arr(&r["balance"])
+            .iter()
+            .chain(arr(&r["income"]))
+            .map(|x| strv(&x[0]).to_owned())
+            .collect::<Vec<_>>();
+        for k in &order {
+            f.meaning.insert(
+                k.clone(),
+                json!([r["catalog"][k], r["settings"]["forms"][k]]),
+            );
+        }
+        reports::merge_order(&mut order, &f.order);
+        f.order = order;
         f.plain = matches!(reports::VERSIONS[v][2].as_str(), Some("企业" | "小企业"));
         f.info.insert(format!(
             "{} · {}",
@@ -393,11 +413,29 @@ fn frame(
                         }
                         for dim in ["产品", "项目"] {
                             let label = |s: &str| {
-                                s.split('；').find_map(|x| {
-                                    x.split_once(':')
-                                        .filter(|(k, v)| *k == dim && !v.is_empty())
-                                        .map(|(_, v)| format!("{dim}：{v}"))
-                                })
+                                let values = s
+                                    .split('；')
+                                    .filter_map(|x| x.split_once(':'))
+                                    .filter(|(k, v)| k.contains(dim) && !v.is_empty())
+                                    .collect::<Vec<_>>();
+                                if let [(k, v)] = values.as_slice() {
+                                    Some(if *k == dim {
+                                        format!("{dim}：{v}")
+                                    } else {
+                                        format!("{dim}：{k}:{v}")
+                                    })
+                                } else if values.is_empty() {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "{dim}：{}",
+                                        values
+                                            .iter()
+                                            .map(|(k, v)| format!("{k}:{v}"))
+                                            .collect::<Vec<_>>()
+                                            .join("；")
+                                    ))
+                                }
                             };
                             if let Some(key) = label(dims) {
                                 *groups.entry(key).or_default() += *net as i128 - *removed as i128;
@@ -474,10 +512,24 @@ fn frame(
             {
                 continue;
             }
-            if strv(&row[1]).is_empty() && r["settings"]["forms"][k].is_null() {
-                continue;
-            }
-            let id = g.input(k, strv(&row[1]));
+            let id = if strv(&row[1]) == "0.00" && arr(&r["inactiveItems"]).iter().any(|x| x == k) {
+                g.blank(k, State::无业务, "本期无发生额和余额")
+            } else if !strv(&row[1]).is_empty() {
+                g.input(k, strv(&row[1]))
+            } else if arr(&r["missingIncome"]).iter().any(|x| x == k) {
+                g.blank(k, State::缺依据, "发生额或结转待核")
+            } else if !r["settings"]["forms"][k].is_null() {
+                if arr(&r["warnings"])
+                    .iter()
+                    .any(|x| strv(x) == format!("{k} 留空，公式除零"))
+                {
+                    g.blank(k, State::无法计算, "公式除零")
+                } else {
+                    g.blank(k, State::缺依据, "公式引用项目缺失")
+                }
+            } else {
+                g.blank(k, State::无业务, "本期无发生额")
+            };
             g.0[id].sources = source.get(k).cloned().unwrap_or_default();
             flows.entry(k.into()).or_default().push(id);
         }
@@ -524,7 +576,23 @@ fn frame(
                 {
                     continue;
                 }
-                let id = g.input(&label, strv(x));
+                let point = if label.starts_with("期初") {
+                    from - 1
+                } else {
+                    to
+                };
+                let id = if strv(x) == "0.00" && arr(&r["inactiveItems"]).iter().any(|x| x == k) {
+                    g.blank(&label, State::无业务, "本期无发生额和余额")
+                } else if !strv(x).is_empty() {
+                    g.input(&label, strv(x))
+                } else if arr(&r["missingBalance"][point.to_string()])
+                    .iter()
+                    .any(|x| x == k)
+                {
+                    g.blank(&label, State::缺依据, "余额、映射或重分类依据不完整")
+                } else {
+                    g.blank(&label, State::无业务, "本期无业务或余额")
+                };
                 g.0[id].sources = if label.starts_with("期初") {
                     &opening
                 } else {
@@ -539,6 +607,7 @@ fn frame(
         if a["kind"] == 7 || a["batch"] == true {
             parties::collect(c, &mut f, g, &r, from, to, parties, a)?
         }
+        presentation.extend_from_slice(arr(&r["presentationParts"]));
         last = r;
     }
     for key in &changed {
@@ -548,13 +617,15 @@ fn frame(
             .insert(format!("{key} 跨年名称、项目或方向不同，不合并该编码取数"));
     }
     if blocked {
-        flows.clear();
         for row in f.parties.values_mut() {
             row[3] = 0;
         }
     }
     f.ids.extend(accounts);
-    for (key, ids) in flows {
+    for (key, mut ids) in flows {
+        if ids.iter().any(|&i| g.0[i].state != State::无业务) {
+            ids.retain(|&i| g.0[i].state != State::无业务);
+        }
         let id = if ids.len() == 1 {
             ids[0]
         } else {
@@ -621,6 +692,13 @@ fn frame(
             f.ids.insert(k.clone(), g.input(&k, &money(n)));
         }
     }
+    let debt = g.op(
+        "负债和权益合计",
+        "sum",
+        &[f.id("负债合计"), f.id("权益合计")],
+    );
+    f.ids.insert("负债和权益合计".into(), debt);
+    last["presentationParts"] = Value::Array(presentation);
     connect(g, &f.ids, &last, same_forms && !blocked)?;
     for k in ["资产合计", "权益合计", "负债合计"] {
         let key = format!("期初{k}");
@@ -638,7 +716,7 @@ fn frame(
     let amounts = FEES
         .iter()
         .map(|k| f.id(k))
-        .filter(|&id| g.0[id].value.is_some())
+        .filter(|&id| id != 0 && g.0[id].state != State::无业务)
         .collect::<Vec<_>>();
     if !amounts.is_empty() {
         f.ids
@@ -661,7 +739,10 @@ fn bind(g: &mut Graph, id: Id, op: &str, mut ids: Vec<Id>) {
     if id == 0 || g.0[id].value.is_none() {
         return;
     }
-    ids.retain(|&i| g.0[i].value.is_some());
+    ids.retain(|&i| i != 0 && g.0[i].state != State::无业务);
+    if ids.iter().any(|&i| g.0[i].value.is_none()) {
+        return;
+    }
     if ids.is_empty() || ids.contains(&id) {
         return;
     }
@@ -697,7 +778,7 @@ fn connect(g: &mut Graph, ids: &Map<String, Id>, r: &Value, custom: bool) -> Res
             bind(g, get(&name), "sum", deps)
         }
     }
-    let debt = g.op("负债和权益合计", "sum", &[get("负债合计"), get("权益合计")]);
+    let debt = get("负债和权益合计");
     bind(g, get("平衡差额"), "sub", vec![get("资产合计"), debt]);
     for k in ["营业利润", "利润总额", "净利润", "本年净收益", "收支净额"] {
         if get(k) == 0 {
@@ -734,28 +815,53 @@ fn connect(g: &mut Graph, ids: &Map<String, Id>, r: &Value, custom: bool) -> Res
         bind(g, get(k), "sum", vec![get(plus), minus])
     }
     if get("经营利润") != 0 {
-        for category in ["经营类别", "筹资类别", "投资类别", "所得税费用类"] {
-            let mut deps = Vec::new();
-            for (item, &id) in ids {
-                if !matches!(r["catalog"][item]["kind"].as_str(), Some("收入" | "费用"))
-                    || g.0[id].value.is_none()
-                {
-                    continue;
-                }
-                let class = match item.as_str() {
-                    "所得税费用" => "所得税费用类",
-                    "投资收益" | "公允价值变动收益" => "投资类别",
-                    "财务费用" => "筹资类别",
-                    _ => "经营类别",
+        // 单一归属直接引用表内项目。混合归属由同一批分项分别驱动项目和列报类别。
+        let mut items = Map::<&str, Vec<&Value>>::new();
+        for part in arr(&r["presentationParts"]) {
+            items.entry(strv(&part["item"])).or_default().push(part);
+        }
+        let mut groups = Map::<&str, Vec<Id>>::new();
+        for (item, parts) in items {
+            let first = parts[0];
+            let mixed = parts
+                .iter()
+                .any(|p| p["category"] != first["category"] || p["sign"] != first["sign"]);
+            let mut detail = vec![];
+            for part in parts {
+                let category = strv(&part["category"]);
+                let id = if mixed {
+                    let name = format!("{item} · {category} · 科目:{}", strv(&part["code"]));
+                    let id = g.input(&name, strv(&part["amount"]));
+                    if let Some(key) = part["disclosure"].as_str() {
+                        let disclosure = if part["disclosureSign"] == -1 {
+                            g.op("披露方向", "neg", &[id])
+                        } else {
+                            id
+                        };
+                        groups.entry(key).or_default().push(disclosure);
+                    }
+                    detail.push(id);
+                    id
+                } else {
+                    get(item)
                 };
-                if category == class {
-                    deps.push(if r["catalog"][item]["add"] == -1 {
+                if id != 0 {
+                    let signed = if part["sign"] == -1 {
                         g.op("减项", "neg", &[id])
                     } else {
                         id
-                    })
+                    };
+                    groups.entry(category).or_default().push(signed);
+                }
+                if !mixed {
+                    break;
                 }
             }
+            if mixed {
+                bind(g, get(item), "sum", detail)
+            }
+        }
+        for (category, deps) in groups {
             bind(g, get(category), "sum", deps)
         }
     }
@@ -804,7 +910,12 @@ fn connect(g: &mut Graph, ids: &Map<String, Id>, r: &Value, custom: bool) -> Res
                     if sign == 1 {
                         get(k)
                     } else {
-                        g.op("减项", "neg", &[get(k)])
+                        let id = get(k);
+                        if id == 0 || g.0[id].state == State::无业务 {
+                            0
+                        } else {
+                            g.op("减项", "neg", &[id])
+                        }
                     }
                 })
                 .collect();
@@ -872,8 +983,74 @@ pub fn settings(c: &Connection, a: &Value) -> Result<Value> {
         }
         prefs["baseRev"] = json!(rev + 1);
         db::put(&tx, "财务分析", &prefs.to_string())?;
+        if a.get("aliases").is_some() {
+            db::audit::refresh_where(&tx, "dims!=''")?;
+        }
     }
     tx.commit()?;
     Ok(prefs)
 }
 pub use parties::import;
+pub fn check_aliases(c: &Connection) -> Result<()> {
+    let raw = db::setting(c, "财务分析")?;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let mut prefs: Value = serde_json::from_str(&raw)?;
+    let aliases = arr(&prefs["aliases"]);
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let dir = parties::directory(c)?;
+    let objects = arr(&dir["objects"]);
+    let book = db::setting(c, "账簿")?;
+    if parties::validate(objects, aliases, &book).is_ok() {
+        return Ok(());
+    }
+    // 只停用无效行及冲突双方，保留其余独立规则和原配置。
+    let mut invalid = Set::new();
+    let mut owners = Map::new();
+    let mut labels = Map::<&str, Set<&str>>::new();
+    for (i, row) in aliases.iter().enumerate() {
+        if let Ok(keys) = parties::validate(objects, std::slice::from_ref(row), &book) {
+            for k in keys.into_keys() {
+                if let Some(j) = owners.insert(k, i) {
+                    invalid.extend([j, i]);
+                }
+            }
+            labels
+                .entry(strv(&row["id"]))
+                .or_default()
+                .insert(strv(&row["label"]));
+        } else {
+            invalid.insert(i);
+        }
+    }
+    let kept = aliases
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| !invalid.contains(i) && labels[strv(&r["id"])].len() == 1)
+        .map(|(_, r)| r)
+        .collect::<Vec<_>>();
+    c.execute("INSERT INTO pending(kind,original_key,summary,reason) VALUES('客商合并规则','财务分析',?,'来源缺失或归并冲突，受影响规则已停用')",[raw])?;
+    prefs["aliases"] = json!(kept);
+    db::put(c, "财务分析", &prefs.to_string())?;
+    Ok(())
+}
+
+pub fn active_aliases(c: &Connection) -> Result<parties::Aliases> {
+    let raw = db::setting(c, "财务分析")?;
+    if raw.is_empty() {
+        return Ok(Map::new());
+    }
+    let prefs: Value = serde_json::from_str(&raw)?;
+    if arr(&prefs["aliases"]).is_empty() {
+        return Ok(Map::new());
+    }
+    Ok(parties::validate(
+        arr(&parties::directory(c)?["objects"]),
+        arr(&prefs["aliases"]),
+        &db::setting(c, "账簿")?,
+    )
+    .unwrap_or_default())
+}

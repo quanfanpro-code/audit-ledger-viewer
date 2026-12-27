@@ -644,6 +644,19 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         }
     }
     let mut missing = false;
+    let mut invalid = BTreeMap::<i64, BTreeSet<String>>::new();
+    let mut invalid_income = BTreeSet::<String>::new();
+    let mut reliability = json!({});
+    let mut parts = vec![];
+    let mut inactive = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut pending_close = BTreeSet::new();
+    for row in sets(c,&format!("SELECT DISTINCT code FROM closing z JOIN entries e USING(id) WHERE p BETWEEN {from} AND {end} AND z.why LIKE '%待核%'
+      AND (z.why!='权益变动待核' OR EXISTS(SELECT 1 FROM entries j JOIN closing x USING(id) WHERE j.v=e.v AND x.why='损益待核'))
+      AND NOT EXISTS (SELECT 1 FROM entries j JOIN closing x USING(id) WHERE j.v=e.v GROUP BY j.v
+        HAVING sum(x.manual)>0 AND sum(CASE WHEN x.why='权益变动待核' THEN ifnull(j.dr,0)-ifnull(j.cr,0) ELSE x.amt END)=0)"))?{pending_close.insert(row[0].clone());}
+    let mut bad_direct = false;
+
     // 发生额统一从余额查询取。序时账另按借、贷两边核验覆盖，不能用个别月份替换整个区间。
     let mut uncertain = false;
     let mut journal = BTreeMap::new();
@@ -746,21 +759,47 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             if point == to && (inferred || rule.as_ref().is_none_or(|x| x.kind == "取消")) {
                 pending.push(json!({"code":code,"name":name,"opening":signed(r,4)?.map(money),"closing":signed(r,8)?.map(money),"dr":r[6],"cr":r[7]}));
             }
-            let Some(rule) = rule else {
-                if root(name) == "以前年度损益调整"
-                    && signed(r, if open { 4 } else { 8 })? == Some(0)
-                {
+            let cancelled = rule.as_ref().is_some_and(|x| x.kind == "取消");
+            let Some(rule) = rule.filter(|_| !cancelled) else {
+                let amount = signed(r, if open { 4 } else { 8 })?;
+                if root(name) == "以前年度损益调整" && amount == Some(0) && !cancelled {
                     continue;
                 }
-                warnings.insert(format!("{code} {name} 未映射"));
-                incomplete = true;
+                let reason = if cancelled {
+                    "已取消映射"
+                } else {
+                    "未映射"
+                };
+                warnings.insert(format!("{code} {name} {reason}"));
+                let class = by_code(&cat, code, v).map(|x| x.kind);
+                if amount != Some(0) {
+                    match class.as_deref() {
+                        Some(k @ ("资产" | "负债" | "权益")) => {
+                            unavailable.insert(format!("{k}合计"));
+                        }
+                        _ => incomplete = true,
+                    }
+                }
+                if point == to
+                    && (val(&r[6])? != 0 || val(&r[7])? != 0)
+                    && !matches!(class.as_deref(), Some("资产" | "负债" | "权益"))
+                {
+                    invalid_income.insert(profit.into());
+                    uncertain = true;
+                }
+                if point == to || point == from - 1 {
+                    let axis = if point == to { "closing" } else { "opening" };
+                    reliability[code][axis] = json!("缺依据");
+                    reliability[code][format!("{axis}Reason")] = json!(reason);
+                    if point == to {
+                        for k in ["movement", "closingTransfer", "reclass"] {
+                            reliability[code][k] = json!("缺依据");
+                            reliability[code][format!("{k}Reason")] = json!(reason);
+                        }
+                    }
+                }
                 continue;
             };
-            if rule.kind == "取消" {
-                warnings.insert(format!("{code} {name} 已取消映射"));
-                incomplete = true;
-                continue;
-            }
             let item = rule.item.as_str();
             ensure!(
                 cat.get(item).is_some_and(|x| x.kind == rule.kind)
@@ -772,6 +811,17 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             local.insert(code.clone(), rule.clone());
             accounts.insert(code.clone(), rule.clone());
             let balance = signed(r, if open { 4 } else { 8 })?;
+            if point == from - 1 || point == to {
+                let axis = if point == to { "closing" } else { "opening" };
+                reliability[code][axis] = if balance.is_some() {
+                    json!("有效数值")
+                } else {
+                    json!("缺依据")
+                };
+                if balance.is_none() {
+                    reliability[code][format!("{axis}Reason")] = json!(r[13]);
+                }
+            }
             if balance.is_none() {
                 warnings.insert(format!("{point} {code} 余额待核 · {}", r[13]));
                 missing = true;
@@ -832,6 +882,18 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             }
             let (removed, pending) = excluded.get(code).copied().unwrap_or_default();
             let (dr, cr) = (val(&r[6])?, val(&r[7])?);
+            if point == to {
+                if !journal.contains_key(code)
+                    && dr == 0
+                    && cr == 0
+                    && signed(r, 4)? == Some(0)
+                    && balance == Some(0)
+                {
+                    inactive.insert(item.to_owned());
+                } else {
+                    active.insert(item.to_owned());
+                }
+            }
             let net = dr.checked_sub(cr).context("发生额超限")?;
             let (jd, jc) = journal.get(code).copied().unwrap_or_default();
             if point == to
@@ -843,6 +905,35 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 ));
             }
             let shown = (net - removed) * rule.side * rule.show;
+            let flow_missing = r[6].is_empty() && !idle.contains_key(code);
+            let closing_missing =
+                pending_close.contains(code) || rule.profit() && dr != jd && cr != jc;
+            if point == to {
+                reliability[code]["movement"] = json!(if flow_missing {
+                    "缺依据"
+                } else {
+                    "有效数值"
+                });
+                reliability[code]["closingTransfer"] = json!(if closing_missing {
+                    "缺依据"
+                } else {
+                    "有效数值"
+                });
+                reliability[code]["reclass"] = json!(if cfg.enabled {
+                    "有效数值"
+                } else {
+                    "不适用"
+                });
+                if flow_missing {
+                    reliability[code]["movementReason"] = json!("缺少区间发生额");
+                }
+                if closing_missing {
+                    reliability[code]["closingTransferReason"] = json!("结转凭证或金额待核");
+                }
+                if pending_close.contains(code) && !rule.profit() {
+                    bad_direct = true;
+                }
+            }
             let source = if rule.profit() {
                 let key = if nonprofit {
                     if restricted(name) {
@@ -856,33 +947,51 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 put(&mut t, key, -n)?;
                 put(&mut t, "其中：未结转本期损益", -n)?;
                 if point == to {
-                    if r[6].is_empty() && !idle.contains_key(code) {
-                        warnings.insert(format!("{code} 区间发生额缺失"));
-                        continue;
+                    let category = if name.contains("终止经营") {
+                        "终止经营"
+                    } else if item == "所得税费用" {
+                        "所得税费用类"
+                    } else if matches!(item, "投资收益" | "公允价值变动收益")
+                        || name.contains("利息收入")
+                    {
+                        "投资类别"
+                    } else if item == "财务费用" {
+                        "筹资类别"
+                    } else {
+                        "经营类别"
+                    };
+                    if v == "一般企业·2026列报" {
+                        parts.push(json!({"code":code,"item":item,"category":category,"sign":rule.add,"amount":if flow_missing||closing_missing{None}else{Some(money(shown))}}));
                     }
-                    // 无凭证支持的双向发生可能是结转、退回或冲销，不能把抵消后的净额当作本期成果。
-                    if dr != jd && cr != jc {
+                    if flow_missing || closing_missing {
                         uncertain = true;
-                        warnings.insert(format!(
-                            "{code} 损益双向发生缺少对应凭证，结转待核，利润表暂不出数"
-                        ));
+                        warnings.insert(format!("{code} 损益双向发生缺少对应凭证或区间发生额缺失，结转待核，相关利润表项目暂不出数"));
+                        for k in [item, profit] {
+                            invalid_income.insert(k.into());
+                        }
+                        invalid_income.insert(format!("科目:{code}"));
+                        if item != "所得税费用" {
+                            invalid_income.insert("利润总额".into());
+                            if !matches!(item, "营业外收入" | "营业外支出") {
+                                invalid_income.insert("营业利润".into());
+                            }
+                        }
+                        if v == "一般企业·2026列报" {
+                            invalid_income.insert(category.into());
+                        }
+                        if nonprofit {
+                            invalid_income.insert(format!("{}合计", rule.kind));
+                            invalid_income.insert(format!("{key}·收支净额"));
+                        }
+                        if item == "财务费用" {
+                            invalid_income
+                                .extend(["其中：利息收入".into(), "其中：利息费用".into()]);
+                        }
+                        continue;
                     }
                     put(&mut income, item, shown)?;
                     put(&mut income, profit, shown * rule.add)?;
                     if v == "一般企业·2026列报" {
-                        let category = if name.contains("终止经营") {
-                            "终止经营"
-                        } else if item == "所得税费用" {
-                            "所得税费用类"
-                        } else if matches!(item, "投资收益" | "公允价值变动收益")
-                            || name.contains("利息收入")
-                        {
-                            "投资类别"
-                        } else if item == "财务费用" {
-                            "筹资类别"
-                        } else {
-                            "经营类别"
-                        };
                         put(&mut income, category, shown * rule.add)?;
                         if matches!(item, "财务费用" | "投资收益" | "公允价值变动收益")
                         {
@@ -905,6 +1014,11 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                                 },
                                 |s| s == sub,
                             ) {
+                                if v == "一般企业·2026列报" {
+                                    let part = parts.last_mut().unwrap();
+                                    part["disclosure"] = json!(format!("其中：{sub}"));
+                                    part["disclosureSign"] = json!(rule.side * rule.show * if sub == "利息收入" { -1 } else { 1 });
+                                }
                                 put(
                                     &mut income,
                                     &format!("其中：{sub}"),
@@ -966,36 +1080,68 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 &mut t,
                 v,
                 &mut warnings,
+                &mut unavailable,
             )?);
             category_totals(&mut t, &cat)?;
             ensure!(t["平衡差额"] == before, "重分类导致平衡差额变化");
         }
-        if !unavailable.is_empty() || local.is_empty() || incomplete {
-            for key in unavailable {
-                t.remove(&key);
-            }
-            for key in ["平衡差额", "资产合计", "负债合计", "权益合计"] {
-                t.remove(key);
+        if matches!(
+            VERSIONS[v][2].as_str(),
+            Some("企业" | "小企业" | "民非" | "农集")
+        ) {
+            for k in ["资产", "负债"] {
+                for (prefix, is_current) in [("流动", true), ("非流动", false)] {
+                    let n = t
+                        .iter()
+                        .filter(|(s, _)| {
+                            current(s) == is_current && cat.get(*s).is_some_and(|r| r.kind == k)
+                        })
+                        .map(|(_, n)| i128::from(*n))
+                        .sum::<i128>();
+                    t.insert(format!("{prefix}{k}合计"), n.try_into()?);
+                }
             }
         }
+        if point == to && cfg.enabled {
+            for (code, rule) in &local {
+                if unavailable.contains(&rule.item) && !rule.profit() {
+                    reliability[code]["reclass"] = json!("缺依据");
+                    reliability[code]["reclassReason"] = json!("往来分户、目标或税额待核");
+                }
+            }
+        }
+        for class in ["资产", "负债", "权益"] {
+            let total = format!("{class}合计");
+            let unknown = rows.is_empty() || incomplete || unavailable.contains(&total);
+            let mut bad = unknown;
+            for (prefix, is_current) in [("流动", true), ("非流动", false)] {
+                if unknown
+                    || unavailable.iter().any(|k| {
+                        cat.get(k).is_some_and(|r| r.kind == class) && current(k) == is_current
+                    })
+                {
+                    bad = true;
+                    let key = format!("{prefix}{total}");
+                    if t.contains_key(&key) {
+                        unavailable.insert(key);
+                    }
+                }
+            }
+            if bad
+                || class == "权益"
+                    && (unavailable.contains(retained)
+                        || unavailable.contains("其中：未结转本期损益"))
+            {
+                unavailable.insert(total);
+                unavailable.insert("平衡差额".into());
+            }
+        }
+        for key in &unavailable {
+            t.remove(key);
+        }
+        invalid.insert(point, unavailable);
         if let Some(&n) = t.get("平衡差额").filter(|&&n| n != 0) {
             warnings.insert(format!("{point} 资产负债表不平，差额 {} 元", money(n)));
-        }
-        if t.contains_key("资产合计") && matches!(VERSIONS[v][2].as_str(), Some("企业" | "小企业"))
-        {
-            for k in ["资产", "负债"] {
-                let n = t
-                    .iter()
-                    .filter(|(s, _)| current(s) && cat.get(*s).is_some_and(|r| r.kind == k))
-                    .map(|(_, v)| *v as i128)
-                    .sum::<i128>();
-                let n = i64::try_from(n)?;
-                t.insert(format!("流动{k}合计"), n);
-                t.insert(
-                    format!("非流动{k}合计"),
-                    t[&format!("{k}合计")].checked_sub(n).context("金额超限")?,
-                );
-            }
         }
         totals.insert(point, t);
     }
@@ -1038,7 +1184,8 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         let delta = get(&direct, key);
         let calc = begin + net + delta;
         let actual = get(closing, key);
-        let known = initial.contains_key(key) && closing.contains_key(key) && !uncertain;
+        let known =
+            initial.contains_key(key) && closing.contains_key(key) && !uncertain && !bad_direct;
         if known && actual != calc {
             warnings.insert(format!(
                 "{key} 勾稽差额 {} 元，请核对损益结转及直接变动",
@@ -1049,8 +1196,12 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             key,
             initial.get(key).copied().map(money).unwrap_or_default(),
             if uncertain { String::new() } else { money(net) },
-            money(delta),
-            if !uncertain && initial.contains_key(key) {
+            if bad_direct {
+                String::new()
+            } else {
+                money(delta)
+            },
+            if !uncertain && !bad_direct && initial.contains_key(key) {
                 money(calc)
             } else {
                 String::new()
@@ -1143,15 +1294,56 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             income.insert(name.into(), total.try_into()?);
         }
     }
-    if uncertain {
-        income.clear();
-        trace.retain(|r| !accounts[r[1].as_str().unwrap()].profit());
+    for (total, keys) in [
+        ("利息净收入", &["利息收入", "利息支出"][..]),
+        (
+            "手续费及佣金净收入",
+            &["手续费及佣金收入", "手续费及佣金支出"],
+        ),
+        ("经营利润", &["经营类别"]),
+        ("经营及投资利润", &["经营利润", "投资类别"]),
+        (
+            "持续经营利润",
+            &["经营及投资利润", "筹资类别", "所得税费用类"],
+        ),
+    ] {
+        if keys.iter().any(|k| invalid_income.contains(*k)) {
+            invalid_income.insert(total.into());
+        }
+    }
+    for &(total, keys) in SUBTOTALS {
+        if keys.iter().any(|(k, _)| invalid_income.contains(*k)) {
+            invalid_income.insert(total.into());
+        }
+    }
+    if farm && (bad_direct || uncertain || !initial.contains_key(retained)) {
+        invalid_income.insert("年末未分配收益".into());
+    }
+    if nonprofit && (bad_direct || uncertain) {
+        invalid_income.insert("净资产变动额".into());
+        for key in ["限定性净资产", "非限定性净资产"] {
+            invalid_income.insert(format!("{key}·本期变动"));
+            invalid_income.insert(format!("{key}·期末"));
+        }
+    }
+    for k in &invalid_income {
+        income.remove(k);
+    }
+    for (code, rule) in &accounts {
+        if !rule.profit() && invalid[&to].contains(&rule.item) {
+            income.remove(&format!("科目:{code}"));
+        }
     }
     let mut env = income.clone();
     env.extend(closing.clone());
     for k in cfg.forms.keys() {
         ensure!(
-            !cat.contains_key(k) && !env.contains_key(k) && !k.trim().is_empty(),
+            k != "负债和权益合计"
+                && !cat.contains_key(k)
+                && !env.contains_key(k)
+                && !invalid_income.contains(k)
+                && !invalid[&to].contains(k)
+                && !k.trim().is_empty(),
             "自定义项目不得覆盖内置项目"
         )
     }
@@ -1195,6 +1387,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     let mut bs = totals
         .values()
         .flat_map(|t| t.keys())
+        .chain(invalid.values().flatten())
         .chain(cat.iter().filter(|(_, r)| !r.profit()).map(|(n, _)| n))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1210,7 +1403,9 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     let industry = VERSIONS[v][2].as_str().unwrap();
     let financial = matches!(industry, "银行" | "证券" | "保险");
     bs.retain(|row| {
-        if row[1..].iter().any(|x| !x.is_empty()) {
+        if invalid.values().any(|items| items.contains(&row[0]))
+            || row[1..].iter().any(|x| !x.is_empty())
+        {
             return true;
         }
         match row[0].as_str() {
@@ -1273,6 +1468,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     let mut pl = income
         .keys()
         .chain(cfg.forms.keys())
+        .chain(invalid_income.iter().filter(|k| !k.starts_with("科目:")))
         .chain(cat.iter().filter(|(_, r)| r.profit()).map(|(n, _)| n))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1284,7 +1480,8 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     pl.retain(|row| {
-        !row[1].is_empty()
+        invalid_income.contains(&row[0])
+            || !row[1].is_empty()
             || match row[0].as_str() {
                 "研发费用" | "勘探费用" => industry == "企业",
                 "净敞口套期损益" | "套期损益" | "公允价值变动收益" | "汇兑损益" | "其他收益" => {
@@ -1315,6 +1512,11 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     });
     let result = json!({"version":v,"versions":&*VERSIONS,"title":VERSIONS[v][3],"settings":cfg,"catalog":cat,"names":names,"accounts":accounts,"points":points,"balance":bs,"income":pl,"checks":checks,"trace":trace,"openingTrace":opening_trace,"detail":detail,"warnings":warnings,"incomePending":uncertain});
     let mut result = result;
+    result["inactiveItems"] = json!(inactive.difference(&active).collect::<Vec<_>>());
+    result["reliability"] = reliability;
+    result["missingBalance"] = json!(invalid);
+    result["missingIncome"] = json!(invalid_income);
+    result["presentationParts"] = json!(parts);
     result["inputs"] = json!(inputs);
     result["coverage"] = json!(coverage);
     result["pending"] = json!(pending);
@@ -1392,17 +1594,27 @@ pub fn reports_multi_year(c: &mut Connection, a: &Value) -> Result<Value> {
         let mut rows: Vec<Vec<Value>> = Vec::new();
         // 从最新年开始。倒序遍历旧表，把独有项目插到下一共同项目之前，金额列仍按请求顺序。
         for &i in &priority {
-            let mut at = rows.len();
-            for row in cols[i][k].as_array().context("缺少报表项目")?.iter().rev() {
-                let index = if let Some(j) = rows.iter().position(|r| r[0] == row[0]) {
-                    at = at.min(j);
-                    j
-                } else {
+            let source = cols[i][k].as_array().context("缺少报表项目")?;
+            let mut names = rows
+                .iter()
+                .map(|r| r[0].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            merge_order(
+                &mut names,
+                &source
+                    .iter()
+                    .map(|r| r[0].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            for (j, name) in names.iter().enumerate() {
+                if rows.get(j).is_none_or(|r| r[0] != *name) {
                     let mut cells = vec![Value::Null; cols.len() + 1];
-                    cells[0] = row[0].clone();
-                    rows.insert(at, cells);
-                    at
-                };
+                    cells[0] = json!(name);
+                    rows.insert(j, cells);
+                }
+            }
+            for row in source {
+                let index = rows.iter().position(|r| r[0] == row[0]).unwrap();
                 rows[index][i + 1] = row
                     .as_array()
                     .and_then(|r| r.last())
@@ -1535,4 +1747,15 @@ pub fn preview_mapping_change(c: &mut Connection, a: &Value) -> Result<Value> {
 pub fn patch_mapping(c: &mut Connection, a: &Value) -> Result<Value> {
     ensure!(a["readOnly"] != true, "只读状态不能保存");
     mapping(c, a, true)
+}
+
+pub(crate) fn merge_order(names: &mut Vec<String>, older: &[String]) {
+    let mut at = names.len();
+    for name in older.iter().rev() {
+        if let Some(j) = names.iter().position(|x| x == name) {
+            at = at.min(j);
+        } else {
+            names.insert(at, name.clone());
+        }
+    }
 }
