@@ -183,11 +183,7 @@ impl Session {
                 ensure!(a["ticket"].as_u64() == Some(self.finance_id), "请刷新分析");
                 self.finance.as_ref().context("请刷新分析")?.explain(index)
             }
-            "reports" => {
-                let mut result = crate::reports::run(c, &a)?;
-                result["coverage"] = json!(crate::analysis::report_period(c, &a)?);
-                Ok(result)
-            }
+            "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
             "tags" => crate::closing::edit(c, &a),

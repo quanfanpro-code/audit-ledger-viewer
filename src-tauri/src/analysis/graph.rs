@@ -15,7 +15,6 @@ pub fn calc(op: &str, v: &[f64]) -> Option<f64> {
         "pp" => (x - y) * 100.,
         "ratio" => x / y,
         "turn" => x / y * v[2],
-        "days" => 365. / x,
         "rate" => (x - y) / y.abs(),
         "cagr" if x > 0. && y > 0. && v[2] > 0. => (x / y).powf(1. / v[2]) - 1.,
         _ => return None,
@@ -154,7 +153,6 @@ pub fn expression(op: &str, a: &[String]) -> String {
         "mul" => a.join("*"),
         "ratio" => format!("{x}/{y}"),
         "turn" => format!("{x}/{y}*{}", a[2]),
-        "days" => format!("365/{x}"),
         "rate" => format!("({x}-{y})/ABS({y})"),
         "cagr" => format!(r#"IF(MIN({x},{y},{0})>0,({x}/{y})^(1/{0})-1,"")"#, a[2]),
         _ => {

@@ -596,3 +596,251 @@ fn 待核修复_同一余额日不随查询起月改变() {
         assert_eq!(d["amount"], "10.00");
     }
 }
+
+fn 查损益(t: &Value, k: &str) -> String {
+    t["income"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x[0] == k)
+        .and_then(|x| x[1].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+fn 查指标(s: &crate::analysis::Suite, kind: usize, name: &str) -> Option<f64> {
+    let sheet = &s.sheets[kind];
+    let row = sheet.names.iter().position(|v| v == name)?;
+    s.graph.0[sheet.rows[row][0]].value
+}
+
+#[test]
+fn 防静默_不同月份账表互补() {
+    let mut c = fresh();
+    let b=sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,100,0,100\n202501,6001,主营业务收入,0,0,100,-100\n202502,1002,银行存款,100,60,0,160\n202502,6001,主营业务收入,-100,0,60,-160");
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250201,1,1002,银行存款,销售,60,\n20250201,1,6001,主营业务收入,销售,,60");
+    save(&mut c, vec![b, j]);
+    let a = json!({"from":202501,"to":202502,"batch":true});
+    let r = reports::run(&mut c, &a).unwrap();
+    assert_eq!(查损益(&r, "营业收入"), "160.00", "{}", r["warnings"]);
+    assert_eq!(r["checks"][0][6], "0.00");
+    let s = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    for k in [1, 2, 3, 5, 6, 8, 9] {
+        assert_eq!(查指标(&s, k, "营业收入"), Some(160.));
+    }
+    assert!(s.sheets[7].note.contains("待核"));
+}
+
+#[test]
+fn 防静默_只有结转后的余额表() {
+    let mut c = fresh();
+    let b=sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,100,40,60\n202501,6001,主营业务收入,0,100,100,0\n202501,6401,主营业务成本,0,40,40,0\n202501,4103,本年利润,0,40,100,-60");
+    save(&mut c, vec![b]);
+    let a = json!({"from":202501,"to":202501,"batch":true});
+    let r = reports::run(&mut c, &a).unwrap();
+    assert_eq!(查损益(&r, "净利润"), "", "{}", r["warnings"]);
+    assert!(r["warnings"].to_string().contains("结转"));
+    let s = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    assert!(s.sheets.iter().all(|x| x.note.contains("待核")));
+    assert_eq!(查指标(&s, 9, "净利润"), None);
+}
+
+#[test]
+fn 防静默_借贷差异对冲也提示() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,90,0,90\n202501,6001,主营业务收入,0,10,100,-90"),sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,1002,银行存款,收款,90,\n20250101,1,6001,主营业务收入,销售,,90")]);
+    let r = reports::run(&mut c, &json!({"from":202501,"to":202501})).unwrap();
+    assert!(
+        r["warnings"].to_string().contains("账表"),
+        "{}",
+        r["warnings"]
+    );
+}
+
+#[test]
+fn 防静默_上下级少一笔不被平衡掩盖() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,100,0,100\n202501,100201,银行甲,0,70,0,70\n202501,6001,主营业务收入,0,0,100,-100\n202501,600101,销售甲,0,0,70,-70")]);
+    let r = reports::run(&mut c, &json!({"from":202501,"to":202501})).unwrap();
+    assert!(
+        r["warnings"].to_string().contains("下级"),
+        "{}",
+        r["warnings"]
+    );
+}
+
+#[test]
+fn 防静默_半年周转天数不因年化翻倍() {
+    let mut c = fresh();
+    let mut b = String::from("期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额");
+    for m in 1..=6 {
+        b+=&format!("\n20250{m},1122,应收账款,100,50,50,100\n20250{m},6001,主营业务收入,{},0,50,{}\n20250{m},1002,银行存款,{},50,0,{}\n20250{m},4001,实收资本,-100,0,0,-100",50-50*m,-50*m,50*m-50,50*m);
+    }
+    save(&mut c, vec![sheet("余额", &b)]);
+    for annual in [false, true] {
+        let s = crate::analysis::Suite::build(
+            &mut c,
+            &json!({"from":202501,"to":202506,"annual":annual,"batch":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            查指标(&s, 5, "应收账款周转率"),
+            Some(if annual { 6. } else { 3. })
+        );
+        assert_eq!(查指标(&s, 5, "应收账款周转天数"), Some(365. / 6.));
+    }
+}
+
+#[test]
+fn 防静默_跨年不能相加年末数和比率() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202512,1002,银行存款,0,100,0,100\n202512,6001,主营业务收入,0,0,100,-100\n202601,1002,银行存款,100,200,0,300\n202601,6001,主营业务收入,0,0,200,-200\n202601,4104,利润分配,-100,0,0,-100")]);
+    for p in [202512, 202601] {
+        reports::run(&mut c,&json!({"from":p,"to":p,"save":true,"settings":{"forms":{"自定比例":"营业收入/净利润","期末资金":"货币资金"}}})).unwrap();
+    }
+    let s=crate::analysis::Suite::build(&mut c,&json!({"from":202512,"to":202601,"mode":"自定义期间","ranges":[[202512,202601]],"batch":true})).unwrap();
+    assert_eq!(查指标(&s, 8, "自定比例"), Some(1.));
+    assert_eq!(查指标(&s, 8, "期末资金"), Some(300.));
+}
+
+#[test]
+fn 防静默_同一凭证本年利润带明细() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,1002,银行存款,销售,100,\n20250101,1,6001,主营业务收入,销售,,100\n20250131,2,6001,主营业务收入,结转,100,\n20250131,2,410301,本年利润-经营利润,结转,,100"),sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,100,0,100\n202501,6001,主营业务收入,0,100,100,0\n202501,410301,本年利润-经营利润,0,0,100,-100")]);
+    let r = reports::run(&mut c, &json!({"from":202501,"to":202501})).unwrap();
+    assert_eq!(查损益(&r, "营业收入"), "100.00", "{}", r["warnings"]);
+    assert_eq!(r["checks"][0][6], "0.00");
+}
+
+#[test]
+fn 防静默_重分类缺失分户向报表和分析提示() {
+    for n in [-20, 20] {
+        let mut c = fresh();
+        let b=sheet("余额",&format!("期间,科目编码,科目名称,启用辅助,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,是,{n},0,0,{n}\n202501,4001,实收资本,否,{},0,0,{}",-n,-n));
+        save(&mut c, vec![b]);
+        let a = json!({"from":202501,"to":202501,"reclass":true,"batch":true});
+        let r = reports::run(&mut c, &a).unwrap();
+        assert!(
+            r["warnings"].to_string().contains("重分类"),
+            "{}",
+            r["warnings"]
+        );
+        let s = crate::analysis::Suite::build(&mut c, &a).unwrap();
+        assert!(s.sheets[5].note.contains("待核"));
+    }
+}
+#[test]
+fn 防静默_项目有部分未挂不能冒充完整毛利() {
+    let mut c = fresh();
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方,项目\n20250110,1,1002,银行存款,收款,100,,\n20250110,1,6001,主营业务收入,销售,,100,甲\n20250111,2,6401,主营业务成本,成本,20,,甲\n20250111,2,6401,主营业务成本,成本,25,,\n20250111,2,1002,银行存款,付款,,45,");
+    save(&mut c, vec![j]);
+    let s = crate::analysis::Suite::build(&mut c, &json!({"from":202501,"to":202501,"kind":1}))
+        .unwrap();
+    assert_eq!(查指标(&s, 0, "毛利"), Some(55.));
+    assert!(
+        s.options["notices"].to_string().contains("项目分摊不完整"),
+        "{}",
+        s.options["notices"]
+    );
+    assert_eq!(查指标(&s, 0, "项目：甲·毛利"), None);
+}
+#[test]
+fn 防静默_账表同一月份不应多拿另一月的净额() {
+    let mut c = fresh();
+    let b=sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,60,0,60\n202501,6001,主营业务收入,0,0,60,-60\n202502,1002,银行存款,60,70,0,130\n202502,6001,主营业务收入,-60,0,70,-130");
+    let j=sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,1002,银行存款,销售,55,\n20250101,1,6001,主营业务收入,销售,,55");
+    save(&mut c, vec![b, j]);
+    let get = |c: &mut Connection, f, t| {
+        查损益(
+            &reports::run(c, &json!({"from":f,"to":t})).unwrap(),
+            "营业收入",
+        )
+    };
+    let a = get(&mut c, 202501, 202501);
+    let b = get(&mut c, 202502, 202502);
+    assert_eq!(
+        reports::val(&get(&mut c, 202501, 202502)).unwrap(),
+        reports::val(&a).unwrap() + reports::val(&b).unwrap()
+    );
+}
+#[test]
+fn 防静默_跨年科目同码变项不得合并为分母() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202512,1002,银行存款,0,100,0,100\n202512,6001,主营业务收入,0,0,100,-100\n202601,1002,银行存款,100,0,20,80\n202601,6001,管理费用,0,20,0,20\n202601,4104,利润分配,-100,0,0,-100")]);
+    let s=crate::analysis::Suite::build(&mut c,&json!({"from":202512,"to":202601,"mode":"自定义期间","ranges":[[202512,202601]],"bases":["科目:6001"],"kind":0})).unwrap();
+    let t = &s.sheets[0];
+    let i = t.names.iter().position(|x| x == "营业收入").unwrap();
+    assert_eq!(s.graph.0[t.rows[i][1]].value, None);
+    assert!(s.options["notices"].to_string().contains("6001"));
+}
+
+#[test]
+fn 防静默_负余额不抵减集中度分母() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,20,0,0,20\n202501,4001,实收资本,-20,0,0,-20"),sheet("辅助余额","期间,科目编码,科目名称,客户,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,甲,70,0,0,70\n202501,1122,应收账款,乙,30,0,0,30\n202501,1122,应收账款,丙,-80,0,0,-80")]);
+    let s = crate::analysis::Suite::build(&mut c, &json!({"from":202501,"to":202501,"kind":7}))
+        .unwrap();
+    let v = |i: usize, j: usize| s.graph.0[s.sheets[0].rows[i][j]].value;
+    assert_eq!(v(0, 1), Some(0.7));
+    assert_eq!(v(1, 2), Some(1.));
+    assert_eq!(v(2, 0), Some(-80.));
+    assert_eq!(v(2, 1), None);
+    assert_eq!(v(2, 2), None);
+    assert!(s.sheets[0].note.contains("正向"));
+}
+
+#[test]
+fn 防静默_明确的供应商不混入客户排名() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1221,其他应收款,100,0,0,100\n202501,2241,其他应付款,-100,0,0,-100"),sheet("辅助余额","期间,科目编码,科目名称,客户,供应商,期初余额,借方发生额,贷方发生额,期末余额\n202501,1221,其他应收款,甲,,70,0,0,70\n202501,1221,其他应收款,,乙,30,0,0,30\n202501,2241,其他应付款,甲,,-10,0,0,-10\n202501,2241,其他应付款,,乙,-90,0,0,-90")]);
+    for supplier in [false, true] {
+        let s = crate::analysis::Suite::build(
+            &mut c,
+            &json!({"from":202501,"to":202501,"kind":7,"supplier":supplier}),
+        )
+        .unwrap();
+        assert_eq!(s.sheets[0].names.len(), 1, "{:?}", s.sheets[0].names);
+        assert_eq!(
+            s.graph.0[s.sheets[0].rows[0][0]].value,
+            Some(if supplier { 90. } else { 70. })
+        );
+    }
+}
+#[test]
+fn 防静默_月间缺月不能输出完整报告() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1002,银行存款,0,60,0,60\n202501,6001,主营业务收入,0,0,60,-60\n202503,1002,银行存款,60,70,0,130\n202503,6001,主营业务收入,-60,0,70,-130")]);
+    let a = json!({"from":202501,"to":202503,"kind":5});
+    let r = reports::run(&mut c, &a).unwrap();
+    assert!(
+        r["warnings"].to_string().contains("202502"),
+        "{}",
+        r["warnings"]
+    );
+    let s = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    assert_eq!(查指标(&s, 0, "总资产周转天数"), None);
+}
+
+#[test]
+fn 防静默_已核零发生参与均值和归零检测() {
+    for (doc, total, expected) in [(true, 60, "0.00"), (false, 60, ""), (true, 90, "")] {
+        let mut c = fresh();
+        let mut j=String::from("日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,1002,银行存款,费用,,15\n20250101,1,6403,税金及附加,费用,15,\n20250301,3,1002,银行存款,费用,,45\n20250301,3,6403,税金及附加,费用,45,");
+        if doc {
+            j += "\n20250201,2,1002,银行存款,销售,100,\n20250201,2,6001,主营业务收入,销售,,100";
+        }
+        let b=sheet("累计余额",&format!("期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202503,6403,税金及附加,0,{total},0,{total}\n202503,1002,银行存款,0,100,{total},{}\n202503,6001,主营业务收入,0,0,100,-100",100-total));
+        let mut batch = Batch::new(&c, vec![sheet("序时账", &j), b]).unwrap();
+        batch.cards[1].cumulative = true;
+        batch.preview(&mut c).unwrap();
+        batch.commit(&mut c, "更新").unwrap();
+        let r = reports::run(&mut c, &json!({"from":202502,"to":202502})).unwrap();
+        assert_eq!(查损益(&r, "税金及附加"), expected);
+        if expected != "" {
+            let t=crate::analysis::Suite::build(&mut c,&json!({"from":202501,"to":202503,"mode":"环比分析","kind":8,"alerts":true,"rules":[{"on":true,"groups":[{"items":[{"key":"归零"}]}]}]})).unwrap();
+            let s = &t.sheets[0];
+            let i = s.names.iter().position(|x| x == "税金及附加").unwrap();
+            assert_eq!(t.graph.0[s.rows[i][s.headers.len() - 3]].value, Some(20.));
+            assert!(s.hits.contains_key(&format!("{i}:1")));
+        }
+    }
+}

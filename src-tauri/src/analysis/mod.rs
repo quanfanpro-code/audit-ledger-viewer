@@ -43,8 +43,10 @@ pub struct Frame {
     pub ids: Map<String, Id>,
     pub bases: Map<String, String>,
     pub info: Set<String>,
+    pub warnings: Set<String>,
     pub details: Set<String>,
     pub business: Set<String>,
+    incomplete_dims: Set<String>,
     pub plain: bool,
     pub parties: Map<String, [Id; 4]>,
     pub labels: Map<String, String>,
@@ -107,6 +109,18 @@ impl Frame {
         for k in ["流动比率", "速动比率"] {
             g.0[self.id(k)].percent = false
         }
+        // 周转次数按选项年化，天数始终和其分子的期间一致。
+        if p.ok {
+            let months = if p.factor == 1. {
+                serial(p.to) - serial(p.from) + 1
+            } else {
+                12
+            };
+            self.ids.insert(
+                "周转折算天数".into(),
+                g.input("周转折算天数", &(365. * months as f64 / 12.).to_string()),
+            );
+        }
         for k in ["应收账款", "存货", "应付账款", "总资产"] {
             let turn = format!("{k}周转率");
             self.formula(
@@ -123,7 +137,12 @@ impl Frame {
                     "年化系数",
                 ],
             );
-            self.formula(g, &format!("{k}周转天数"), "days", &[&turn])
+            self.formula(
+                g,
+                &format!("{k}周转天数"),
+                "ratio",
+                &["周转折算天数", &turn],
+            )
         }
         self.formula(
             g,
@@ -147,6 +166,13 @@ impl Frame {
                 .insert("杜邦因子缺数或分母为零，跳过乘积核对".into());
         }
         for key in self.business.clone() {
+            if self
+                .incomplete_dims
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+            {
+                continue;
+            }
             self.formula(
                 g,
                 &format!("{key}·毛利"),
@@ -199,6 +225,12 @@ fn frame(
     let mut source = Map::<String, Vec<Value>>::new();
     let mut businesses = Map::new();
     let mut accounts = Map::new();
+    let cross = p.from / 100 != p.to / 100;
+    let mut same_forms = true;
+    let mut blocked = false;
+    let mut meanings = Map::new();
+    let mut changed = Set::new();
+    let mut allocations = Map::<(String, String), i128>::new();
     for y in p.from / 100..=p.to / 100 {
         let from = p.from.max(y * 100 + 1);
         let to = p.to.min(y * 100 + 12);
@@ -222,8 +254,14 @@ fn frame(
             }
         ));
         for warning in arr(&r["warnings"]) {
-            f.info.insert(strv(warning).into());
+            f.warnings.insert(strv(warning).into());
         }
+        if !last.is_null() && last["settings"]["forms"] != r["settings"]["forms"] {
+            same_forms = false;
+        }
+        blocked |= r["incomePending"] == true;
+        // 期末余额不能沿用上个年度已消失的科目。
+        accounts.clear();
         let mut local = Map::<String, Vec<Id>>::new();
         for x in arr(&r["trace"]) {
             let item = strv(&x[0]);
@@ -241,6 +279,15 @@ fn frame(
                 .or_default()
                 .push(src.clone());
             let key = format!("科目:{code}");
+            if cross {
+                let meaning = (&r["accounts"][code], normalize(name));
+                if meanings
+                    .insert(key.clone(), (meaning.0.clone(), meaning.1.clone()))
+                    .is_some_and(|old| old.0 != *meaning.0 || old.1 != meaning.1)
+                {
+                    changed.insert(key.clone());
+                }
+            }
             let id = g.input(&key, strv(&x[3]));
             g.0[id].sources.push(src);
             if matches!(kind, "费用" | "收入") {
@@ -284,7 +331,7 @@ fn frame(
                 local.entry(label).or_default().push(id)
             }
         }
-        if f.plain && (a["kind"] == 1 || a["batch"] == true) {
+        if r["incomePending"] != true && f.plain && (a["kind"] == 1 || a["batch"] == true) {
             // 只用已映射的主账及核对相符的辅助行。两个维度各自展示，均不再进入营业收入或成本合计。
             for (code, rule) in r["accounts"].as_object().unwrap() {
                 let item = strv(&rule["item"]);
@@ -294,7 +341,7 @@ fn frame(
                 let sign = rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap();
                 let mut stmt=c.prepare_cached("SELECT j.id,j.dims,ifnull(j.dr,0)-ifnull(j.cr,0),ifnull(z.amt,0),a.dims,ifnull(a.dr,0)-ifnull(a.cr,0),a.extra
                     FROM entries j LEFT JOIN closing z ON z.id=j.id LEFT JOIN entries a ON a.link=j.id AND a.k='A'
-                    WHERE j.k='J' AND j.code=? AND j.p BETWEEN ? AND ? AND (j.dims!='' OR j.extra!='') ORDER BY j.id")?;
+                    WHERE j.k='J' AND j.code=? AND j.p BETWEEN ? AND ? ORDER BY j.id")?;
                 let mut rows = stmt.query(rusqlite::params![
                     code,
                     from,
@@ -327,7 +374,7 @@ fn frame(
                                     || split.iter().map(|x| x.1 as i128).sum::<i128>()
                                         != *net as i128
                                 {
-                                    f.info.insert(format!(
+                                    f.warnings.insert(format!(
                                         "{code} {dim}辅助分配或结转待核，未纳入细分"
                                     ));
                                     continue;
@@ -355,6 +402,10 @@ fn frame(
                 }
                 flush(&current, &mut split);
                 for (key, n) in groups {
+                    let prefix = key.split_once('：').unwrap().0;
+                    *allocations
+                        .entry((prefix.to_owned(), item.to_owned()))
+                        .or_default() += n * i128::from(sign);
                     let label = format!(
                         "{}·{}",
                         key,
@@ -383,6 +434,13 @@ fn frame(
         for row in arr(&r["income"]) {
             let k = strv(&row[0]);
             f.bases.insert(k.into(), "营业收入".into());
+            if cross
+                && (!r["settings"]["forms"][k].is_null()
+                    || k == "年初未分配收益" && y != p.from / 100
+                    || (k == "年末未分配收益" || k.ends_with("·期末")) && y != p.to / 100)
+            {
+                continue;
+            }
             if strv(&row[1]).is_empty() && r["settings"]["forms"][k].is_null() {
                 continue;
             }
@@ -450,6 +508,18 @@ fn frame(
         }
         last = r;
     }
+    for key in &changed {
+        accounts.remove(key);
+        flows.remove(key);
+        f.warnings
+            .insert(format!("{key} 跨年名称、项目或方向不同，不合并该编码取数"));
+    }
+    if blocked {
+        flows.clear();
+        for row in f.parties.values_mut() {
+            row[3] = 0;
+        }
+    }
     f.ids.extend(accounts);
     for (key, ids) in flows {
         let id = if ids.len() == 1 {
@@ -458,6 +528,26 @@ fn frame(
             g.op(&key, "sum", &ids)
         };
         f.ids.insert(key, id);
+    }
+    for dim in ["项目", "产品"] {
+        if !allocations.keys().any(|(d, _)| d == dim) {
+            continue;
+        }
+        for item in ["营业收入", "营业成本"] {
+            let total = allocations
+                .get(&(dim.into(), item.into()))
+                .copied()
+                .unwrap_or(0);
+            if g.0[f.id(item)]
+                .value
+                .is_some_and(|x| (x - total as f64 / 10000.).abs() >= 0.00005)
+            {
+                f.incomplete_dims.insert(format!("{dim}："));
+                f.warnings.insert(format!(
+                    "{dim}分摊不完整，{item}与已归属金额不符，该维度毛利和毛利率留空"
+                ));
+            }
+        }
     }
     for item in FEES.into_iter().chain(["营业收入", "营业成本"]) {
         let ids = businesses
@@ -475,7 +565,30 @@ fn frame(
             break;
         }
     }
-    connect(g, &f.ids, &last, true)?;
+    // 自定义项目可能是比例或时点数，须以区间汇总后的取数重新计算。
+    if cross && !same_forms {
+        f.warnings
+            .insert("跨年自定义公式不一致，相关项目留空".into());
+    } else if cross
+        && !blocked
+        && last["settings"]["forms"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+    {
+        let forms = serde_json::from_value(last["settings"]["forms"].clone())?;
+        let mut base = Map::new();
+        for (key, &id) in &f.ids {
+            if let Some(value) = g.0[id].value.filter(|_| !g.0[id].unsafe_num) {
+                base.insert(key.clone(), reports::val(&format!("{value:.4}"))?);
+            }
+        }
+        let (values, notices) = reports::formula::checked(&forms, &base)?;
+        f.warnings.extend(notices);
+        for (k, n) in values {
+            f.ids.insert(k.clone(), g.input(&k, &money(n)));
+        }
+    }
+    connect(g, &f.ids, &last, same_forms && !blocked)?;
     for k in ["资产合计", "权益合计", "负债合计"] {
         let key = format!("期初{k}");
         let ids = f
@@ -508,6 +621,7 @@ fn frame(
     if !p.ok {
         f.info.insert("缺月，展示已知发生额，比较及年化停用".into());
     }
+    f.info.extend(f.warnings.iter().cloned());
     Ok(f)
 }
 fn bind(g: &mut Graph, id: Id, op: &str, mut ids: Vec<Id>) {

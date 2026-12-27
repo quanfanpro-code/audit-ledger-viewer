@@ -164,6 +164,19 @@ pub(super) fn project(
     if estimated {
         extra += &format!(" 含{}的余额，请结合建账时点核实期初。", db::balance::SOURCE);
     }
+    let notices = fs.iter().flat_map(|f| &f.warnings).collect::<Set<_>>();
+    if !notices.is_empty() {
+        let example = notices
+            .iter()
+            .find(|s| s.contains("利润表暂不出数"))
+            .or_else(|| notices.first())
+            .unwrap();
+        extra += &format!(
+            " 取数待核（{}项），{}。详见覆盖与取数说明。",
+            notices.len(),
+            example
+        );
+    }
     let mut groups = Map::new();
     let mut party = vec![];
     let rank = match strv(&a["rank"]) {
@@ -186,9 +199,11 @@ pub(super) fn project(
  }keys.push("期间费用合计".into());keys.push("营业收入".into());groups.insert("期间费用合计".into(),"营业收入".into());groups.insert("营业收入".into(),"营业收入".into());},
  3=>{if plain{add("毛利率")}add("销售净利率 净资产收益率 总资产报酬率 总资产净利率 净利润 营业收入 利润总额 利息支出 平均总资产 平均所有者权益")},
  4=>{add("资产负债率");if plain{add("流动比率 速动比率")}add("利息保障倍数 负债合计 资产合计 利润总额 利息支出")},
- 5=>{if plain{add("应收账款周转率 应收账款周转天数 存货周转率 存货周转天数 应付账款周转率 应付账款周转天数")}add("总资产周转率 总资产周转天数 营业收入 营业成本 平均总资产");extra+=" 周转天数＝365÷周转率，应付账款按成本。"},
+ 5=>{if plain{add("应收账款周转率 应收账款周转天数 存货周转率 存货周转天数 应付账款周转率 应付账款周转天数")}add("总资产周转率 总资产周转天数 营业收入 营业成本 平均总资产");extra+=" 周转天数按每月365/12天折算，缺月留空。应付账款按成本。"},
  6=>{add("营业收入 净利润 资产合计 权益合计");extra+=" 复合增长率按首列至当列的可比整年间隔。"},
  7=>{
+ if rank==0{extra+=" 余额按原账分户净额列示，集中度只计正向余额，反向余额不抵减分母、不列占比。"}
+ else {extra+=" 发生额和销售收入按含红冲的实际净额计算占比。"}
  let labels=fs.iter().flat_map(|f|f.labels.clone()).collect::<Map<_,_>>();
  party=labels.keys().filter(|k|fs.iter().any(|f|f.parties.get(*k).is_some_and(|v|v[rank]!=0))).cloned().collect();
  let latest=fs.last().unwrap();
@@ -298,11 +313,19 @@ pub(super) fn project(
         .collect::<Vec<_>>();
     let mut totals = vec![];
     if kind == 7 {
+        let zero = g.input("零", "0");
         for j in 0..ps.len() {
             let cells = ids
                 .iter()
                 .map(|r| r[j])
                 .filter(|&id| id != 0)
+                .map(|id| {
+                    if rank == 0 {
+                        g.op("正向余额", "max", &[id, zero])
+                    } else {
+                        id
+                    }
+                })
                 .collect::<Vec<_>>();
             totals.push(g.op("排名口径合计", "sum", &cells))
         }
@@ -391,8 +414,13 @@ pub(super) fn project(
                 row.push(g.op("复合增长率", "cagr", &[x, ids[i][0], n]))
             }
             if kind == 7 {
-                let pct = g.op("占比", "ratio", &[x, totals[j]]);
-                if x != 0 {
+                let included = x != 0 && (rank != 0 || g.0[x].value.is_some_and(|n| n > 0.));
+                let pct = if included {
+                    g.op("占比", "ratio", &[x, totals[j]])
+                } else {
+                    0
+                };
+                if included {
                     running[j] = if running[j] == 0 {
                         pct
                     } else {
@@ -400,7 +428,7 @@ pub(super) fn project(
                     }
                 }
                 let v = fs[j].parties.get(&party[i]).copied().unwrap_or_default();
-                row.extend([pct, running[j], v[1], v[2], v[0]]);
+                row.extend([pct, if included { running[j] } else { 0 }, v[1], v[2], v[0]]);
             }
             if kind == 8 {
                 let mut deps = vec![x];

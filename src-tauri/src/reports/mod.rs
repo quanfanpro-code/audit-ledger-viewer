@@ -462,6 +462,74 @@ fn category_totals(t: &mut Totals, m: &Catalog) -> Result<()> {
 fn get(t: &Totals, k: &str) -> i64 {
     t.get(k).copied().unwrap_or(0)
 }
+// 只有分月序时账齐全、累计借贷各自核平且本区间无分录时，才能确认该损益科目零发生。
+// 累计表只作核对依据，不能把以后的余额或发生额带回本月。
+fn verified_idle(c: &Connection, from: i64, to: i64) -> Result<Vec<Vec<String>>> {
+    let year = from / 100 * 100;
+    if from == year + 1 && to == year + 12 {
+        return Ok(vec![]);
+    }
+    let stop = year + 12;
+    let end = if to == stop { year + 99 } else { to };
+    sets(c,&format!("WITH control AS (
+        SELECT max(p) p FROM entries WHERE k='B' AND p BETWEEN {to} AND {stop}
+          AND firstp={year}+1 AND p>firstp AND cover>=0
+    ), actual AS (
+        SELECT code,sum(ifnull(dr,0)) d,sum(ifnull(cr,0)) t FROM flows
+        WHERE p BETWEEN {year}+1 AND (SELECT p FROM control) GROUP BY code
+        HAVING max(p BETWEEN {from} AND {end})=0
+    )
+    SELECT b.code,b.name,b.src,b.line FROM entries b JOIN actual a ON a.code=b.code
+    WHERE b.k='B' AND b.p=(SELECT p FROM control) AND b.firstp={year}+1 AND b.cover>=0
+      AND b.included='[]' AND b.cover<=b.p AND (b.dr IS NOT NULL OR b.cr IS NOT NULL)
+      AND a.d=ifnull(b.dr,0) AND a.t=ifnull(b.cr,0)
+      AND (SELECT count(DISTINCT p) FROM flows WHERE p BETWEEN {year}+1 AND (SELECT p FROM control))=(SELECT p FROM control)-{year}
+      AND NOT EXISTS(SELECT 1 FROM flows WHERE p BETWEEN {stop}+1 AND {year}+99)
+      AND NOT EXISTS(SELECT 1 FROM entries x WHERE x.k='B' AND x.p=b.p AND x.code>b.code AND x.code<b.code||char(1114111))"))
+}
+// 上级不再参与加总，但仍是独立的控制数。逐层核对，避免两边同时漏行而仍然平衡。
+fn check_children(rows: &[Vec<String>], warnings: &mut BTreeSet<String>) -> Result<()> {
+    let mut stack: Vec<usize> = vec![];
+    let mut totals = BTreeMap::<usize, [Option<i128>; 4]>::new();
+    let amounts = |r: &[String]| -> Result<_> {
+        Ok([signed(r, 4)?, amount(&r[6])?, amount(&r[7])?, signed(r, 8)?])
+    };
+    for (i, r) in rows.iter().enumerate() {
+        while stack
+            .last()
+            .is_some_and(|&j| !r[0].starts_with(&rows[j][0]))
+        {
+            stack.pop();
+        }
+        if let Some(&j) = stack.last() {
+            let t = totals.entry(j).or_insert([Some(0); 4]);
+            for (sum, n) in t.iter_mut().zip(amounts(r)?) {
+                *sum = sum.zip(n).map(|(x, y)| x + i128::from(y));
+            }
+        }
+        stack.push(i);
+    }
+    for (j, sums) in totals {
+        let r = &rows[j];
+        for ((label, total), n) in ["期初", "借方", "贷方", "期末"]
+            .into_iter()
+            .zip(sums)
+            .zip(amounts(r)?)
+        {
+            if let Some((sum, n)) = total.zip(n) {
+                let diff = i128::from(n) - sum;
+                if diff != 0 {
+                    warnings.insert(format!(
+                        "{} {label}与下级合计差 {}，按明细列示，请核对漏行或上级直接记账",
+                        r[0],
+                        money(diff.try_into()?)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
     let from = a["from"].as_i64().context("缺少起始月份")?;
     let to = a["to"].as_i64().context("缺少截止月份")?;
@@ -517,6 +585,13 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
     let mut trace = vec![];
     let mut opening_trace = vec![];
     let mut warnings = BTreeSet::new();
+    let coverage = crate::analysis::report_period(c, a)?;
+    if !coverage.ok {
+        warnings.insert(format!(
+            "{}，缺少分月依据，累计数不能代替单月",
+            coverage.label
+        ));
+    }
     let mut detail = vec![];
     let mut accounts = Catalog::new();
     let mut names = BTreeMap::new();
@@ -544,16 +619,55 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         }
     }
     let mut missing = false;
-    // 只有调整分录时，仍须保留余额表的正常月份发生额。合并和去重由余额查询统一处理。
+    // 发生额统一从余额查询取。序时账另按借、贷两边核验覆盖，不能用个别月份替换整个区间。
+    let mut uncertain = false;
     let mut journal = BTreeMap::new();
     let sql = format!(
-        "SELECT code,sum(ifnull(dr,0)-ifnull(cr,0)) FROM flows
-        WHERE p BETWEEN {from} AND {end} GROUP BY code
-        HAVING {end}={to} OR (max(p)<={to} OR max(p={to})=1) AND code NOT IN
-        (SELECT code FROM entries WHERE k='B' AND p={to} AND (cover>p OR included!='[]'))"
+        "SELECT code,sum(ifnull(dr,0)),sum(ifnull(cr,0)) FROM flows
+        WHERE p BETWEEN {from} AND {end} GROUP BY code"
     );
     for row in sets(c, &sql)? {
-        journal.insert(row[0].clone(), row[1].parse::<i64>()?);
+        journal.insert(
+            row[0].clone(),
+            (row[1].parse::<i64>()?, row[2].parse::<i64>()?),
+        );
+    }
+    let mut idle = BTreeMap::new();
+    if coverage.ok {
+        let verified = verified_idle(c, from, to)?;
+        if !verified.is_empty() {
+            let hierarchy = balance::AccountNames::load(c, y)?;
+            for row in verified {
+                let code = &row[0];
+                let name = hierarchy
+                    .full(code, &row[1])
+                    .unwrap_or_else(|| row[1].clone());
+                if cfg.map_names.get(code).is_some_and(|n| n != &name) {
+                    continue;
+                }
+                let (Some(rule), false) = resolve(&cat, &cfg, v, code, &name) else {
+                    continue;
+                };
+                if !rule.profit() {
+                    continue;
+                }
+                idle.insert(code.clone(), (row[2].clone(), row[3].clone()));
+                income.entry(rule.item.clone()).or_default();
+                income.entry(format!("科目:{code}")).or_default();
+                if rule.item == "财务费用" {
+                    for k in ["利息收入", "利息费用"] {
+                        if cfg.disclosures.get(code).map_or_else(
+                            || name.contains(k) || k == "利息费用" && name.contains("利息支出"),
+                            |s| s == k,
+                        ) {
+                            income.entry(format!("其中：{k}")).or_default();
+                        }
+                    }
+                }
+                accounts.insert(code.clone(), rule);
+                names.insert(code.clone(), name);
+            }
+        }
     }
     for &point in &points {
         let open = point == year;
@@ -567,6 +681,9 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         let rows = balance::build(c, &q, false)?.rows;
         if rows.iter().any(|r| r[13].contains(balance::SOURCE)) {
             warnings.insert(balance::NOTICE.to_owned());
+        }
+        if point == to {
+            check_children(&rows, &mut warnings)?;
         }
         let mut t = Totals::new();
         let mut raw = Totals::new();
@@ -686,10 +803,17 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 raw.insert(code.clone(), n);
             }
             let (removed, pending) = excluded.get(code).copied().unwrap_or_default();
-            let net = journal
-                .get(code)
-                .copied()
-                .unwrap_or(val(&r[6])? - val(&r[7])?);
+            let (dr, cr) = (val(&r[6])?, val(&r[7])?);
+            let net = dr.checked_sub(cr).context("发生额超限")?;
+            let (jd, jc) = journal.get(code).copied().unwrap_or_default();
+            if point == to
+                && (r[13].contains("账表发生额不符")
+                    || !r[6].is_empty() && journal.contains_key(code) && (dr, cr) != (jd, jc))
+            {
+                warnings.insert(format!(
+                    "{code} 账表发生额或覆盖区间不一致，请核对分月来源及调整期"
+                ));
+            }
             let shown = (net - removed) * rule.side * rule.show;
             let source = if rule.profit() {
                 let key = if nonprofit {
@@ -704,9 +828,16 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 put(&mut t, key, -n)?;
                 put(&mut t, "其中：未结转本期损益", -n)?;
                 if point == to {
-                    if r[6].is_empty() {
+                    if r[6].is_empty() && !idle.contains_key(code) {
                         warnings.insert(format!("{code} 区间发生额缺失"));
                         continue;
+                    }
+                    // 无凭证支持的双向发生可能是结转、退回或冲销，不能把抵消后的净额当作本期成果。
+                    if dr != jd && cr != jc {
+                        uncertain = true;
+                        warnings.insert(format!(
+                            "{code} 损益双向发生缺少对应凭证，结转待核，利润表暂不出数"
+                        ));
                     }
                     put(&mut income, item, shown)?;
                     put(&mut income, profit, shown * rule.add)?;
@@ -819,6 +950,9 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 t.remove(key);
             }
         }
+        if let Some(&n) = t.get("平衡差额").filter(|&&n| n != 0) {
+            warnings.insert(format!("{point} 资产负债表不平，差额 {} 元", money(n)));
+        }
         if t.contains_key("资产合计") && matches!(VERSIONS[v][2].as_str(), Some("企业" | "小企业"))
         {
             for k in ["资产", "负债"] {
@@ -836,6 +970,26 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
             }
         }
         totals.insert(point, t);
+    }
+    for row in &trace {
+        if let Some(code) = row[1].as_str() {
+            idle.remove(code);
+        }
+    }
+    for (code, (src, line)) in &idle {
+        trace.push(json!([
+            accounts[code].item,
+            code,
+            names[code],
+            "0.00",
+            "0.00",
+            "0.00",
+            "0.00",
+            "",
+            "分月凭证齐全，累计借贷均核平，本期无发生",
+            src,
+            line
+        ]));
     }
     for key in overrides {
         ensure!(
@@ -856,13 +1010,19 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         let delta = get(&direct, key);
         let calc = begin + net + delta;
         let actual = get(closing, key);
-        let known = initial.contains_key(key) && closing.contains_key(key);
+        let known = initial.contains_key(key) && closing.contains_key(key) && !uncertain;
+        if known && actual != calc {
+            warnings.insert(format!(
+                "{key} 勾稽差额 {} 元，请核对损益结转及直接变动",
+                money(actual - calc)
+            ));
+        }
         checks.push(json!([
             key,
             initial.get(key).copied().map(money).unwrap_or_default(),
-            money(net),
+            if uncertain { String::new() } else { money(net) },
             money(delta),
-            if initial.contains_key(key) {
+            if !uncertain && initial.contains_key(key) {
                 money(calc)
             } else {
                 String::new()
@@ -954,6 +1114,10 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 .sum::<i128>();
             income.insert(name.into(), total.try_into()?);
         }
+    }
+    if uncertain {
+        income.clear();
+        trace.retain(|r| !accounts[r[1].as_str().unwrap()].profit());
     }
     let mut env = income.clone();
     env.extend(closing.clone());
@@ -1098,9 +1262,10 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
             }
         }
     });
-    let result = json!({"version":v,"versions":&*VERSIONS,"title":VERSIONS[v][3],"settings":cfg,"catalog":cat,"names":names,"accounts":accounts,"points":points,"balance":bs,"income":pl,"checks":checks,"trace":trace,"openingTrace":opening_trace,"detail":detail,"warnings":warnings});
+    let result = json!({"version":v,"versions":&*VERSIONS,"title":VERSIONS[v][3],"settings":cfg,"catalog":cat,"names":names,"accounts":accounts,"points":points,"balance":bs,"income":pl,"checks":checks,"trace":trace,"openingTrace":opening_trace,"detail":detail,"warnings":warnings,"incomePending":uncertain});
     let mut result = result;
     result["inputs"] = json!(inputs);
+    result["coverage"] = json!(coverage);
     tx.commit()?;
     Ok(result)
 }

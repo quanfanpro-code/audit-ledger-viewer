@@ -36,17 +36,19 @@ pub fn root(s: &str) -> &str {
         .trim()
 }
 pub fn equity(s: &str) -> bool {
-    matches!(
-        clean(s),
-        "本年利润"
-            | "未分配利润"
-            | "利润分配"
-            | "本年收益"
-            | "收益分配"
-            | "未分配收益"
-            | "限定性净资产"
-            | "非限定性净资产"
-    )
+    // 本年损益可按业务设下级。利润分配的其他明细仍须单独判断。
+    matches!(root(s), "本年利润" | "本年收益")
+        || matches!(
+            clean(s),
+            "本年利润"
+                | "未分配利润"
+                | "利润分配"
+                | "本年收益"
+                | "收益分配"
+                | "未分配收益"
+                | "限定性净资产"
+                | "非限定性净资产"
+        )
 }
 fn enterprise_income(n: &str) -> bool {
     static EXTRA: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
@@ -298,7 +300,10 @@ CREATE TABLE IF NOT EXISTS adjustments(yr INTEGER,version TEXT,point INTEGER,cod
 fn qualify(rows: &mut [Line], names: &crate::db::balance::AccountNames) {
     for x in rows {
         if !equity(&x.name) {
-            if let Some(full) = names.full(&x.code, &x.name).filter(|s| income(s)) {
+            if let Some(full) = names
+                .full(&x.code, &x.name)
+                .filter(|s| income(s) || equity(s))
+            {
                 x.name = full;
             }
         }
@@ -306,7 +311,19 @@ fn qualify(rows: &mut [Line], names: &crate::db::balance::AccountNames) {
 }
 pub fn voucher(c: &Connection, v: &str) -> Result<Vec<Line>> {
     let mut rows = lines(c, v)?;
-    if rows.iter().any(|x| equity(&x.name)) {
+    if let Some(first) = rows
+        .first()
+        .filter(|_| !rows.iter().any(|x| equity(&x.name)))
+    {
+        // 后台拆分会遍历所有凭证，只给结转扫描选中的凭证查年度层级。
+        if !c
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM closing WHERE id=?)")?
+            .query_row([first.id], |r| r.get::<_, bool>(0))?
+        {
+            return Ok(rows);
+        }
+    }
+    if !rows.is_empty() {
         let year: i64 = c.query_row("SELECT p/100 FROM entries WHERE id=?", [rows[0].id], |r| {
             r.get(0)
         })?;
@@ -316,7 +333,11 @@ pub fn voucher(c: &Connection, v: &str) -> Result<Vec<Line>> {
 }
 
 pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
-    let sql=format!("SELECT DISTINCT v,p/100 FROM entries WHERE k='J' AND {where_p} AND (name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%') ORDER BY 2,1");
+    let sql=format!("SELECT DISTINCT v,p/100 FROM entries WHERE k='J' AND {where_p} AND (name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%' OR code IN (
+        SELECT DISTINCT child.code FROM entries parent JOIN entries child
+        ON child.k='B' AND child.code>parent.code AND child.code<parent.code||char(1114111)
+        WHERE parent.k='B' AND parent.name IN ('本年利润','本年收益')
+    )) ORDER BY 2,1");
 
     let mut ins = c.prepare(
         "INSERT INTO closing(id,amt,why) VALUES(?,?,?)
@@ -403,8 +424,13 @@ AND NOT EXISTS(SELECT 1 FROM restored_pair p WHERE p.v=e.v AND e.id IN (p.i,p.j)
 }
 pub fn edit(c: &Connection, a: &Value) -> Result<Value> {
     let id = a["id"].as_i64().context("请选择原行")?;
-    let v: String = c.query_row("SELECT v FROM entries WHERE k='J' AND id=?", [id], |r| r.get(0))?;
-    let row = voucher(c, &v)?.into_iter().find(|x| x.id == id).context("原行不存在")?;
+    let v: String = c.query_row("SELECT v FROM entries WHERE k='J' AND id=?", [id], |r| {
+        r.get(0)
+    })?;
+    let row = voucher(c, &v)?
+        .into_iter()
+        .find(|x| x.id == id)
+        .context("原行不存在")?;
     let (net, name) = (row.net(), row.name);
     let n = amount(a["amount"].as_str().unwrap_or(""))?.context("确认金额不能为空")?;
     ensure!(

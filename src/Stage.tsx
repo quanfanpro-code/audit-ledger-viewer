@@ -301,6 +301,7 @@ function StageView({
       comparable: boolean
       metadata: object[]
       estimate: boolean
+      warnings: string[]
       values: Map<string, string[]>
     }>(),
     [approval, confirmEdits] = useState('')
@@ -697,6 +698,8 @@ function StageView({
     const table = new Map<string, string[]>()
     for (const row of rows) table.set(row[0], [])
     const header: string[] = []
+    const warnings: string[] = []
+    const ticketAtStart = ticket.current
     let comparable = res.coverage.ok
     let estimate = estimated(res)
     const metadata: object[] = Array(bs ? res.points.length : 1).fill(meta(res))
@@ -708,6 +711,9 @@ function StageView({
         readOnly: true,
       })
       if (a === from - 100) comparable = comparable && ref.coverage.ok
+      if (ticketAtStart !== ticket.current) return
+      if (ref.warnings.length)
+        warnings.push(label + ' 待核 ' + ref.warnings.length + ' 项 · ' + ref.warnings[0])
       metadata.push(meta(ref))
       estimate ||= estimated(ref)
       header.push(
@@ -741,18 +747,19 @@ function StageView({
         )
       }
     }
-    compareYears({ header, values: table, metadata, comparable, estimate })
+    compareYears({ header, values: table, metadata, comparable, estimate, warnings })
   }
   if (comp && res && (tab === res.title || tab === '资产负债表')) {
     headers.push(...comp.header)
     rows = rows.map((r) => [...r, ...(comp.values.get(r[0]) ?? [])])
-    // 推算的同期余额也要进入当前页，保留未启用推算时的显示方式。
-    if (comp.estimate) shown = rows.slice(offset, offset + size)
+    shown = rows.slice(offset, offset + size)
   }
   const hasEstimate = monthly
     ? monthlyData.some((r) => r[11].includes('假设期初为0由序时账推算'))
     : comp?.estimate || (res && estimated(res))
+  const warnings = [...(res?.warnings ?? []), ...(comp?.warnings ?? [])]
   const note = [
+    ...(warnings.length ? ['取数待核 ' + warnings.length + ' 项 · ' + warnings[0]] : []),
     name,
     tab,
     from + '–' + to,
@@ -1268,12 +1275,12 @@ function StageView({
               </details>
             </div>
           )}
-          {res.warnings.length > 0 && (
+          {warnings.length > 0 && (
             <details className="hint">
               <summary>
-                待核 {res.warnings.length} 项 · {res.warnings[0]}
+                待核 {warnings.length} 条 · {warnings[0]}
               </summary>
-              {res.warnings.slice(1).join('　')}
+              {warnings.slice(1).join('　')}
             </details>
           )}
           {item && (

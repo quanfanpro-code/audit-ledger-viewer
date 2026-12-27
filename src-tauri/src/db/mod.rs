@@ -87,7 +87,12 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     tx.execute_batch(crate::closing::SCHEMA)?;
     // 旧版账套首次打开时更新自动结转，失败则和标记一起回滚。
-    if tx.execute("INSERT OR IGNORE INTO config(key,value) VALUES('按层级核对结转','1')", [])? != 0 && version >= 2 {
+    if tx.execute(
+        "INSERT OR IGNORE INTO config(key,value) VALUES('按层级核对结转及本年利润明细','1')",
+        [],
+    )? != 0
+        && version >= 2
+    {
         crate::closing::scan(&tx, "1")
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
     }

@@ -904,8 +904,23 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
                 continue;
             }
             if x.j {
-                dr = dr.checked_add(x.dr).context("科目汇总金额超限")?;
-                cr = cr.checked_add(x.cr).context("科目汇总金额超限")?;
+                if x.has_flow
+                    && x.first == p
+                    && x.cover >= 0
+                    && !adjusted
+                    && (x.d, x.t) != (x.dr, x.cr)
+                {
+                    label.push_str(&format!(" · {p} 账表发生额不符待核"));
+                }
+                // 同一个月不因查询起止改变而切换来源。调整期另按覆盖清单去重。
+                let (d, t) = if x.has_flow && x.first == p && x.cover >= 0 && !(adjusted && p == to)
+                {
+                    (x.d, x.t)
+                } else {
+                    (x.dr, x.cr)
+                };
+                dr = dr.checked_add(d).context("科目汇总金额超限")?;
+                cr = cr.checked_add(t).context("科目汇总金额超限")?;
                 available = true
             } else if x.has_flow && x.first == p && x.cover >= 0 {
                 dr = dr.checked_add(x.d).context("科目汇总金额超限")?;

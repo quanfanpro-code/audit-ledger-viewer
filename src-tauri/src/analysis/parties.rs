@@ -198,15 +198,23 @@ pub fn collect(
     for v in f.parties.values_mut() {
         v[0] = 0;
     }
+    // 其他应收、其他应付中可能同时挂客户和供应商，明确的相反类型不进本榜。
+    let party = |d: &str| {
+        identity(from / 100, d)
+            .filter(|x| !strv(&x["type"]).contains(if supplier { "客户" } else { "供应商" }))
+    };
     let mut add = |d: &str, code: &str, col: usize, n: i64, allocated: bool| {
-        let Some(x) = identity(from / 100, d) else {
+        let Some(x) = party(d) else {
             return;
         };
         let original = strv(&x["raw"]);
         let key = strv(&x["key"]);
         let (id, label) = match aliases.get(key) {
             Some((id, name)) => (format!("统一:{id}"), format!("{name} [{id}]")),
-            None => (format!("原:{original}"), format!("{original} [原:{original}]")),
+            None => (
+                format!("原:{original}"),
+                format!("{original} [原:{original}]"),
+            ),
         };
         f.labels.insert(id.clone(), label.clone());
         let slot = &mut f.parties.entry(id).or_default()[col];
@@ -254,11 +262,12 @@ pub fn collect(
     for ((d, code), n) in sums {
         add(&d, &code, 0, n, false)
     }
-    if supplier {
+    if supplier || r["incomePending"] == true {
         return Ok(());
     }
     let end = if to % 100 == 12 { to + 87 } else { to };
     let mut missing = false;
+    let mut assigned = 0i128;
     let mut st=c.prepare("SELECT e.id,e.code,e.dims,ifnull(cr,0)-ifnull(dr,0)+ifnull(z.amt,0),e.v FROM entries e LEFT JOIN closing z ON z.id=e.id WHERE e.k='J' AND p BETWEEN ? AND ?")?;
     let mut alloc=c.prepare("SELECT e.dims,CASE WHEN x.i=?1 THEN -x.a ELSE -x.b END FROM allocation x JOIN entries e ON e.id=CASE WHEN x.i=?1 THEN x.j ELSE x.i END WHERE x.v=?2 AND (x.i=?1 OR x.j=?1) AND x.i!=x.j AND x.why NOT LIKE '%待核%'")?;
     let mut rows = st.query([from, end])?;
@@ -268,9 +277,12 @@ pub fn collect(
         if r["accounts"][&code]["item"] != "营业收入" || n == 0 {
             continue;
         }
+        let rule = &r["accounts"][&code];
+        let sign = -rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap();
         let d: String = row.get(2)?;
-        if identity(from / 100, &d).is_some() {
-            add(&d, &code, 3, n, false);
+        if party(&d).is_some() {
+            assigned += i128::from(n) * i128::from(sign);
+            add(&d, &code, 3, n * sign, false);
             continue;
         }
         let mut matches = vec![];
@@ -280,20 +292,27 @@ pub fn collect(
         ])?;
         while let Some(pair) = pairs.next()? {
             let d: String = pair.get(0)?;
-            if identity(from / 100, &d).is_some() {
+            if party(&d).is_some() {
                 matches.push((d, pair.get::<_, i64>(1)?))
             }
         }
         if matches.iter().map(|x| x.1).sum::<i64>() == n {
             for (d, n) in matches {
-                add(&d, &code, 3, n, true)
+                assigned += i128::from(n) * i128::from(sign);
+                add(&d, &code, 3, n * sign, true)
             }
         } else {
             missing = true
         }
     }
-    if missing {
-        f.info.insert(
+    let total = arr(&r["income"])
+        .iter()
+        .find(|v| v[0] == "营业收入")
+        .map(|v| reports::val(strv(&v[1])))
+        .transpose()?
+        .unwrap_or(0);
+    if missing || assigned != i128::from(total) {
+        f.warnings.insert(
             "部分销售收入缺少客户直挂或可靠拆分依据，仅列已归属收入，不以含税往来替代".into(),
         );
     }

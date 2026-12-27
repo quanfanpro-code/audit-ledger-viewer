@@ -172,8 +172,9 @@ pub fn apply(
                     party.to_owned()
                 };
             }
+            let mut missing_aux = false;
             if !contract && !has_party || objects.is_empty() {
-                let missing_aux = !has_aux && c.prepare_cached(
+                missing_aux = !has_aux && c.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=? AND p BETWEEN ? AND ? AND enabled IN ('是','启用','1'))"
                 )?.query_row(params![code, p / 100 * 100 + 1, if q.to%100==12 {q.to+87} else {q.to}], |row| row.get::<_,bool>(0))?;
                 objects.clear();
@@ -189,6 +190,9 @@ pub fn apply(
             } else if sum != raw[code] {
                 objects.entry(String::new()).or_default().0 += raw[code] - sum;
                 unknown = true
+            }
+            if missing_aux || unknown {
+                warnings.insert(format!("{p} {code} 重分类待核，分户余额缺失或与总账不符"));
             }
             for (obj, (n, tax, uncertain, aux_filter)) in objects {
                 if n.signum() != g.dir {
@@ -237,6 +241,11 @@ pub fn apply(
                 );
                 let included = !pending && edit["include"].as_bool().unwrap_or(true);
                 let source=c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (min(p,p/100*100+12)<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?;
+                if pending {
+                    warnings.insert(format!(
+                        "{p} {code} 重分类待核，未纳入本项调整，请查看重分类明细"
+                    ));
+                }
                 if included {
                     *t.entry(r.item.clone()).or_default() -=
                         (amt + tax) * g.dir * cat[&r.item].side;
