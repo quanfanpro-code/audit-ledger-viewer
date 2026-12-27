@@ -1,5 +1,5 @@
 import { Fragment, useState } from 'react'
-import { amount, percent } from '../format'
+import { amount, percent, twoDecimals as number } from '../format'
 import { useDisplay } from '../偏好'
 type V = number | null
 type Series = {
@@ -10,11 +10,6 @@ type Series = {
   hits?: boolean[]
 }
 const colors = ['var(--accent)', '#229987', '#ce8930', '#926ac1', '#5295ab']
-const number = (n: number) =>
-  n.toLocaleString('zh-CN', {
-    maximumFractionDigits: 2,
-    minimumFractionDigits: 2,
-  })
 function scale(values: V[]) {
   const max =
     values.reduce<number>((a, x) => Math.max(a, Math.abs(x ?? 0)), 0) || 1

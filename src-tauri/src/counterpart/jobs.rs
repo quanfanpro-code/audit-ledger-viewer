@@ -311,6 +311,15 @@ fn pair_sql(a: &Value) -> (String, String, String) {
             sql.push_str(&format!(" AND instr({expr},{})>0", quote(q)))
         }
     }
+    if let Some(code) = a["peerCode"].as_str() {
+        sql.push_str(&format!(
+            " AND CASE WHEN i=j THEN '' ELSE f.code END={}",
+            quote(code)
+        ));
+    }
+    if let Some(code) = a["accountCode"].as_str() {
+        sql.push_str(&format!(" AND e.code={}", quote(code)));
+    }
     if a["pending"] == true {
         sql.push_str(" AND why LIKE '%待核%'")
     }
@@ -333,13 +342,41 @@ pub fn list(c: &Connection, a: &Value) -> Result<Value> {
     let (sql, dr, cr) = pair_sql(a);
     let sum = sets(c, &format!("SELECT count(*),sum({dr}),sum({cr}) {sql}"))?;
     let offset = a["offset"].as_u64().unwrap_or(0);
-    let mut rows=sets(c,&format!("SELECT e.rawp,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why,e.v,f.line {sql} ORDER BY e.id,f.id LIMIT 500 OFFSET {offset}"))?;
+    let mut rows=sets(c,&format!("SELECT e.rawp,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why,e.v,f.line,CASE WHEN i=j THEN '' ELSE f.code END {sql} ORDER BY e.id,f.id LIMIT 500 OFFSET {offset}"))?;
     for row in &mut rows {
         for k in 10..13 {
             row[k] = money(row[k].parse()?)
         }
     }
+    let rows = if a["structured"] == true {
+        Value::Array(
+            rows.into_iter()
+                .map(|r| json!({"code":r[4],"peerCode":r[16],"cells":r}))
+                .collect(),
+        )
+    } else {
+        json!(rows)
+    };
     Ok(
-        json!({"rows":rows,"total":sum[0][0],"debit":money(sum[0][1].parse().unwrap_or(0)),"credit":money(sum[0][2].parse().unwrap_or(0)),"auto":db::setting(c,"自动拆分")?=="1"}),
+        json!({"rows":rows,"peerCodeIndex":16,"total":sum[0][0],"debit":money(sum[0][1].parse().unwrap_or(0)),"credit":money(sum[0][2].parse().unwrap_or(0)),"auto":db::setting(c,"自动拆分")?=="1"}),
     )
+}
+
+pub fn groups(c: &Connection, a: &Value) -> Result<Value> {
+    let (sql, dr, cr) = pair_sql(a);
+    let mut groups = Vec::new();
+    let query=format!("SELECT e.code,max(e.name),CASE WHEN i=j THEN '' ELSE f.code END peerCode,
+        max(CASE WHEN i=j THEN '' ELSE f.name END),count(*),sum({dr}),sum({cr}),
+        count(DISTINCT e.v),group_concat(DISTINCT CASE
+            WHEN i=j OR why LIKE '%待核%' OR why LIKE '%未决%' THEN '尚未确定'
+            WHEN why LIKE '%人工%' THEN '人工确认'
+            WHEN why LIKE '%直接%' OR why LIKE '%一借一贷%' OR why LIKE '%一对一%' OR why LIKE '%两行%' THEN '直接对应'
+            ELSE '按规则分配' END)
+        {sql} GROUP BY e.code,peerCode ORDER BY e.code,peerCode");
+    for r in sets(c, &query)? {
+        groups.push(json!({"code":r[0],"name":r[1],"peerCode":r[2],"peer":r[3],
+            "count":r[4].parse::<u64>()?,"debit":money(r[5].parse()?),"credit":money(r[6].parse()?),
+            "voucherCount":r[7].parse::<u64>()?,"types":r[8].split(',').collect::<Vec<_>>() }));
+    }
+    Ok(json!({"groups":groups}))
 }

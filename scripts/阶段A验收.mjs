@@ -92,9 +92,12 @@ try {
     p.locator('nav').getByText(s, { exact: true }).first().click()
   const grid = p.locator('.grid:visible').first()
   const row = (i) => grid.locator('[data-row="' + i + '"]')
+  await nav('序时账')
+  await p.getByRole('button', { name: '列设置', exact: true }).click()
+  await p.getByLabel('拆分会计科目').check()
+  await p.keyboard.press('Escape')
   const fields = ['day', 'no', 'code', 'name', 'memo', '', 'dr', 'cr']
   const cell = (i, j) => row(i).locator('[data-field="' + fields[j] + '"]')
-  await nav('序时账')
   await p.waitForFunction(() =>
     document
       .querySelector(

@@ -3,6 +3,45 @@ import type { Props } from '../Stage'
 import { readAll, type Info } from '../Workspace'
 import { call } from '../Import'
 import { Money, exportSheet } from '../components/报表归属'
+type Source = {
+  label?: string
+  file?: string
+  sheet?: string
+  line?: number
+  src?: number
+}
+type Evidence = string[] & {
+  bookAmount?: string
+  refAmount?: string
+  bookDr?: string
+  bookCr?: string
+  refDr?: string
+  refCr?: string
+  from?: number
+  to?: number
+  cover?: number
+  included?: string[]
+  adjustments?: string[]
+  bookSource?: Source
+  refSource?: Source
+  bookSources?: Source[]
+  refSources?: Source[]
+}
+function sources(first?: Source, all?: Source[]) {
+  return (
+    (all?.length ? all : first?.file ? [first] : [])
+      .map((x) =>
+        [
+          x.file,
+          x.sheet,
+          x.src === first?.src && first?.line ? '第 ' + first.line + ' 行' : '',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      )
+      .join('、') || '未提供'
+  )
+}
 const states = ['全部', '有差额', '待核', '未提供', '已相符']
 function state(r: string[]) {
   const s = r[2]
@@ -17,14 +56,13 @@ function state(r: string[]) {
           : 2
 }
 export function Checks(p: Props) {
-  const [rows, set] = useState<string[][]>([]),
-    [selected, show] = useState<string[]>(),
+  const [rows, set] = useState<Evidence[]>([]),
+    [selected, show] = useState<Evidence>(),
     [filter, choose] = useState(0),
     [msg, say] = useState(''),
     [query, find] = useState(''),
     [offset, skip] = useState(0)
   const dialog = useRef<HTMLDialogElement>(null)
-  const [values, amounts] = useState<Record<string, string[]>>({})
   useEffect(() => {
     let live = true
     async function load() {
@@ -33,42 +71,6 @@ export function Checks(p: Props) {
         list = await readAll(tabId, info)
       if (!live) return
       set(list)
-      const by: Record<string, string[]> = {}
-      for (const r of list) {
-        if (!live) return
-        const [raw, item, res, code] = r,
-          n = +raw
-        if (!/^\d{6}$/.test(raw) || n % 100 > 12 || state(r) === 3) continue
-        if (!['序时账全表', '凭证借贷', '账表发生核对'].includes(item)) continue
-        const key = r.join('|')
-        const delta = res.match(/借差 ([-.\d]+) 贷差 ([-.\d]+)/)
-        if (item === '账表发生核对' && !delta) continue
-        const t = await call<Info>('query', {
-          tabId: tabId + '-check',
-          q: {
-            page: r[4] ? '凭证' : '序时账',
-            voucher: r[4],
-            from: n,
-            to: n,
-            code: delta ? code : '',
-            exactCode: true,
-          },
-        })
-        if (delta)
-          by[key] = [
-            String(t.debit),
-            String(t.debit + +delta[1]),
-            String(t.credit),
-            String(t.credit + +delta[2]),
-          ]
-        else if (
-          Math.abs(
-            t.debit - t.credit - Number(res.match(/-?\d+\.\d+/)?.[0] ?? 0),
-          ) < 0.00005
-        )
-          by[key] = [String(t.debit), String(t.credit)]
-        if (live) amounts({ ...by })
-      }
     }
     if (p.visible) load().catch((e) => live && say(String(e)))
     return () => {
@@ -81,22 +83,24 @@ export function Checks(p: Props) {
   const list = rows.filter(
     (r) => (!filter || filter === state(r)) && r.join(' ').includes(query),
   )
-  const cols = (r: string[]) => {
-    const v = values[r.join('|')]
+  const cols = (r: Evidence) => {
     return [
       r[1],
-      r[0],
+      r.from && r.to && r.from !== r.to ? r.from + '–' + r.to : r[0],
       r[3],
-      v?.[0] ?? '',
-      v?.[1] ?? '',
+      r.bookAmount ?? '',
+      r.refAmount ?? '',
       state(r) === 4 ? '0' : r[2],
       states[state(r)],
-      r[7] + ' ' + r[8] + ' ' + r[6],
+      r.bookSource
+        ? sources(r.bookSource, r.bookSources) +
+          ' / ' +
+          sources(r.refSource, r.refSources)
+        : r.slice(7).join(' '),
     ]
   }
   const headers =
     '核对项目 期间 科目编码 账簿金额 对照金额 差额与依据 状态 来源'.split(' ')
-  const v = selected && values[selected.join('|')]
   return (
     <section className="stage">
       <div className="bar">
@@ -205,22 +209,43 @@ export function Checks(p: Props) {
           <h3>
             {selected[0]} · {selected[1]} · {selected[3]}
           </h3>
+          <p>
+            {selected.from ?? selected[0]} 至 {selected.to ?? selected[0]}
+            　覆盖至 {selected.cover ?? '未提供'}　已含调整期{' '}
+            {selected.included?.join('、') || '无'}　另计调整期{' '}
+            {selected.adjustments?.join('、') || '无'}
+          </p>
           <div className="compare-check">
-            {['原账', '核对口径'].map((s, i) => (
-              <article key={i}>
-                <h4>{s}</h4>
-                {v?.length === 4 ? '借方' : i ? '贷方' : '借方'}　
-                <Money v={v?.[i]} />
-                {v?.length === 4 && (
+            {(['book', 'ref'] as const).map((k) => {
+              const source = selected[k === 'book' ? 'bookSource' : 'refSource']
+              const dr = selected[k === 'book' ? 'bookDr' : 'refDr'],
+                cr = selected[k === 'book' ? 'bookCr' : 'refCr']
+              return (
+                <article key={k}>
+                  <h4>
+                    {source?.label ?? (k === 'book' ? '原账' : '核对口径')}
+                  </h4>
+                  <b className="digits">
+                    {selected[k === 'book' ? 'bookAmount' : 'refAmount'] ??
+                      '未提供'}{' '}
+                    元
+                  </b>
+                  {(dr != null || cr != null) && (
+                    <div>
+                      借方 {dr ?? '未提供'}　贷方 {cr ?? '未提供'}
+                    </div>
+                  )}
                   <div>
-                    贷方　
-                    <Money v={v[i + 2]} />
+                    {sources(
+                      source,
+                      selected[k === 'book' ? 'bookSources' : 'refSources'],
+                    )}
                   </div>
-                )}
-                <div>{i ? selected[2] : selected.slice(7).join(' ')}</div>
-              </article>
-            ))}
+                </article>
+              )
+            })}
           </div>
+          <p>{selected[2]}</p>
           <div className="bar">
             {+selected[5] > 0 && (
               <button
@@ -239,7 +264,9 @@ export function Checks(p: Props) {
                 p.drill({
                   voucher: selected[4],
                   code: selected[3],
-                  ...(n ? { from: n, to: n } : {}),
+                  ...(n
+                    ? { from: selected.from ?? n, to: selected.to ?? n }
+                    : {}),
                 })
               }}
             >

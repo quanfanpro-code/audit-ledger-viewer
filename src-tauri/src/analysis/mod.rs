@@ -843,17 +843,37 @@ pub fn report_period(c: &Connection, a: &Value) -> Result<Period> {
     )
 }
 pub fn settings(c: &Connection, a: &Value) -> Result<Value> {
+    let tx = c.unchecked_transaction()?;
+    let raw = db::setting(&tx, "财务分析")?;
+    let mut prefs: Value = if raw.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    let rev = prefs["baseRev"].as_u64().unwrap_or(0);
+    prefs["baseRev"] = json!(rev);
     if a["save"] == true {
+        ensure!(
+            a.get("baseRev").is_none() || a["baseRev"] == rev,
+            "分析偏好版本冲突，请刷新后重试"
+        );
         group_accounts(a)?;
         if !arr(&a["aliases"]).is_empty() {
             parties::validate(
-                arr(&parties::directory(c)?["objects"]),
+                arr(&parties::directory(&tx)?["objects"]),
                 arr(&a["aliases"]),
-                &db::setting(c, "账簿")?,
+                &db::setting(&tx, "账簿")?,
             )?;
         }
-        db::put(c, "财务分析", &a.to_string())?;
+        for (key, value) in a.as_object().context("偏好格式无效")? {
+            if !matches!(key.as_str(), "save" | "baseRev" | "tabId") {
+                prefs[key] = value.clone();
+            }
+        }
+        prefs["baseRev"] = json!(rev + 1);
+        db::put(&tx, "财务分析", &prefs.to_string())?;
     }
-    Ok(serde_json::from_str(&db::setting(c, "财务分析")?).unwrap_or(json!({})))
+    tx.commit()?;
+    Ok(prefs)
 }
 pub use parties::import;

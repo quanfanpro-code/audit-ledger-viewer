@@ -644,7 +644,11 @@ export const Statements = withPeriods((p) => {
                     <button
                       onClick={() => {
                         close()
-                        p.openPage('损益结转核对')
+                        p.openPage('损益结转核对', {
+                          from: c.coverage.from,
+                          to: c.coverage.to,
+                          code: r[1],
+                        })
                       }}
                     >
                       核对结转

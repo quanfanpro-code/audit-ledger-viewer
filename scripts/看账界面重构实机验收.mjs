@@ -1,7 +1,13 @@
 const dialog =
   "import sys,time,win32gui as w,win32process as proc,win32con as con,os\npid=int(sys.argv[1])\nassert not os.path.exists(sys.argv[2])\nfor _ in range(100):\n wins=[]\n w.EnumWindows(lambda h,_:wins.append(h) if proc.GetWindowThreadProcessId(h)[1]==pid and w.GetClassName(h)=='#32770' and w.IsWindowVisible(h) else None,None)\n for h in wins:\n  kids=[]\n  w.EnumChildWindows(h,lambda c,_:kids.append(c) if w.GetClassName(c)=='Edit' and w.IsWindowVisible(c) else None,None)\n  for c in kids:\n   if '财务分析' in w.GetWindowText(c) or w.GetDlgCtrlID(c)==1001:\n    w.SendMessage(c,con.WM_SETTEXT,0,sys.argv[2])\n    w.PostMessage(h,con.WM_COMMAND,1,w.GetDlgItem(h,1))\n    sys.exit(0)\n time.sleep(.1)\nraise Exception('未找到验收程序的保存对话框')"
 // 使用阶段 A 的调试程序。真实账和截图只存入系统临时目录。
-import { runs, executable, importReal, verifyCopies } from './实账副本.js'
+import {
+  runs,
+  executable,
+  importReal,
+  verifyCopies,
+  pickFiles,
+} from './实账副本.js'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { chromium } from 'playwright-core'
@@ -10,7 +16,7 @@ import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
@@ -199,8 +205,39 @@ try {
   for (const real of runs) {
     name = real ? '实账' : '合成'
     const book = await call('new', { dir, name })
-    if (real) await importReal(call, dir, app.pid)
-    else synthetic(book.path)
+    const batch = process.argv.includes('--batch')
+    if (batch) {
+      const files = [
+        [
+          '序时账',
+          '公司,账簿,期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额\n甲,主,202601,2026-01-02,记,1,00101,应收甲,测试,100.0001,0\n甲,主,202602,2026-02-02,记,2,00101,应收甲,测试,100,0',
+        ],
+        [
+          '科目余额表',
+          '公司,账簿,期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n甲,主,202602,001,应收账款,0,250.0001,0,250.0001\n甲,主,202602,00101,应收甲,0,220.0001,0,220.0001\n甲,主,202602,2202,应付账款,0,0,100,-100\n甲,主,202602,002,收入,0,0,150.0001,-150.0001',
+        ],
+      ].map(([kind, body]) => {
+        const file = kind + '.csv',
+          path = join(dir, file)
+        writeFileSync(path, '\ufeff' + body)
+        return { path, file }
+      })
+      const cards = await pickFiles(call, files, app.pid)
+      for (const card of cards)
+        if (card.file.includes('余额')) card.cumulative = true
+      const trial = await call('preview', { cards, review: true })
+      if (trial.error) throw Error(trial.error)
+      await call('commit', { key: '补新', defer: true, auto: false })
+    } else if (real) await importReal(call, dir, app.pid)
+    else {
+      synthetic(book.path)
+      if (process.argv.includes('--cases')) {
+        const db = new DatabaseSync(book.path)
+        db.exec(`UPDATE entries SET dims='原文未拆分:甲' WHERE code='1002' AND p=202601;
+        INSERT INTO pending(kind,summary,reason,original_key,tag,note) VALUES('分录','原分录','签名改变','旧记录','待复核','合同编号三');`)
+        db.close()
+      }
+    }
     const summary = await call('startup')
     console.log(name, summary.start, summary.end)
     if (real) {
@@ -293,6 +330,120 @@ try {
       )
     }
     const page = p.locator('.stage:visible').first()
+    if (process.argv.includes('--cases')) {
+      const { verify } = await import('./批次二反例.mjs')
+      await verify({
+        book,
+        DatabaseSync,
+        p,
+        call,
+        nav,
+        btn,
+        page,
+        label,
+        ready,
+        dir,
+        py,
+        dialog,
+        pid: app.pid,
+      })
+      await p.close()
+      continue
+    }
+    if (batch) {
+      const checks = []
+      const test = async (id, fn) => {
+        try {
+          await fn()
+          console.log(id, '通过')
+        } catch (e) {
+          console.log(id, String(e).slice(0, 300))
+          checks.push(id)
+        }
+      }
+      await test('R01', async () => {
+        assert.equal(await grid.locator('.balanced').count(), 0)
+        assert.match(await grid.innerText(), /上下级科目金额不一致/)
+        assert.match(await grid.innerText(), /30.00/)
+      })
+      await test('R04/Y16', async () => {
+        const dr = grid.locator('[data-row="0"] [data-field=dr]')
+        await dr.click()
+        await grid
+          .locator('[data-row="2"] [data-field=cr]')
+          .click({ modifiers: ['Control'] })
+        await p.keyboard.press('Control+Shift+c')
+        await delay(150)
+        assert.deepEqual(
+          (await p.evaluate(() => navigator.clipboard.readText())).split(
+            /\r?\n/,
+          ),
+          ['借方发生\t贷方发生', '250.0001\t', '\t100.00'],
+        )
+        assert.match(
+          await p.locator('main.front').innerText(),
+          /最小.*100.*最大.*250|最大.*250.*最小.*100/,
+        )
+      })
+      await test('Y15', async () => {
+        await label('定位大类').selectOption({ label: '资产' })
+        assert.doesNotMatch(
+          await p.locator('main.front').innerText(),
+          /无该类科目/,
+        )
+      })
+      await test('R03', async () => {
+        await btn('方向 + 余额').click()
+        await ready()
+        await grid.locator('[data-row="2"] [data-field=closing]').click()
+        const path = join(dir, '贷方.xlsx')
+        await p.evaluate(() => {
+          const invoke = window.ledgerInvoke
+          window.__TAURI_INTERNALS__.invoke = (cmd, args) => {
+            if (cmd === 'save_table') window.net = args.a.net
+            return invoke(cmd, args)
+          }
+        })
+        await btn('导出 XLSX').click()
+        await promisify(execFile)(
+          py,
+          ['-X', 'utf8', '-c', dialog, String(app.pid), path],
+          { windowsHide: true },
+        )
+        await p.waitForFunction(() => window.net !== undefined, null, {
+          timeout: 1500,
+        })
+        assert.equal(await p.evaluate(() => window.net), true)
+        await p.waitForFunction(async () =>
+          document.querySelector('main.front')?.innerText.includes('已导出'),
+        )
+        await promisify(execFile)(py, [
+          '-c',
+          'import sys,openpyxl; s=openpyxl.load_workbook(sys.argv[1],data_only=True).active; assert any(r[0]==-100 for r in s.values)',
+          path,
+        ])
+      })
+      await nav('勾稽体检')
+      await test('R02', async () => {
+        await page
+          .locator('tr')
+          .filter({ hasText: '账表发生核对' })
+          .filter({ hasText: '00101' })
+          .filter({ hasText: '202602' })
+          .first()
+          .dblclick()
+        const cmp = page.locator('.compare-check')
+        assert.match(await cmp.innerText(), /200\.0001[\s\S]*220\.0001/)
+        const sides = await cmp.locator('article').allTextContents()
+        assert.match(sides[0], /序时账\.csv/)
+        assert.match(sides[1], /科目余额表\.csv/)
+        assert.match(await page.locator('dialog').innerText(), /202601.*202602/)
+        await p.keyboard.press('Escape')
+      })
+      assert.deepEqual(checks, [])
+      await p.close()
+      continue
+    }
     if (!process.argv.includes('--field')) {
       if (!process.argv.includes('--topics')) {
         if (!process.argv.includes('--analysis')) {

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { AuditTag } from './已勾选清单'
 import { call } from '../Import'
 import { amount, uppercase } from '../format'
 import { useDisplay } from '../偏好'
@@ -10,6 +11,52 @@ import type { Info } from '../Workspace'
 import { decimal4, units4, displayDims } from './科目余额表'
 
 export type Hit = { v: string; source: string; count: number }
+const scopes = {
+  filter: '筛选结果',
+  all: '全账顺序',
+  account: '同科目',
+  party: '同客商',
+}
+type Scope = keyof typeof scopes
+export type Origin = {
+  tabId: string
+  epoch: number
+  source: string
+  scope: Scope
+  key: string
+  query: object
+}
+export type Nav = {
+  index: number
+  total: number
+  current: Hit
+  prev?: Hit
+  next?: Hit
+}
+export async function voucherNav(origin: Origin, step = 0, current?: Nav) {
+  const { query, ...args } = origin
+  async function locate() {
+    if (!args.epoch) {
+      const result = await call<Info>('query', { tabId: args.tabId, q: query })
+      args.epoch = result.epoch
+    }
+    return call<Nav>('voucherNav', args)
+  }
+  const turn = (nav: Nav) =>
+    call<Nav>('voucherAt', { ...args, index: nav.index + step })
+  let nav: Nav
+  try {
+    nav = step && current ? await turn(current) : await locate()
+  } catch (e) {
+    if (!/请刷新页签|结果已更新/.test(String(e))) throw e
+    // 从下钻页返回时，原页签可能已查询其他明细。独立重建原筛选，按凭证重新定位。
+    args.tabId = args.tabId.replace(/-nav$/, '') + '-nav'
+    args.epoch = 0
+    nav = await locate()
+    if (step) nav = await turn(nav)
+  }
+  return { nav, origin: { ...args, query, key: nav.current.v } }
+}
 type NumberKey = { v: string; no: string }
 type Numbers = { count: number; numbers: NumberKey[] }
 type Path = { year: number; rawp: string; word: string }
@@ -27,7 +74,22 @@ export async function directory(
   v: string,
   choice: Partial<Path> = {},
   last = false,
+  fast = false,
 ) {
+  if (fast && v) {
+    const [rawp, word, no] = JSON.parse(v)
+    const year = +String(rawp).slice(0, 4)
+    return {
+      years: [year],
+      periods: [String(rawp)],
+      words: [String(word)],
+      path: { year, rawp: String(rawp), word: String(word) },
+      current: { v, no: String(no) },
+      index: 0,
+      count: 1,
+      numbers: [{ v, no: String(no) }],
+    }
+  }
   const { years } = await catalog<{ years: number[] }>({})
   if (!years.length) return
   const [period, word] = v ? JSON.parse(v) : []
@@ -165,38 +227,57 @@ function NumberList({
   )
 }
 export function VoucherTools({
-  d,
-  hits,
-  filtered,
+  d: initial,
+  origin,
+  nav,
+  direct,
   jump,
   active,
   error,
 }: {
   d: Directory
-  hits?: Hit[]
-  filtered: boolean
-  jump: (v: string, filter: boolean) => void
+  direct: Origin
+  origin?: Origin
+  nav?: Nav
+  jump: (v: string, origin?: Origin, nav?: Nav) => void
   active: boolean
   error: (s: string) => void
 }) {
   const [open, show] = useState(false)
+  const [options, setOptions] = useState<Directory>()
+  const d = options?.current.v === initial.current.v ? options : initial
   const { year, rawp, word } = d.path
-  const i = hits?.findIndex((x) => x.v === d.current.v) ?? -1
-  const useHits = filtered && i >= 0
+  useEffect(() => {
+    if (!origin) return
+    let live = true
+    async function fill() {
+      const { years } = await catalog<{ years: number[] }>({})
+      const { periods } = await catalog<{ periods: string[] }>({ year })
+      const { words } = await catalog<{ words: string[] }>({ year, rawp })
+      if (live) setOptions({ ...initial, years, periods, words })
+    }
+    fill().catch((e) => live && error(String(e)))
+    return () => {
+      live = false
+    }
+  }, [initial])
+  const move = (o: Origin, step = 0) =>
+    voucherNav(o, step, nav)
+      .then((result) => jump(result.nav.current.v, result.origin, result.nav))
+      .catch((e) => error(String(e)))
   const select = (path: Partial<Path>) =>
     directory('', path)
       .then((next) => {
-        if (next) jump(next.current.v, false)
+        if (next) jump(next.current.v)
       })
       .catch((e) => error(String(e)))
   function turn(step: number) {
-    if (useHits) {
-      const next = hits![i + step]
-      if (next) jump(next.v, true)
+    if (origin) {
+      if (nav && (step < 0 ? nav.prev : nav.next)) void move(origin, step)
     } else
       adjacent(d, step)
         .then((next) => {
-          if (next) jump(next.v, false)
+          if (next) jump(next.v)
         })
         .catch((e) => error(String(e)))
   }
@@ -221,8 +302,8 @@ export function VoucherTools({
       <button
         aria-label="上一张"
         disabled={
-          useHits
-            ? i === 0
+          origin
+            ? !nav?.prev
             : d.index === 0 &&
               d.words[0] === word &&
               d.periods[0] === rawp &&
@@ -277,15 +358,15 @@ export function VoucherTools({
           close={() => show(false)}
           pick={(v) => {
             show(false)
-            jump(v, false)
+            jump(v)
           }}
         />
       )}
       <button
         aria-label="下一张"
         disabled={
-          useHits
-            ? i === hits!.length - 1
+          origin
+            ? !nav?.next
             : d.index === d.count - 1 &&
               d.words.at(-1) === word &&
               d.periods.at(-1) === rawp &&
@@ -296,22 +377,30 @@ export function VoucherTools({
         下一张 ›
       </button>
       <span>
-        {useHits
-          ? '筛选结果第 ' + (i + 1) + ' / ' + hits!.length + ' 张'
+        {origin
+          ? nav
+            ? scopes[origin.scope] +
+              '第 ' +
+              (nav.index + 1) +
+              ' / ' +
+              nav.total +
+              ' 张'
+            : '正在定位…'
           : '本字第 ' + (d.index + 1) + ' / ' + d.count + ' 张'}
       </span>
-      {hits?.length ? (
-        <select
-          aria-label="翻页范围"
-          value={useHits ? '筛选结果' : '全账顺序'}
-          onChange={(e) =>
-            jump(i < 0 ? hits[0].v : d.current.v, e.target.value === '筛选结果')
-          }
-        >
-          <option>筛选结果</option>
-          <option>全账顺序</option>
-        </select>
-      ) : null}
+      <select
+        aria-label="翻页范围"
+        value={origin?.scope ?? 'all'}
+        onChange={(e) =>
+          void move({ ...(origin ?? direct), scope: e.target.value as Scope })
+        }
+      >
+        {Object.entries(scopes).map(([key, label]) => (
+          <option key={key} value={key}>
+            {label}
+          </option>
+        ))}
+      </select>
     </>
   )
 }
@@ -330,7 +419,7 @@ export function VoucherPaper({
   org: string
   position: Position
   drill: (code: string, name: string, aux?: string) => void
-  save: (note?: string) => void
+  save: (note?: string, tag?: string) => void
   actions: (r: RecordRow, j: number) => Actions
   error: (s: string) => void
 }) {
@@ -384,6 +473,7 @@ export function VoucherPaper({
           <input type="checkbox" checked={marked} onChange={() => save()} />
           整张勾选
         </label>
+        <AuditTag value={info.tag} change={(tag) => save(undefined, tag)} />
         <button title={info.remark} onClick={() => remark(true)}>
           审计备注
         </button>

@@ -1038,43 +1038,86 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
 fn totals(rows: &[Vec<String>]) -> Result<Value> {
     let mut sums = [0i64; 6];
     let mut complete = !rows.is_empty();
-    let mut parent: Option<&str> = None;
-    for r in rows {
-        if parent.is_some_and(|p| r[0].starts_with(p)) {
+    let mut parents = Vec::<usize>::new();
+    let mut children = BTreeMap::<usize, Amounts>::new();
+    let mut leaf = Amounts::default();
+    for (i, r) in rows.iter().enumerate() {
+        let amount = Amounts::read(r)?;
+        complete &= amount.0.iter().all(Option::is_some);
+        while parents
+            .last()
+            .is_some_and(|&j| !r[0].starts_with(&rows[j][0]))
+        {
+            parents.pop();
+        }
+        if !rows.get(i + 1).is_some_and(|x| x[0].starts_with(&r[0])) {
+            leaf.add(amount, false)?;
+        }
+        let parent = parents.last().copied();
+        parents.push(i);
+        if let Some(j) = parent {
+            children.entry(j).or_default().add(amount, false)?;
             continue;
         }
-        parent = Some(&r[0]);
-        let a = signed(r, 4)?;
-        let b = signed(r, 8)?;
-        complete &= a.is_some() && b.is_some() && !r[6].is_empty() && !r[7].is_empty();
-        let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
-        for (s, x) in sums.iter_mut().zip([
-            a.max(0),
-            -a.min(0),
-            val(&r[6])?,
-            val(&r[7])?,
-            b.max(0),
-            -b.min(0),
-        ]) {
+        let [a, dr, cr, b] = amount.0.map(Option::unwrap_or_default);
+        for (s, x) in sums
+            .iter_mut()
+            .zip([a.max(0), -a.min(0), dr, cr, b.max(0), -b.min(0)])
+        {
             *s = s.checked_add(x).context("全账合计超限")?;
         }
     }
-    let balanced = sums.chunks_exact(2).all(|x| x[0] == x[1]);
+    let mut diffs = Vec::new();
+    for (i, total) in children {
+        let mut delta = Amounts::read(&rows[i])?;
+        delta.add(total, true)?;
+        if delta.0 != [Some(0); 4] {
+            let mut v = delta.data(&rows[i][1]);
+            v["code"] = json!(rows[i][0]);
+            diffs.push(v);
+        }
+    }
+    let [open, dr, cr, end] = leaf.0;
+    let reason = if !complete {
+        "资料不完整"
+    } else if !diffs.is_empty() {
+        "上下级科目金额不一致"
+    } else if open != Some(0) || end != Some(0) || dr != cr {
+        "末级科目借贷不平"
+    } else {
+        ""
+    };
+    let balanced = reason.is_empty();
     let [a, b, d, h, e, f] = sums.map(money);
     Ok(
-        json!({"openingDr":a,"openingCr":b,"dr":d,"cr":h,"closingDr":e,"closingCr":f,"complete":complete,"balanced":complete.then_some(balanced)}),
+        json!({"openingDr":a,"openingCr":b,"dr":d,"cr":h,"closingDr":e,"closingCr":f,"complete":complete,"balanced":complete.then_some(balanced),"parentChildDiff":diffs,"balanceReason":reason}),
     )
 }
 fn catalog(c: &Connection) -> Result<BTreeMap<String, Value>> {
     let mut map = BTreeMap::<String, (String, BTreeSet<String>)>::new();
-    let mut st = c.prepare("SELECT DISTINCT code,name,dims FROM entries WHERE dims!=''")?;
+    let mut unknown = BTreeSet::new();
+    let mut st =
+        c.prepare("SELECT DISTINCT code,name,dims,main='待核' FROM entries WHERE dims!=''")?;
     let mut rs = st.query([])?;
     while let Some(r) = rs.next()? {
-        let item = map.entry(r.get(0)?).or_insert((r.get(1)?, BTreeSet::new()));
-        item.1.extend(
-            dimensions(&r.get::<_, String>(2)?)
-                .filter_map(|x| x.split_once(':').map(|(k, _)| k.to_string())),
-        );
+        let code: String = r.get(0)?;
+        let raw: String = r.get(2)?;
+        if r.get::<_, Option<bool>>(3)?.unwrap_or(false)
+            || raw
+                .split('；')
+                .any(|x| x.starts_with("未拆分:") || x.starts_with("原文未拆分:"))
+        {
+            unknown.insert(code.clone());
+        }
+        let item = map.entry(code).or_insert((r.get(1)?, BTreeSet::new()));
+        item.1
+            .extend(dimensions(&raw).filter_map(|x| x.split_once(':').map(|(k, _)| k.to_string())));
+    }
+    for row in super::audit::sets(
+        c,
+        "SELECT substr(key,6), (SELECT name FROM entries WHERE k='J' AND code=substr(config.key,6) LIMIT 1) FROM config WHERE key LIKE 'rule:%' AND value<>''",
+    )? {
+        map.entry(row[0].clone()).or_insert_with(||(row[1].clone(),BTreeSet::new()));
     }
     let mut out = BTreeMap::new();
     for (code, (name, dims)) in map {
@@ -1087,14 +1130,15 @@ fn catalog(c: &Connection) -> Result<BTreeMap<String, Value>> {
         let auto = crate::importer::parse::primary(&code, &name, &keys, "", dims.len()).0;
         let status = if !rule.is_empty() && dims.contains(&rule) {
             "已指定"
-        } else if !rule.is_empty() || auto == "待核" {
+        } else if !rule.is_empty() || auto == "待核" || auto.is_empty() || unknown.contains(&code)
+        {
             "待核"
         } else {
             "自动"
         };
         out.insert(
             code.clone(),
-            json!({"code":code,"name":name,"dims":dims,"auto":auto,"rule":rule,"status":status}),
+            json!({"code":code,"name":name,"dims":dims,"auto":auto,"rule":rule,"status":status,"hasAux":!dims.is_empty()||unknown.contains(&code)}),
         );
     }
     Ok(out)
@@ -1103,7 +1147,9 @@ pub fn multi_dim_accounts(c: &Connection) -> Result<Value> {
     Ok(Value::Array(
         catalog(c)?
             .into_values()
-            .filter(|v| v["dims"].as_array().unwrap().len() > 1)
+            .filter(|v| {
+                v["dims"].as_array().unwrap().len() > 1 || v["status"] == "待核" || v["rule"] != ""
+            })
             .collect(),
     ))
 }
@@ -1131,7 +1177,8 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     let mut visible = BTreeSet::new();
     let mut names = Vec::new();
     let (from, to) = bounds(c, q)?;
-    let mut diffs = BTreeMap::new();
+    let mut diffs = BTreeMap::<String, Vec<Value>>::new();
+    let source = |r: &[String]| json!({"label":r[13],"src":r[14],"line":r[15]});
     anyhow::ensure!(to / 100 - from / 100 <= 9999, "年度范围无效");
     for year in from / 100 + 1..=to / 100 {
         let prev = build(
@@ -1146,7 +1193,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
         .rows;
         let mut ends = BTreeMap::new();
         for r in prev {
-            ends.insert(r[0].clone(), signed(&r, 8)?);
+            ends.insert(r[0].clone(), (signed(&r, 8)?, source(&r)));
         }
         for r in build(
             c,
@@ -1159,12 +1206,10 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
         )?
         .rows
         {
-            if let (Some(Some(end)), Some(start)) = (ends.get(&r[0]), signed(&r, 4)?) {
+            if let (Some((Some(end), prev)), Some(start)) = (ends.get(&r[0]), signed(&r, 4)?) {
                 if start != *end {
-                    diffs.insert(
-                        r[0].clone(),
-                        money(start.checked_sub(*end).context("衔接差额超限")?),
-                    );
+                    let diff = money(start.checked_sub(*end).context("衔接差额超限")?);
+                    diffs.entry(r[0].clone()).or_default().push(json!({"year":year,"prevEnd":money(*end),"nextOpen":money(start),"diff":diff,"prevSource":prev,"nextSource":source(&r)}));
                 }
             }
         }
@@ -1202,7 +1247,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
                 .get(code)
                 .map(|x| x["dims"].clone())
                 .unwrap_or(json!([]));
-            t.row_meta.insert(json!([code,""]).to_string(),json!({"hasChildren":children,"hasAux":catalog.contains_key(code),"auxDims":dims,"carryDiff":diffs.get(code)}));
+            t.row_meta.insert(json!([code,""]).to_string(),json!({"hasChildren":children,"hasAux":catalog.get(code).is_some_and(|x|x["hasAux"]==true),"auxDims":dims,"carryDiff":diffs.get(code).and_then(|v|v.last()).map(|v|&v["diff"]),"carryDiffs":diffs.remove(code).unwrap_or_default()}));
         }
     }
     t.rows.retain(|r| visible.contains(&r[0]));

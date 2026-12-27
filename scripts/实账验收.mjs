@@ -44,6 +44,10 @@ export async function run({ p, ready, grid, cell, cdp, frames, n, app }) {
   )
   await p.keyboard.press('Home')
   await ready(n)
+  await button('列设置').click()
+  await p.getByLabel('拆分会计科目').check()
+  await p.keyboard.press('Escape')
+  await ready(n)
   await field(0, 'code').click()
   await p.keyboard.press('Control+c')
   await p.waitForFunction(
@@ -52,8 +56,17 @@ export async function run({ p, ready, grid, cell, cdp, frames, n, app }) {
   console.log('前导零 TSV', await p.evaluate(() => window.copied.first))
   await field(0, 'dr').click()
   await field(4, 'dr').click({ modifiers: ['Shift'] })
-  await field(0, 'no').filter({ hasText: /记-/ }).dblclick()
-  await ready(2)
+  const first = await track(async () => {
+    await field(0, 'no').filter({ hasText: /记-/ }).dblclick()
+    await ready(2)
+    await present()
+  })
+  console.log('首张凭证双击到绘制毫秒', n, first)
+  assert.ok(first < 1000, '首张凭证超出一秒')
+  assert.equal(
+    await p.locator('.voucher-account .digits').first().innerText(),
+    '001',
+  )
   await button('‹ 返回').click()
   await ready(n)
   assert.equal(await grid.locator('[aria-selected=true]').count(), 5)

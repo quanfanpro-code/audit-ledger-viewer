@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { call } from '../Import'
 import type { Report } from '../Stage'
 import { readAll, type Info } from '../Workspace'
+import { displayDims } from './科目余额表'
 import { Chart } from '../components/Charts'
 import { Drawer } from '../components/Drawer'
 import { Money, exportSheet } from '../components/报表归属'
@@ -10,8 +11,8 @@ import { percent } from '../format'
 type Account = { code: string; name: string; aux: string }
 type Monthly = { periods: number[]; rows: string[][] }
 type Row = { raw: string[]; values: string[] }
-const key = (a: Account) => a.code + ' ' + a.aux
-const label = (a: Account) => a.name + (a.aux ? ' · ' + a.aux : '')
+const key = (a: Account) => JSON.stringify([a.code, a.aux])
+const label = (a: Account) => a.name + (a.aux ? ' · ' + displayDims(a.aux) : '')
 const signed = (r: string[], i: number) =>
   r[i - 1] === '贷' && Number(r[i]) ? '-' + r[i] : r[i]
 const prior = (p: number) => (p % 100 === 1 ? p - 89 : p - 1)
@@ -58,7 +59,11 @@ export const MonthlyView = withPeriods((p) => {
       })
       const rows = await readAll(tabId, q)
       const all = rows
-        .map((r) => ({ code: r[0], name: r[1], aux: aux ? r[3] : '' }))
+        .map((r) => ({
+          code: r[0],
+          name: r[1],
+          aux: aux ? (JSON.parse(r.rowId!)[1] as string) : '',
+        }))
         .filter((a) => a.code && (!aux || a.aux))
       if (live) {
         set(all)
@@ -96,7 +101,11 @@ export const MonthlyView = withPeriods((p) => {
         map = new Map(
           results.flatMap((x) =>
             x.rows.map(
-              (r) => [r[0] + ' ' + r[1] + ' ' + r[3], r.map(String)] as const,
+              (r) =>
+                [
+                  r[0] + ' ' + JSON.stringify([r[1], r[3]]),
+                  r.map(String),
+                ] as const,
             ),
           ),
         )
@@ -174,10 +183,16 @@ export const MonthlyView = withPeriods((p) => {
     ) ?? []
   const periods = data?.periods ?? []
   const pct = trend && (field === 1 || field === 2)
-  function drill(i: number, j: number) {
+  function drill(i: number, j: number, column = field) {
     const n = periods[i],
       a = items[j]
-    p.drill({ from: n, to: n, code: a.code, aux: a.aux })
+    p.drill({
+      from: n,
+      to: n,
+      code: a.code,
+      aux: a.aux,
+      side: trend ? '' : column === 1 ? '借' : column === 2 ? '贷' : '',
+    })
   }
   function output() {
     const roles = trend
@@ -217,9 +232,9 @@ export const MonthlyView = withPeriods((p) => {
         data-value={v}
         title={data?.rows[i][a].raw[11] || (!v ? '缺少可核实数据' : v)}
         className={'num ' + (v.startsWith('-') ? 'neg' : '')}
-        onDoubleClick={() => drill(i, a)}
+        onDoubleClick={() => drill(i, a, fields[j % fields.length])}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') drill(i, a)
+          if (e.key === 'Enter') drill(i, a, fields[j % fields.length])
         }}
       >
         {!v ? '未提供' : v.includes('%') || isNaN(+v) ? v : <Money v={v} />}

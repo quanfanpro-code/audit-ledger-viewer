@@ -116,6 +116,7 @@ export const RulesCenter = withPeriods((p) => {
       settings: Report['settings']
       baseRev: string
     }>()
+  const [prefRev, setPrefRev] = useState<number>()
   const [align, match] = useState<
       { year: number; code: string; name: string }[]
     >([]),
@@ -165,8 +166,13 @@ export const RulesCenter = withPeriods((p) => {
       call<History>('history')
         .then((h) => live && get(h))
         .catch((e) => live && warn(String(e)))
-      call<{ align?: typeof align }>('analysisPrefs')
-        .then((v) => live && match(v.align ?? []))
+      call<{ align?: typeof align; baseRev: number }>('analysisPrefs')
+        .then((v) => {
+          if (live) {
+            match(v.align ?? [])
+            setPrefRev(v.baseRev)
+          }
+        })
         .catch((e) => live && warn(String(e)))
     }
     return () => {
@@ -208,7 +214,7 @@ export const RulesCenter = withPeriods((p) => {
         /留空，(缺少项目|公式除零)/.test(x),
       )
       if (reason) throw Error(reason)
-      preview(next)
+      preview({ ...next, baseRev: r!.baseRev })
     } catch (e) {
       warn(String(e))
     }
@@ -219,16 +225,11 @@ export const RulesCenter = withPeriods((p) => {
     version = r!.version,
   ) {
     try {
-      const current = await call<Report>('reports', {
-        from,
-        to,
-        readOnly: true,
-      })
-      if (current.baseRev !== baseRev) throw Error('年度规则已更新，请重新预览')
       const updated = await call<Report>('reports', {
         from,
         to,
         settings,
+        baseRev,
         version,
         save: true,
       })
@@ -242,8 +243,8 @@ export const RulesCenter = withPeriods((p) => {
   }
   async function prefs(patch: object) {
     try {
-      const prefs = await call<object>('analysisPrefs')
-      await call('analysisPrefs', { ...prefs, ...patch, save: true })
+      if (prefRev == null) throw Error('请等偏好加载完毕')
+      await call('analysisPrefs', { baseRev: prefRev, ...patch, save: true })
       check([])
       warn('已保存')
     } catch (e) {
@@ -810,7 +811,9 @@ export const RulesCenter = withPeriods((p) => {
           </div>
           {error}
           <button
-            onClick={() => save(pending.settings, r.baseRev, pending.version)}
+            onClick={() =>
+              save(pending.settings, pending.baseRev, pending.version)
+            }
           >
             确认修改
           </button>

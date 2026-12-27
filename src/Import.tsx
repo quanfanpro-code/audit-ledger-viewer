@@ -4,7 +4,13 @@ export async function call<T>(op: string, a: object = {}) {
   const value = await invoke<T>('ledger', { op, a })
   const write = 'save' in a && a.save === true
   if (
-    ['config', 'tags', 'patchMapping', 'partyImport'].includes(op) ||
+    [
+      'config',
+      'tags',
+      'patchMapping',
+      'partyImport',
+      'restorePending',
+    ].includes(op) ||
     (op === 'analysisPrefs' && write) ||
     (op === 'reports' && (write || 'edits' in a))
   )

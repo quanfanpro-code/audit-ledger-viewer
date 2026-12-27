@@ -55,7 +55,7 @@ fn sheet(file: &str, s: &str) -> Sheet {
 const J: &str =
     "公司,账簿,期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额,客户,状态,备用";
 const B:&str="公司,账簿,期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额,本年累计借方,本年累计贷方";
-fn journal(p: i64, n: i64) -> Sheet {
+pub(crate) fn journal(p: i64, n: i64) -> Sheet {
     let day = format!("{}-{:02}-01", p / 100, (p % 100).min(12));
     sheet("序时账",&format!("{J}\n甲,主,{p},{day},记,0001,001,应收账款,收款,{n},,甲方,,5\n甲,主,{p},{day},记,0001,002,收入,销售,,{n},,,5"))
 }
@@ -85,7 +85,7 @@ fn 性能06_快照固定与版本迁移() {
     legacy.execute_batch("CREATE TABLE schema_version(id INTEGER PRIMARY KEY,version INTEGER);INSERT INTO schema_version VALUES(1,1);").unwrap();
     drop(legacy);
     let mut c = db::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 5);
+    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 6);
     save(&mut c, vec![journal(202612, 100)]);
     let tbl = Arc::new(query(&c, &q("序时账")).unwrap());
     let sel = exporter::Selection::new(&c, tbl, &[], "全部筛选结果").unwrap();
@@ -697,6 +697,9 @@ fn 性能02至04及06_真实入库() {
         assert_eq!(t.dr, t.cr);
         let opened = now.elapsed();
         drop(t);
+        if round == 0 {
+            crate::界面契约测试::核对四种凭证范围(db::open(&p).unwrap());
+        }
         let now = Instant::now();
         let v = query(
             &c,

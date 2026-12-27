@@ -1,6 +1,6 @@
 import { Chart, Dupont, Ranking, type Node } from './components/Charts'
 import { Money, exportSheet } from './components/报表归属'
-import { percent, amount } from './format'
+import { percent, amount, twoDecimals as f } from './format'
 import { useDisplay } from './偏好'
 import { useEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
@@ -81,12 +81,7 @@ const fmt = (cell: Cell, copy = false) => {
     return p
       ? Number((v * 100).toPrecision(14)) + '%'
       : String(+v.toPrecision(15))
-  return p
-    ? percent(v)
-    : v.toLocaleString('zh-CN', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      })
+  return p ? percent(v) : f(v)
 }
 const choices = (
   list: string[],
@@ -221,6 +216,8 @@ function Rules({ rules, set }: { rules: Rule[]; set: (x: Rule[]) => void }) {
 }
 type Metric = {
   period: number
+  label?: string
+  index?: number
   revenue: number | null
   cost: number | null
   gross: number | null
@@ -231,7 +228,6 @@ type Metric = {
   coverage?: { ok: boolean; label: string }
 }
 type Rank = {
-  ticket: number
   period: Data['periods'][number]
   names: string[]
   rows: [number, number | null][][]
@@ -244,11 +240,6 @@ const natural = (name: string) =>
       : /比率|倍数|乘数/.test(name)
         ? '倍'
         : ''
-const f = (n: number) =>
-  n.toLocaleString('zh-CN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })
 function values(d: Data, i: number) {
   return d.periods.map((_, p) => d.rows[i]?.[d.columns.indexOf(p)]?.[1] ?? null)
 }
@@ -283,6 +274,7 @@ function Plot({
   rank,
   limit,
   metrics,
+  monthPick,
   explain,
 }: {
   d: Data
@@ -292,6 +284,7 @@ function Plot({
   pick: (i: number, j: number) => void
   rank?: Rank
   limit: number
+  monthPick: (month: number, row: number) => void
   metrics: Metric[]
   explain: (id: number, title: string) => void
 }) {
@@ -310,8 +303,12 @@ function Plot({
   if (kind === 1)
     return (
       <Chart
-        labels={metrics.map((m) =>
-          m.period % 100 ? String(m.period) : Math.floor(m.period / 100) + '年',
+        labels={metrics.map(
+          (m) =>
+            m.label ??
+            (m.period % 100
+              ? String(m.period)
+              : Math.floor(m.period / 100) + '年'),
         )}
         series={(['revenue', 'cost', 'gross', 'margin'] as const).map(
           (k, i) => ({
@@ -321,18 +318,19 @@ function Plot({
             right: i === 3,
           }),
         )}
-        open={(i, j) =>
-          pick(
-            j,
-            d.columns.indexOf(
-              d.periods.findIndex(
-                (p) =>
-                  Math.floor(p.from / 100) ===
-                  Math.floor(metrics[i].period / 100),
-              ),
-            ),
+        open={(i, j) => {
+          const m = metrics[i]
+          const row = d.names.indexOf(
+            ['营业收入', '营业成本', '毛利', '毛利率'][j],
           )
-        }
+          if (m.index == null && m.period % 100) return monthPick(m.period, row)
+          const period =
+            m.index ??
+            d.periods.findIndex(
+              (p) => Math.floor(p.from / 100) === m.period / 100,
+            )
+          pick(row, d.columns.indexOf(period))
+        }}
       />
     )
   if (kind === 0 || kind === 7 || kind === 2) {
@@ -428,6 +426,7 @@ export function Finance({
   revision,
   tabId,
   initialTab,
+  changeCategory,
   active,
   start,
   end,
@@ -444,10 +443,8 @@ export function Finance({
     Math.max(start, Math.floor(end / 100) * 100 + 1),
     end,
   ]
-  const [kind, setKind] = useState(
-      Math.max(0, types.indexOf(initialTab ?? '')),
-    ),
-    [mode, setMode] = useState(
+  const kind = Math.max(0, types.indexOf(initialTab ?? ''))
+  const [mode, setMode] = useState(
       Math.floor(from / 100) !== Math.floor(to / 100)
         ? '分月分季度'
         : '同比分析',
@@ -470,7 +467,8 @@ export function Finance({
     [error, err] = useState(''),
     [msg, say] = useState(''),
     [busy, wait] = useState(false),
-    [ready, init] = useState(false),
+    [loadedRev, init] = useState<number>(),
+    [baseRev, setBaseRev] = useState<number>(),
     [only, setOnly] = useState(false),
     [plot, showPlot] = useState(true)
   const [aliases, rename] = useState<Alias[]>([]),
@@ -480,19 +478,6 @@ export function Finance({
     [checked, check] = useState<string[]>([]),
     [uid, setId] = useState(''),
     [label, setLabel] = useState('')
-  const [savedAlign, setSavedAlign] = useState(align)
-  const alignmentErrors = align.map((r, i) => ({
-    year: !Number.isInteger(r.year) || r.year < 1900 || r.year > 9999,
-    code:
-      !r.code.trim() ||
-      align
-        .slice(0, i)
-        .some((x) => x.year === r.year && x.code.trim() === r.code.trim()),
-    name: !r.name.trim(),
-  }))
-  const invalidRow = alignmentErrors.findIndex((row) =>
-    Object.values(row).some(Boolean),
-  )
   const [rules, setRules] = useState([initial]),
     [alerts, enable] = useState(false),
     [supplier, setSupplier] = useState(false),
@@ -523,7 +508,7 @@ export function Finance({
     last,
     bases,
     aliases,
-    align: savedAlign,
+    align,
     rules,
     alerts,
     supplier,
@@ -539,45 +524,30 @@ export function Finance({
     explain(undefined)
   }
   useEffect(() => {
-    call<typeof request>('analysisPrefs')
+    let live = true
+    call<typeof request & { baseRev: number }>('analysisPrefs')
       .then((x) => {
+        if (!live) return
+        setBaseRev(x.baseRev)
         rename(x.aliases ?? [])
         match(x.align ?? [])
-        setSavedAlign(x.align ?? [])
         setRules(x.rules ?? [initial])
         enable(x.alerts ?? true)
-        init(true)
+        init(revision)
       })
-      .catch((e) => err(String(e)))
-  }, [])
+      .catch((e) => live && err(String(e)))
+    return () => {
+      live = false
+    }
+  }, [revision])
+  const ready = loadedRev === revision
   const load = async () => {
     const n = ++tag.current
     wait(true)
     err('')
     reset()
     try {
-      // 独立排名每次只传一个期间，避免单期排名引用多期比较的上期下标。
-      const separate = kind === 7 && rankMode === 'per_year'
-      const x = await call<Data>(
-        'finance',
-        separate ? { ...request, rankMode: 'latest' } : request,
-      )
-      if (separate) {
-        x.options.rankings = []
-        for (const [index, p] of x.periods.entries()) {
-          if (n !== tag.current) return
-          const part = await call<Data>('finance', {
-            ...request,
-            mode: '自定义期间',
-            ranges: [[p.from, p.to]],
-            tabId: tabId + '-rank-' + index,
-          })
-          x.options.rankings.push({
-            ...part.options.rankings![0],
-            ticket: part.ticket,
-          })
-        }
-      }
+      const x = await call<Data>('finance', request)
       if (n === tag.current) {
         setData(x)
         setPeriod(x.periods.length - 1)
@@ -601,14 +571,13 @@ export function Finance({
   }, [ready, visible, revision, JSON.stringify(request)])
   const prefs = async (patch: object) => {
     try {
-      await call('analysisPrefs', {
-        aliases,
-        align: savedAlign,
-        rules,
-        alerts,
+      if (!ready || baseRev == null) throw Error('正在更新分析偏好，请稍后重试')
+      const next = await call<{ baseRev: number }>('analysisPrefs', {
         ...patch,
+        baseRev,
         save: true,
       })
+      setBaseRev(next.baseRev)
       say('已保存到账套')
       err('')
       return true
@@ -770,9 +739,40 @@ export function Finance({
   const time = mode === '环比分析' || mode === '分月分季度'
   const [expanded, expand] = useState<number[]>([])
   const annualRows = d?.options.annual ?? []
-  const metrics = annualRows.flatMap((m) =>
-    expanded.includes(m.period) ? [m, ...(m.months ?? [])] : [m],
-  )
+  const yearView =
+    mode === '多年度比较' ||
+    (mode === '同比分析' && from % 100 === 1 && to % 100 === 12)
+  const metrics: Metric[] =
+    !yearView && kind === 1 && d
+      ? d.periods.map((p, index) => {
+          const value = (name: string) =>
+            d.rows[d.names.indexOf(name)]?.[d.columns.indexOf(index)]?.[1] ??
+            null
+          const revenue = value('营业收入'),
+            cost = value('营业成本')
+          const gross =
+            value('毛利') ??
+            (revenue == null || cost == null ? null : revenue - cost)
+          const margin =
+            value('毛利率') ??
+            (gross != null && revenue ? gross / revenue : null)
+          const month = annualRows
+            .flatMap((x) => x.months ?? [])
+            .find((x) => x.period === p.from && p.from === p.to)
+          return {
+            period: p.to,
+            label: p.from === p.to ? String(p.from) : p.from + '–' + p.to,
+            index,
+            revenue,
+            cost,
+            gross,
+            margin,
+            marginPp: month?.marginPp ?? null,
+          }
+        })
+      : annualRows.flatMap((m) =>
+          expanded.includes(m.period) ? [m, ...(m.months ?? [])] : [m],
+        )
   const ranking = d?.options.rankings?.[period]
   const changes = kind === 2 && d ? increments(d) : []
   const [feeName, focusFee] = useState('')
@@ -788,14 +788,14 @@ export function Finance({
   const lead = (detailFees.length ? detailFees : changes)
     .filter((x) => !/^期间费用合计|^营业收入/.test(x.label) && x.v != null)
     .sort((a, b) => (b.v ?? 0) - (a.v ?? 0))[0]
-  const metric = annualRows.at(-1)
-  const reveal = async (index: number, title: string, idx = period) => {
+  const metric = (yearView ? annualRows : metrics).at(-1)
+  const reveal = async (index: number, title: string) => {
     try {
       const detail = await call<{ forms: string[]; sources: Source[] }>(
         'explain',
         {
-          tabId: ranking ? tabId + '-rank-' + idx : tabId,
-          ticket: d?.options.rankings?.[idx].ticket ?? d?.ticket,
+          tabId,
+          ticket: d?.ticket,
           index,
         },
       )
@@ -817,6 +817,19 @@ export function Finance({
         ?.scrollIntoView({ block: 'nearest' }),
     )
   }
+  const monthTarget = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (
+      d &&
+      monthTarget.current != null &&
+      d.periods.length === 1 &&
+      d.periods[0].from === from &&
+      mode === '分月分季度'
+    ) {
+      pick(monthTarget.current, d.columns.indexOf(0))
+      monthTarget.current = undefined
+    }
+  }, [d])
   const summary = lead
     ? '增量最大 · ' +
       lead.label +
@@ -851,7 +864,7 @@ export function Finance({
           (s) => {
             setData(undefined)
             showPlot(true)
-            setKind(types.indexOf(s))
+            changeCategory?.(s)
             setFilter('')
             setBases([])
             setOnly(false)
@@ -1029,7 +1042,9 @@ export function Finance({
                 checked={alerts}
                 onChange={() => {
                   enable(!alerts)
-                  void prefs({ alerts: !alerts })
+                  void prefs({ alerts: !alerts }).then((ok) => {
+                    if (!ok) enable(alerts)
+                  })
                 }}
               />
               异常提示
@@ -1040,7 +1055,9 @@ export function Finance({
                 rules={rules}
                 set={(v) => {
                   setRules(v)
-                  void prefs({ rules: v })
+                  void prefs({ rules: v }).then((ok) => {
+                    if (!ok) setRules(rules)
+                  })
                 }}
               />
             </details>
@@ -1251,7 +1268,7 @@ export function Finance({
               '含调整期数据'}{' '}
             · 表内{display.金额单位} · 图表元
             <div className="spacer" />
-            {kind === 1 && (
+            {kind === 1 && yearView && (
               <button
                 onClick={() =>
                   expand(expanded.length ? [] : annualRows.map((m) => m.period))
@@ -1295,6 +1312,11 @@ export function Finance({
                 rank={ranking}
                 limit={limit}
                 metrics={metrics}
+                monthPick={(n, i) => {
+                  setRange([n, n])
+                  setMode('分月分季度')
+                  monthTarget.current = i
+                }}
                 explain={reveal}
               />
             )
@@ -1349,11 +1371,11 @@ export function Finance({
                 <tbody>
                   {metrics.map((m) => (
                     <tr
-                      key={m.period}
+                      key={m.index ?? m.period}
                       data-month={m.months ? undefined : m.period}
                       className={m.months ? 'summary' : ''}
                       onDoubleClick={() => {
-                        if (!m.months) {
+                        if (!m.months && !m.label) {
                           setRange([m.period, m.period])
                           setMode('分月分季度')
                         }
@@ -1377,10 +1399,11 @@ export function Finance({
                             {m.period / 100} 年{!m.coverage?.ok && ' · 缺月'}
                           </>
                         ) : (
+                          (m.label ??
                           '　　' +
-                          (m.period % 100) +
-                          ' 月' +
-                          (m.adjustments?.length ? ' 含调整期' : '')
+                            (m.period % 100) +
+                            ' 月' +
+                            (m.adjustments?.length ? ' 含调整期' : ''))
                         )}
                       </td>
                       {[m.revenue, m.cost, m.gross].map((v, i) => (
@@ -1463,7 +1486,7 @@ export function Finance({
                         <td
                           className="num"
                           key={j}
-                          onDoubleClick={() => reveal(id, name, k)}
+                          onDoubleClick={() => reveal(id, name)}
                         >
                           {j === 1 || j === 2 ? (
                             v == null ? (

@@ -18,11 +18,12 @@ use std::{
     },
 };
 use tauri::State;
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Desk {
     inner: Arc<Mutex<Session>>,
     job: Arc<AtomicU64>,
-    jobs: Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
+    writers: Arc<std::sync::RwLock<()>>,
+    jobs: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>>,
 }
 fn tab_id(a: &Value) -> &str {
     a["tabId"]
@@ -36,6 +37,7 @@ struct Tab {
     id: String,
     finance: Option<Arc<crate::analysis::Suite>>,
     finance_id: u64,
+    nav: query::VoucherNav,
     table: Arc<Table>,
     q: Query,
     epoch: u64,
@@ -43,6 +45,7 @@ struct Tab {
 }
 #[derive(Default)]
 pub(crate) struct Session {
+    directory: Option<query::VoucherIndex>,
     tabs: std::collections::VecDeque<Tab>,
     revision: u64,
     serial: u64,
@@ -89,7 +92,17 @@ impl Session {
                 ..Default::default()
             });
         self.tabs.push_front(tab);
-        self.tabs.truncate(6);
+        // 旧版逐月排名会额外打开十二个分析页签，单独限额，避免扩大大账簿缓存。
+        let (mut finance, mut ledger) = (0, 0);
+        self.tabs.retain(|t| {
+            if t.finance.is_some() && t.epoch == 0 {
+                finance += 1;
+                finance <= 16
+            } else {
+                ledger += 1;
+                ledger <= 6
+            }
+        });
         self.tabs.front_mut().unwrap()
     }
     fn current(&self, a: &Value) -> Result<()> {
@@ -120,6 +133,7 @@ impl Session {
             q.end.clear();
             q.include.clear();
             q.exclude.clear();
+            q.excludes.clear();
             q.number.clear();
             q.search.clear();
             q.low.clear();
@@ -136,18 +150,29 @@ impl Session {
         } else {
             self.tabs[0].table.clone()
         };
-        Selection::new(c, t, &rects(a)?, mode)
+        let mut selection = Selection::new(c, t, &rects(a)?, mode)?;
+        selection.net = a["net"] == true;
+        Ok(selection)
     }
-    pub(crate) fn act(&mut self, op: &str, a: Value, job: &AtomicU64) -> Result<Value> {
+    pub(crate) fn act(&mut self, op: &str, a: Value, job: &Desk) -> Result<Value> {
         if matches!(
             op,
-            "query" | "finance" | "explain" | "page" | "stats" | "mark" | "copyStart" | "copyChunk"
+            "query"
+                | "voucherNav"
+                | "voucherAt"
+                | "finance"
+                | "explain"
+                | "page"
+                | "stats"
+                | "mark"
+                | "copyStart"
+                | "copyChunk"
         ) {
             self.activate(&a);
         }
         let changed = matches!(
             op,
-            "commit" | "config" | "tags" | "patchMapping" | "partyImport"
+            "restorePending" | "commit" | "config" | "tags" | "patchMapping" | "partyImport"
         ) || op == "analysisPrefs" && a["save"] == true
             || op == "reports"
                 && a["readOnly"] != true
@@ -156,13 +181,16 @@ impl Session {
         if changed {
             self.revision += 1;
             self.tabs.clear();
+            if matches!(op, "commit" | "config") {
+                self.directory = None;
+            }
             if op == "config" {
                 return self.summary();
             }
         }
         Ok(result)
     }
-    fn execute(&mut self, op: &str, a: Value, job: &AtomicU64) -> Result<Value> {
+    fn execute(&mut self, op: &str, a: Value, job: &Desk) -> Result<Value> {
         let index = a["index"].as_u64().unwrap_or(0) as usize;
         let id = a["id"].as_i64().unwrap_or_default();
         let key = a["key"].as_str().unwrap_or_default();
@@ -202,7 +230,7 @@ impl Session {
             } else {
                 None
             };
-            job.fetch_add(1, SeqCst);
+            job.cancel(None);
             self.analysis.stop();
             *self = Session {
                 db,
@@ -219,11 +247,16 @@ impl Session {
             self.tabs[0].copy = Some(sel);
             return Ok(json!(count));
         }
-        if matches!(op, "page" | "stats" | "mark" | "copyChunk") {
+        if matches!(
+            op,
+            "voucherNav" | "voucherAt" | "page" | "stats" | "mark" | "copyChunk"
+        ) {
             self.current(&a)?
         }
         let c = self.db.as_mut().context("请先打开账套")?;
         match op {
+            "pendingMarks" => audit::pending_marks(c),
+            "restorePending" => audit::restore_pending(c, id, key),
             "analysisPrefs" => crate::analysis::settings(c, &a),
             "partyImport" => crate::analysis::import(c),
             "finance" => {
@@ -269,6 +302,7 @@ impl Session {
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
             "tags" => crate::closing::edit(c, &a),
+            "pairGroups" => crate::counterpart::jobs::groups(c, &a),
             "pairs" => crate::counterpart::jobs::list(c, &a),
             "manual" => crate::counterpart::jobs::manual(c, &a),
             "original" => Ok(json!(crate::counterpart::lines(c, key)?
@@ -394,7 +428,7 @@ impl Session {
                 Ok(Value::Null)
             }
             "commit" => {
-                job.fetch_add(1, SeqCst);
+                job.cancel(None);
                 self.analysis.stop();
                 let rules = a
                     .get("rules")
@@ -440,10 +474,26 @@ impl Session {
                     json!({"labels":card.labels,"row":s.rows.get(index.saturating_sub(1)),"file":s.file,"sheet":s.sheet,"line":index}),
                 )
             }
+            "voucherNav" | "voucherAt" => {
+                let tab = &mut self.tabs[0];
+                tab.nav.navigate(
+                    c,
+                    self.directory.as_ref().context("请先查询序时账")?,
+                    &tab.table,
+                    &a,
+                    op == "voucherAt",
+                )
+            }
             "query" => {
                 let q: Query = serde_json::from_value(a["q"].clone())?;
                 let tab = &mut self.tabs[0];
-                tab.table = Arc::new(query::query(c, &q)?);
+                let table = query::query(c, &q)?;
+                if table.lines && table.len() > 0 && q.page != "凭证" && self.directory.is_none()
+                {
+                    self.directory = Some(query::VoucherIndex::load(c)?);
+                }
+                tab.table = Arc::new(table);
+                tab.nav = Default::default();
                 tab.q = q;
                 self.serial += 1;
                 tab.epoch = self.serial;
@@ -489,13 +539,12 @@ impl Session {
 }
 #[tauri::command]
 pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Value, String> {
-    let inner = state.inner.clone();
-    let job = state.job.clone();
+    let desk = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        inner
+        desk.inner
             .lock()
             .map_err(|_| "账套会话异常".to_string())?
-            .act(&op, a, &job)
+            .act(&op, a, &desk)
             .map_err(|e| match op.as_str() {
                 "pick" | "reload" | "preview" | "recognize" | "commit" | "template" | "discard" => {
                     importer::message(&e)
@@ -512,28 +561,85 @@ pub fn stop_job(state: State<'_, Desk>, job_id: Option<Value>) {
 }
 impl Desk {
     pub(crate) fn cancel(&self, job_id: Option<Value>) {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = job_id {
-            if let Ok(jobs) = self.jobs.lock() {
-                if let Some(counter) = jobs.get(&id.to_string()).and_then(|x| x.upgrade()) {
-                    counter.fetch_add(1, SeqCst);
-                }
+            if let Some(counter) = jobs.get(&id.to_string()).and_then(|x| x.upgrade()) {
+                counter.fetch_add(1, SeqCst);
             }
             return;
         }
         self.job.fetch_add(1, SeqCst);
-    }
-    pub(crate) fn export_job(&self, id: &Value) -> Result<Arc<AtomicU64>, String> {
-        if id.is_null() {
-            return Ok(self.job.clone());
+        for counter in jobs.values().filter_map(|v| v.upgrade()) {
+            counter.fetch_add(1, SeqCst);
         }
+        drop(jobs);
+        // 已进入写盘的任务清理完临时输出后，才允许切换账套。
+        drop(self.writers.write().unwrap_or_else(|e| e.into_inner()));
+    }
+    pub(crate) fn write_export(
+        &self,
+        path: &std::path::Path,
+        data: &[u8],
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _writing = self
+            .writers
+            .read()
+            .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
+        check()?;
+        let tmp = path.with_file_name(format!(
+            ".ledger-{}-{}.part",
+            std::process::id(),
+            NEXT.fetch_add(1, SeqCst)
+        ));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = (|| -> Result<()> {
+            for chunk in data.chunks(256 * 1024) {
+                check()?;
+                file.write_all(chunk)?;
+            }
+            check()?;
+            file.sync_all()?;
+            drop(file);
+            // 同目录发布与取消互斥，目标文件被其他程序抢先创建时禁止覆盖。
+            let _guard = self
+                .jobs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
+            check()?;
+            extern "system" {
+                fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+            }
+            let wide =
+                |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+            let (src, dst) = (wide(&tmp), wide(path));
+            if unsafe { MoveFileW(src.as_ptr(), dst.as_ptr()) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            std::fs::remove_file(&tmp).context("未能清理本次导出临时文件")?;
+        }
+        result
+    }
+    pub(crate) fn export_job(&self, id: &Value) -> Result<(Arc<AtomicU64>, u64), String> {
         let mut jobs = self.jobs.lock().map_err(|_| "导出任务异常")?;
-        jobs.retain(|_, v| v.strong_count() > 0);
-        let counter = jobs
-            .get(&id.to_string())
-            .and_then(|v| v.upgrade())
-            .unwrap_or_default();
-        jobs.insert(id.to_string(), Arc::downgrade(&counter));
-        Ok(counter)
+        let counter = if id.is_null() {
+            self.job.clone()
+        } else {
+            jobs.retain(|_, v| v.strong_count() > 0);
+            let counter = jobs
+                .get(&id.to_string())
+                .and_then(|v| v.upgrade())
+                .unwrap_or_default();
+            jobs.insert(id.to_string(), Arc::downgrade(&counter));
+            counter
+        };
+        let generation = counter.fetch_add(1, SeqCst) + 1;
+        Ok((counter, generation))
     }
 }
 #[tauri::command]
@@ -542,23 +648,28 @@ pub async fn save_table(
     a: Value,
     progress: tauri::ipc::Channel<usize>,
 ) -> Result<Value, String> {
-    let inner = state.inner.clone();
-    let job = state.export_job(&a["jobId"])?;
-    let n = job.fetch_add(1, SeqCst) + 1;
-    tauri::async_runtime::spawn_blocking(move || save_snapshot(inner, job, n, a, progress))
+    let desk = state.inner().clone();
+    let (job, n) = desk.export_job(&a["jobId"])?;
+    tauri::async_runtime::spawn_blocking(move || save_snapshot(desk, job, n, a, progress))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))
 }
 fn save_snapshot(
-    inner: Arc<Mutex<Session>>,
+    desk: Desk,
     job: Arc<AtomicU64>,
     n: u64,
     a: Value,
     progress: tauri::ipc::Channel<usize>,
 ) -> Result<Value> {
-    let tick = |i| {
+    let inner = &desk.inner;
+    let check = || -> Result<()> {
         ensure!(n == job.load(SeqCst), "已取消导出");
+        Ok(())
+    };
+    check()?;
+    let tick = |i| {
+        check()?;
         progress.send(i)?;
         Ok(())
     };
@@ -585,6 +696,7 @@ fn save_snapshot(
         } else {
             None
         };
+        check()?;
         let Some(path) = rfd::FileDialog::new()
             .add_filter("工作簿", &["xlsx"])
             .set_file_name("财务分析.xlsx")
@@ -599,15 +711,13 @@ fn save_snapshot(
                     .is_some_and(|s| s.eq_ignore_ascii_case("xlsx")),
             "请选择未使用的 XLSX 文件名"
         );
+        check()?;
         let data = if let Some(suite) = suite {
             crate::analysis::excel::render(&suite.graph, &suite.sheets, &a, tick)?
         } else {
             crate::analysis::excel::snapshot(&a["snapshot"], tick)?
         };
-        ensure!(n == job.load(SeqCst), "已取消导出");
-        let mut file = std::fs::File::create_new(&path)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
+        desk.write_export(&path, &data, check)?;
         return Ok(json!({"path":path}));
     }
     let (c, sel) = {
@@ -629,6 +739,7 @@ fn save_snapshot(
         let t = crate::counterpart::jobs::export_table(&c, &a)?;
         Selection::new(&c, Arc::new(t), &[], "整表")?
     };
+    check()?;
     if offer_csv(sel.count) && a["format"].is_null() {
         return Ok(json!({"large":sel.count}));
     }
@@ -648,16 +759,10 @@ fn save_snapshot(
                 .is_some_and(|s| s.eq_ignore_ascii_case(ext)),
         "请选择未使用的 .{ext} 文件名"
     );
-    let check = || -> Result<()> {
-        ensure!(n == job.load(SeqCst), "已取消导出");
-        Ok(())
-    };
+    check()?;
     let data = sel.render(&c, csv, tick)?;
     drop(c);
-    check()?;
-    let mut file = std::fs::File::create_new(&path)?;
-    file.write_all(&data)?;
-    file.sync_all()?;
+    desk.write_export(&path, &data, check)?;
     Ok(json!({"path":path,"count":sel.count}))
 }
 
@@ -678,7 +783,7 @@ mod stage3 {
             db: Some(db::open(&path).unwrap()),
             ..Default::default()
         };
-        let job = AtomicU64::new(0);
+        let job = Desk::default();
         for (p, old, rule, expected) in [
             ("202501", "", "项目", "工程"),
             ("202502", "项目", "", "甲方"),
@@ -759,7 +864,7 @@ mod stage3 {
         );
         let path = dir.join(format!("{name}.auditbook"));
         let mut session = Session::default();
-        let job = AtomicU64::new(0);
+        let job = Desk::default();
         let args = json!({"dir":dir, "name":name});
         let book = session.act("new", args.clone(), &job).unwrap();
         assert_eq!(book["path"], json!(path));
@@ -842,7 +947,7 @@ mod stage3 {
             batch,
             ..Default::default()
         };
-        let job = AtomicU64::new(0);
+        let job = Desk::default();
         s.act("commit", json!({"key":"更新","auto":true}), &job)
             .unwrap();
         let start = std::time::Instant::now();

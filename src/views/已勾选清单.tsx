@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { readAll, type Info } from '../Workspace'
+import { readPage, readAll, type Info } from '../Workspace'
 import { call } from '../Import'
 import { exportSheet, Money } from '../components/报表归属'
 import type { Props } from '../Stage'
@@ -16,6 +16,142 @@ const tags = [
   '疑似异常',
   '已核对',
 ]
+export function AuditTag({
+  value = '',
+  change,
+}: {
+  value?: string
+  change: (v: string) => void
+}) {
+  return (
+    <select
+      aria-label="审计标签"
+      value={value}
+      onChange={(e) => change(e.target.value)}
+    >
+      {[...new Set([...tags, value])].map((t) => (
+        <option key={t} value={t}>
+          {t || '未标记'}
+        </option>
+      ))}
+    </select>
+  )
+}
+type Pending = {
+  id: number
+  kind: string
+  originalKey: string
+  summary: string
+  reason: string
+  tag: string
+  note: string
+}
+function PendingRow({
+  item,
+  tabId,
+  say,
+}: {
+  item: Pending
+  tabId: string
+  say: (s: string) => void
+}) {
+  const [number, find] = useState(''),
+    [choices, list] = useState<Map<string, string>>(new Map()),
+    [key, pick] = useState('')
+  const [offset, skip] = useState(0),
+    [count, total] = useState(0)
+  const voucher = item.kind === '凭证'
+  async function search(index: number) {
+    try {
+      const id = tabId + '-pending'
+      const info = await call<Info>('query', {
+        tabId: id,
+        q: { page: '序时账', number: number.trim() },
+      })
+      const rows =
+        index < info.count ? await readPage(id, info.epoch, index) : []
+      const next = new Map<string, string>()
+      for (const r of rows) {
+        const target = voucher ? r.voucherKey : r.markKey
+        if (target && !next.has(target))
+          next.set(
+            target,
+            [r[0], r[1], r[2], r[3], r[4], r[6], r[7], '来源行 ' + r[19]].join(
+              ' ',
+            ),
+          )
+      }
+      skip(index)
+      total(info.count)
+      list(next)
+      pick('')
+      say(next.size ? '' : '未查到对应分录')
+    } catch (e) {
+      say(String(e))
+    }
+  }
+  return (
+    <div>
+      <p>
+        {item.kind} · {item.originalKey} · {item.reason}　标签{' '}
+        {item.tag || '未提供'}　备注 {item.note || '未提供'}
+      </p>
+      <details>
+        <summary>原始记录</summary>
+        {item.summary}
+      </details>
+      <div className="bar">
+        <input
+          aria-label="查找目标凭证"
+          placeholder="凭证字号"
+          value={number}
+          onChange={(e) => {
+            find(e.target.value)
+            pick('')
+            list(new Map())
+            total(0)
+          }}
+        />
+        <button onClick={() => search(0)}>查找分录</button>
+        {count > 512 && (
+          <>
+            <button disabled={!offset} onClick={() => search(offset - 512)}>
+              上一页
+            </button>
+            <button
+              disabled={offset + 512 >= count}
+              onClick={() => search(offset + 512)}
+            >
+              下一页
+            </button>
+          </>
+        )}
+        <select
+          aria-label="关联目标"
+          value={key}
+          onChange={(e) => pick(e.target.value)}
+        >
+          <option value="">选择新{item.kind}</option>
+          {[...choices].map(([k, label]) => (
+            <option key={k} value={k}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <button
+          disabled={!key}
+          onClick={() =>
+            call('restorePending', { id: item.id, key })
+              .then(() => say('已恢复勾选、标签及备注'))
+              .catch((e) => say(String(e)))
+          }
+        >
+          确认恢复
+        </button>
+      </div>
+    </div>
+  )
+}
 export function Marked(p: Props) {
   const [whole, choose] = useState(p.initialTab === '凭证清单'),
     [direct, only] = useState(false),
@@ -25,6 +161,8 @@ export function Marked(p: Props) {
   const [data, set] = useState<{
     entries: RecordRow[]
     vouchers: RecordRow[]
+    pending: Pending[]
+    counts: Map<string, number>
     epochs: number[]
   }>()
   const ticket = useRef(0)
@@ -37,28 +175,34 @@ export function Marked(p: Props) {
       const [entries, vouchers] = await Promise.all(
         ['分录清单', '凭证清单'].map(async (page, i) => {
           const tabId = p.tabId + '-' + i,
-            info = await call<Info>('query', { tabId, q: { page } })
+            info = await call<Info>('query', {
+              tabId,
+              q: { page, includeWhole: i === 0 },
+            })
           return { rows: await readAll(tabId, info), epoch: info.epoch }
         }),
       )
-      const rows = entries.rows.slice()
-      for (const v of vouchers.rows.filter((v) => v[3] === '直接勾选')) {
-        if (id !== ticket.current) return
-        const tabId = p.tabId + '-whole',
-          info = await call<Info>('query', {
-            tabId,
-            q: { page: '凭证', voucher: v.rowId },
-          })
-        for (const r of await readAll(tabId, info))
-          if (!rows.some((x) => x.markKey === r.markKey)) {
-            r.tag = v.tag
-            r.note = v.note
-            rows.push(r)
-          }
-      }
+      const pending = await call<Pending[]>('pendingMarks')
+      const byKey = new Map(vouchers.rows.map((v) => [v.rowId, v]))
+      const counts = new Map<string, number>()
+      const seen = new Set<string>()
+      const rows = entries.rows.filter((r) => {
+        if (!r.markKey || seen.has(r.markKey)) return false
+        seen.add(r.markKey)
+        const key = r.voucherKey!
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+        const v = byKey.get(key)
+        if (v && r[20] !== '☑') {
+          r.tag = v.tag
+          r.note = v.note
+        }
+        return true
+      })
       if (id === ticket.current)
         set({
           entries: rows,
+          counts,
+          pending,
           vouchers: vouchers.rows,
           epochs: [entries.epoch, vouchers.epoch],
         })
@@ -86,11 +230,7 @@ export function Marked(p: Props) {
   const row = (r: RecordRow) => [
     r[0],
     r[1],
-    whole
-      ? data!.entries.filter((x) => x.voucherKey === r.rowId).length +
-        ' / ' +
-        r[5]
-      : r[4],
+    whole ? (data!.counts.get(r.rowId!) ?? 0) + ' / ' + r[5] : r[4],
     source(r),
     r[6],
     r[7],
@@ -181,6 +321,14 @@ export function Marked(p: Props) {
         整张带出的分录共用凭证备注。编辑涉及分录的凭证标签或备注将直接勾选该凭证。
       </div>
       <div className="sheet">
+        {!!data?.pending.length && (
+          <section>
+            <b>重导挂起 · 请核对后重新关联</b>
+            {data.pending.map((item) => (
+              <PendingRow key={item.id} item={item} tabId={p.tabId} say={say} />
+            ))}
+          </section>
+        )}
         <table>
           <thead>
             <tr>
@@ -209,17 +357,7 @@ export function Marked(p: Props) {
                     </td>
                   ))}
                 <td>
-                  <select
-                    aria-label="审计标签"
-                    value={r.tag ?? ''}
-                    onChange={(e) => save(r, { tag: e.target.value })}
-                  >
-                    {[...new Set([...tags, r.tag ?? ''])].map((t) => (
-                      <option value={t} key={t}>
-                        {t || '未标记'}
-                      </option>
-                    ))}
-                  </select>
+                  <AuditTag value={r.tag} change={(tag) => save(r, { tag })} />
                 </td>
                 <td>
                   <input

@@ -399,7 +399,7 @@ DELETE FROM allocation WHERE v IN (SELECT v FROM previous_pair);"))?;
  INSERT OR IGNORE INTO stale_move SELECT z.rowid FROM adjustments z JOIN delta d ON d.code=z.code AND d.p/100=z.yr
  WHERE (min(d.p,z.yr*100+12)<=z.point OR d.k IN ('B','H') AND d.firstp=z.point+1)
  AND (z.object='' OR d.dims='' OR instr(d.dims,CASE WHEN instr(z.object,' / ')>0 THEN substr(z.object,instr(z.object,' / ')+3) ELSE z.object END)>0);
- INSERT INTO pending SELECT '重分类',json_array(point,code,object,data),'原记录变动，重新核对' FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);
+ INSERT INTO pending(kind,summary,reason) SELECT '重分类',json_array(point,code,object,data),'原记录变动，重新核对' FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);
  DELETE FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);"))?;
     }
     Ok(())
@@ -410,7 +410,7 @@ pub fn after(c: &Connection) -> Result<()> {
     let ident = crate::db::audit::IDENTITY;
     c.execute_batch(&format!("
  INSERT OR REPLACE INTO closing SELECT min(e.id),t.amt,'人工确认',1 FROM previous_close t JOIN entries e USING(v) WHERE e.k='J' AND t.unique_old=1 AND {ident}=t.sig GROUP BY t.rowid HAVING count(*)=1;
- INSERT INTO pending SELECT '人工结转',json_array(sig,amt),'来源已变或不唯一，待核实' FROM previous_close t WHERE NOT unique_old OR (SELECT count(*) FROM entries WHERE k='J' AND v=t.v AND {ident}=t.sig)!=1;
+ INSERT INTO pending(kind,summary,reason) SELECT '人工结转',json_array(sig,amt),'来源已变或不唯一，待核实' FROM previous_close t WHERE NOT unique_old OR (SELECT count(*) FROM entries WHERE k='J' AND v=t.v AND {ident}=t.sig)!=1;
  DELETE FROM previous_close;
  CREATE TEMP TABLE IF NOT EXISTS restored_pair(v TEXT,i INTEGER,j INTEGER,a INTEGER,b INTEGER);
  DELETE FROM restored_pair;
@@ -418,7 +418,7 @@ pub fn after(c: &Connection) -> Result<()> {
  INSERT INTO allocation SELECT v,i,j,a,b,'人工拆分',1 FROM restored_pair WHERE v IN(SELECT v FROM restored_pair GROUP BY v HAVING count(i)=count(*) AND count(j)=count(*) AND count(*)=(SELECT count(*) FROM previous_pair p WHERE p.v=restored_pair.v)
 AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.k='J' AND e.v=restored_pair.v
 AND NOT EXISTS(SELECT 1 FROM restored_pair p WHERE p.v=e.v AND e.id IN (p.i,p.j))));
- INSERT INTO pending SELECT '人工拆分',json_array(v,l,r,a,b),'原行变化或不唯一，待核实' FROM previous_pair p WHERE NOT EXISTS(SELECT 1 FROM allocation x WHERE x.v=p.v);
+ INSERT INTO pending(kind,summary,reason) SELECT '人工拆分',json_array(v,l,r,a,b),'原行变化或不唯一，待核实' FROM previous_pair p WHERE NOT EXISTS(SELECT 1 FROM allocation x WHERE x.v=p.v);
  DELETE FROM previous_pair;DELETE FROM restored_pair;"))?;
     Ok(())
 }

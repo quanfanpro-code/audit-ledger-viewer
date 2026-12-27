@@ -163,7 +163,14 @@ pub fn render(
                     progress(count)?
                 }
                 let y = y as u32 + 2;
-                s.write_string(y, 0, &t.names[i])?;
+                // 局部快照可能只选了金额列，仍按金额精度规则写入首列。
+                if a["colMeta"][0]["role"] == "amount" {
+                    let mut first = Graph::default();
+                    let id = first.input(&t.first, &t.names[i]);
+                    write(s, y, 0, &first.0[id], None)?;
+                } else {
+                    s.write_string(y, 0, &t.names[i])?;
+                }
                 for (x, &j) in cols.iter().enumerate() {
                     let id = t.rows[i][j];
                     if id == 0 {
@@ -547,9 +554,10 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
                 if let [Some(o), Some(d), Some(c), Some(e)] =
                     [open, dr, cr, end].map(|j| g.0[cells[j - 1]].value)
                 {
-                    let credit = pos("openDir").is_some_and(|j| rows[i][j] == "贷");
+                    let credit =
+                        a["net"] != true && pos("openDir").is_some_and(|j| rows[i][j] == "贷");
                     let side = pos("dir").filter(|&x| x > 0);
-                    let closing = if side.is_some_and(|j| rows[i][j] == "贷") {
+                    let closing = if a["net"] != true && side.is_some_and(|j| rows[i][j] == "贷") {
                         -e
                     } else {
                         e
@@ -563,7 +571,7 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
                             let n = &mut g.0[cells[j - 1]];
                             n.op = if j != end {
                                 format!(r#"IF({expr}=0,"平",IF({expr}>0,"借","贷"))"#)
-                            } else if side.is_some() {
+                            } else if side.is_some() && a["net"] != true {
                                 format!("ABS({expr})")
                             } else {
                                 expr.clone()

@@ -18,6 +18,7 @@ pub struct Selection {
     bands: Vec<(usize, usize, Vec<usize>)>,
     pub cols: Vec<usize>,
     pub count: usize,
+    pub net: bool,
 }
 impl Selection {
     pub fn new(c: &Connection, mut table: Arc<Table>, rects: &[Rect], mode: &str) -> Result<Self> {
@@ -74,7 +75,28 @@ impl Selection {
             bands,
             cols,
             count,
+            net: false,
         })
+    }
+    fn sign(&self, r: &mut [String], bits: &[usize]) {
+        if self.table.kind == TableKind::Other {
+            return;
+        }
+        let keys = self.table.keys();
+        for (amount, dir) in [("opening", "openDir"), ("closing", "dir")] {
+            if let (Some(i), Some(j)) = (
+                keys.iter().position(|x| x == amount),
+                keys.iter().position(|x| x == dir),
+            ) {
+                if (self.net || !bits.contains(&j))
+                    && r[j] == "贷"
+                    && !r[i].is_empty()
+                    && !r[i].starts_with('-')
+                {
+                    r[i].insert(0, '-');
+                }
+            }
+        }
     }
     fn each(
         &self,
@@ -95,6 +117,7 @@ impl Selection {
             skip = 0;
             for p in (start..b.min(start + left)).step_by(2048) {
                 for mut row in self.table.read(c, p, left.min(2048).min(b - p))? {
+                    self.sign(&mut row, bits);
                     let data = self
                         .cols
                         .iter()
@@ -116,7 +139,8 @@ impl Selection {
     pub fn stats(&self, c: &Connection) -> Result<Value> {
         let mut n = 0;
         let mut nums = 0u64;
-        let mut sum = 0.;
+        let mut amount = 0i128;
+        let mut other = 0.;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         let mut unit = None;
@@ -134,6 +158,7 @@ impl Selection {
             bands: self.bands.clone(),
             cols,
             count: self.count,
+            net: self.net,
         };
         if let Some(index) = unit_col {
             for (_, _, bits) in &mut scan.bands {
@@ -166,7 +191,12 @@ impl Selection {
                 if numeric(label) {
                     if let Ok(x) = v.parse::<f64>() {
                         nums += 1;
-                        sum += x;
+                        if matches!(label.as_str(), "数量" | "单价" | "科目级次") {
+                            other += x;
+                        } else {
+                            amount +=
+                                i128::from(crate::importer::parse::amount(v)?.unwrap_or_default());
+                        }
                         lo = lo.min(x);
                         hi = hi.max(x);
                         price |= label == "单价";
@@ -175,6 +205,7 @@ impl Selection {
             }
             Ok(())
         })?;
+        let sum = amount as f64 / 10000. + other;
         let valid = nums != 0 && !mixed && !price;
         Ok(
             json!({"count":n,"numbers":nums,"sum":valid.then_some(sum),"avg":valid.then_some(sum/nums as f64),"min":lo,"max":hi,"lines":self.count}),
@@ -227,7 +258,7 @@ impl Selection {
                 .iter()
                 .map(|&j| keys[j].as_str())
                 .collect::<Vec<_>>();
-            if selected.first() == Some(&"code") {
+            if selected.contains(&"code") {
                 let mut rows = vec![];
                 let mut estimated = false;
                 let pos = |k: &str| keys.iter().position(|x| x == k);
@@ -238,29 +269,20 @@ impl Selection {
                         }
                         estimated |= pos("source")
                             .is_some_and(|j| r[j].contains(crate::db::balance::SOURCE));
-                        let mut row = vec![];
-                        for &j in &self.cols {
-                            let mut v = if bits.binary_search(&j).is_ok() {
-                                r[j].clone()
-                            } else {
-                                String::new()
-                            };
-                            let dir = match keys[j].as_str() {
-                                "opening" => "openDir",
-                                "closing" => "dir",
-                                _ => "",
-                            };
-                            if !dir.is_empty()
-                                && !selected.contains(&dir)
-                                && pos(dir).is_some_and(|i| r[i] == "贷")
-                                && !v.is_empty()
-                                && !v.starts_with('-')
-                            {
-                                v.insert(0, '-');
-                            }
-                            row.push(v);
-                        }
-                        rows.push(row);
+                        let mut row = r.clone();
+                        self.sign(&mut row, bits);
+                        rows.push(
+                            self.cols
+                                .iter()
+                                .map(|&j| {
+                                    if bits.contains(&j) {
+                                        std::mem::take(&mut row[j])
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                                .collect::<Vec<_>>(),
+                        );
                     }
                 }
                 let title = if self.table.kind == TableKind::AuxBalance {
@@ -281,7 +303,7 @@ impl Selection {
                     .map(|k| json!({"role":k}))
                     .collect::<Vec<_>>();
                 return crate::analysis::excel::snapshot(
-                    &json!({"tableKind":if self.table.kind==TableKind::AuxBalance{"auxBalance"}else{"balance"},"title":title,"note":note,"headers":headers,"rows":rows,"colMeta":meta}),
+                    &json!({"tableKind":if self.table.kind==TableKind::AuxBalance{"auxBalance"}else{"balance"},"title":title,"note":note,"net":self.net,"headers":headers,"rows":rows,"colMeta":meta}),
                     progress,
                 );
             }

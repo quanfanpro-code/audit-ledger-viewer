@@ -33,7 +33,7 @@ VALUES ('J',202601,'202601','2026-01-02','记','2','v2','1122','应收账款','�
     c
 }
 fn ask(s: &mut Session, op: &str, a: Value) -> Value {
-    s.act(op, a, &AtomicU64::new(0)).unwrap()
+    s.act(op, a, &crate::workspace::Desk::default()).unwrap()
 }
 fn q(c: &Connection, v: Value) -> db::query::Table {
     query(c, &serde_json::from_value::<Query>(v).unwrap()).unwrap()
@@ -194,7 +194,9 @@ fn 多页签交替查询翻页不冲突且修改映射后旧页签失效() {
     assert_eq!(ask(&mut s, "page", a.clone())["rows"][0]["rowId"], "1");
     assert_eq!(ask(&mut s, "page", b)["rows"][0]["rowId"], "2");
     ask(&mut s, "config", json!({"key":"1122","rule":"项目"}));
-    assert!(s.act("page", a, &AtomicU64::new(0)).is_err());
+    assert!(s
+        .act("page", a, &crate::workspace::Desk::default())
+        .is_err());
 }
 #[test]
 fn 绝对值金额筛选同时命中大额正数与红字冲销() {
@@ -232,9 +234,9 @@ fn 旧版账套升级后勾选备注持久化() {
         r.get::<_, i64>(0)
     })
     .unwrap()
-        == 5
+        == 6
     {
-        c.execute_batch("alter table marks drop column tag;alter table marks drop column note;update schema_version set version=4").unwrap();
+        c.execute_batch("alter table issues drop column evidence;alter table pending drop column note;alter table pending drop column tag;alter table pending drop column original_key;alter table marks drop column tag;alter table marks drop column note;update schema_version set version=4").unwrap();
     }
     drop(c);
     let mut s = Session::default();
@@ -404,7 +406,9 @@ fn 修改2024年映射不影响2026年且拦截过期保存() {
     assert!(!v["changes"].as_array().unwrap().is_empty());
     a["baseRev"] = v["baseRev"].clone();
     ask(&mut s, "patchMapping", a.clone());
-    assert!(s.act("patchMapping", a, &AtomicU64::new(0)).is_err());
+    assert!(s
+        .act("patchMapping", a, &crate::workspace::Desk::default())
+        .is_err());
     let c = s.db.as_ref().unwrap();
     assert_eq!(
         crate::reports::config(c, 2024, "一般企业·新准则")
@@ -425,7 +429,7 @@ fn 就地改归属拦截不明坏账准备归非资产类() {
     let mut a = change();
     a["patch"]["1122"] = json!("营业收入");
     assert!(session(c)
-        .act("previewMapping", a, &AtomicU64::new(0))
+        .act("previewMapping", a, &crate::workspace::Desk::default())
         .unwrap_err()
         .to_string()
         .contains("资产"));
@@ -617,6 +621,16 @@ fn 动态维度排序导出与旧翻页兼容() {
     assert_eq!(a["colKeys"][93], "dim:项目");
     assert_eq!(page["rows"][0]["cells"][93], "A");
     assert_eq!(page["rows"][0]["voucherKey"], "v2");
+    let c = s.db.as_ref().unwrap();
+    let t = q(
+        c,
+        json!({"page":"序时账","dimKeys":keys,"sortKeys":[["dim:项目",true]]}),
+    );
+    let sel = Selection::new(c, Arc::new(t), &[[0, 93, 2, 93]], "选区").unwrap();
+    let mut w = xlsx(sel.render(c, false, |_| Ok(())).unwrap(), "动态维度");
+    let r = w.worksheet_range_at(0).unwrap().unwrap();
+    assert_eq!(r[(0, 0)].to_string(), "项目");
+    assert_eq!(r[(2, 0)].to_string(), "A");
     assert_eq!(ask(&mut s, "page", old)[0][23], "1");
     ask(
         &mut s,
@@ -754,12 +768,11 @@ fn 月度矩阵列重排并切换标题后仍用同期间的借贷() {
 #[test]
 fn 导出不同任务号独立取消() {
     let d = crate::workspace::Desk::default();
-    let a = d.export_job(&json!("A")).unwrap();
-    let b = d.export_job(&json!("B")).unwrap();
-    let n = a.load(std::sync::atomic::Ordering::SeqCst);
+    let (a, n) = d.export_job(&json!("A")).unwrap();
+    let (b, m) = d.export_job(&json!("B")).unwrap();
     d.cancel(Some(json!("B")));
     assert_eq!(a.load(std::sync::atomic::Ordering::SeqCst), n);
-    assert_eq!(b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.load(std::sync::atomic::Ordering::SeqCst), m + 1);
 }
 #[test]
 fn 精确金额数值误差和红字区间() {
@@ -790,13 +803,719 @@ fn 实际改报表映射后页签和分析缓存一并失效() {
     let mut patch = change();
     patch["baseRev"] = ask(&mut s, "previewMapping", patch.clone())["baseRev"].clone();
     ask(&mut s, "patchMapping", patch);
-    assert!(s.act("page", a.clone(), &AtomicU64::new(0)).is_err());
+    assert!(s
+        .act("page", a.clone(), &crate::workspace::Desk::default())
+        .is_err());
     assert!(s
         .act(
             "explain",
             json!({"ticket":v["ticket"],"tabId":"乙","index":0}),
-            &AtomicU64::new(0)
+            &crate::workspace::Desk::default()
         )
         .is_err());
     assert!(ask(&mut s, "info", json!({}))["revision"].as_u64() > a["revision"].as_u64());
+}
+
+#[test]
+fn y02_精确科目保留期初() {
+    let c = sample();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES('B',202601,'202601',202601,202601,'1122','应收账款','',500000,1,0,500001,1,4,'','','')").unwrap();
+    for exact in [false, true] {
+        let t = q(&c, json!({"page":"明细","code":"1122","exactCode":exact}));
+        assert_eq!(t.opening, Some(500000));
+        assert_eq!(t.ids[0].1, Some(1500000));
+    }
+}
+
+#[test]
+fn y10_大额抵销保留一分() {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dr=CASE id WHEN 1 THEN 1000000000000000000 WHEN 2 THEN 100 ELSE -1000000000000000000 END").unwrap();
+    let t = q(&c, json!({}));
+    let i = t.cols.iter().position(|v| v == "借方金额").unwrap();
+    let r = Selection::new(&c, Arc::new(t), &[[0, i, 2, i]], "选区")
+        .unwrap()
+        .stats(&c)
+        .unwrap();
+    assert_eq!(r["sum"], 0.01);
+    assert_eq!(r["avg"], 0.01 / 3.);
+    assert_eq!(r["min"], -1e14);
+    assert_eq!(r["max"], 1e14);
+    assert_eq!(r["count"], 3);
+    assert_eq!(r["numbers"], 3);
+}
+
+#[test]
+fn y14_旧人工与未识别维度可恢复() {
+    let c = sample();
+    c.execute_batch("update entries set dims='客户:甲'; update entries set code='3333',dims='原文未拆分:甲' where id=2").unwrap();
+    for (rule, status) in [("项目", "待核"), ("客户", "已指定")] {
+        db::put(&c, "rule:1122", rule).unwrap();
+        let v = db::balance::multi_dim_accounts(&c).unwrap();
+        assert_eq!(v[0]["status"], status);
+        assert_eq!(v[1]["code"], "3333");
+    }
+    c.execute_batch("update entries set dims='' where code='1122'")
+        .unwrap();
+    assert_eq!(
+        db::balance::multi_dim_accounts(&c).unwrap()[0]["status"],
+        "待核"
+    );
+}
+
+#[test]
+fn y03_三年衔接保留两次差额() {
+    let c = book();
+    for (p, x) in [(202412, 100), (202501, 120), (202512, 120), (202601, 180)] {
+        c.execute_batch(&format!("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES('B',{p},'{p}',{p},{p},'1001','现金','',{x}0000,0,0,{x}0000,1,{p},'','','')")).unwrap();
+    }
+    let v = q(&c, json!({"page":"余额","from":202412,"to":202601}))
+        .page(&c, 0)
+        .unwrap();
+    let r = &v["rows"][0];
+    assert_eq!(r["carryDiff"], "60.00");
+    let d = &r["carryDiffs"];
+    assert_eq!(d[0]["year"], 2025);
+    assert_eq!(d[0]["prevEnd"], "100.00");
+    assert_eq!(d[0]["nextOpen"], "120.00");
+    assert_eq!(d[0]["diff"], "20.00");
+    assert_eq!(d[1]["year"], 2026);
+    assert_eq!(d[1]["diff"], "60.00");
+}
+
+#[test]
+fn r01_父子差额及漏报不能核平() {
+    let c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+('B',202601,'202601',202601,202601,'1001','现金','',0,1000000,0,1000000,1,1,'','',''),
+('B',202601,'202601',202601,202601,'100101','现金甲','',0,700000,0,700000,1,2,'','',''),
+('B',202601,'202601',202601,202601,'2202','应付','',0,0,1000000,-1000000,1,3,'','','')").unwrap();
+    db::audit::run(&c, false, 202601).unwrap();
+    assert!(q(&c, json!({"page":"体检"}))
+        .rows
+        .iter()
+        .any(|r| r[1] == "余额表发生平衡" && r[2] == "差额 -30.0000"));
+    let totals = || q(&c, json!({"page":"余额"})).info()["fullTotals"].clone();
+    let v = totals();
+    assert_eq!(v["dr"], "100.00");
+    assert_eq!(v["balanced"], false);
+    assert_eq!(v["parentChildDiff"][0]["dr"], "30.00");
+    assert!(v["balanceReason"].as_str().unwrap().contains("上下级"));
+    c.execute_batch("update entries set dr=1000000,closing=1000000 where code='100101'")
+        .unwrap();
+    assert_eq!(totals()["balanced"], true);
+    c.execute_batch("update entries set dr=null,cr=null where code='100101'")
+        .unwrap();
+    assert_ne!(totals()["balanced"], true);
+}
+
+#[test]
+fn r03_单列期初期末贷方保持负数() {
+    let c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+    ('B',202601,'202601',202601,202601,'2202','应付账款','',-1000000,0,0,-1000000,1,1,'','',''),
+    ('H',202601,'202601',202601,202601,'2202','应付账款','供应商:甲',-1000000,0,0,-1000000,1,2,'','','')").unwrap();
+    for page in ["余额", "辅助余额"] {
+        let t = q(&c, json!({"page":page}));
+        assert_eq!(t.rows[0][8], "贷");
+        let t = Arc::new(t);
+        let mut full = Selection::new(&c, t.clone(), &[[0, 0, 0, 9]], "选区").unwrap();
+        full.net = true;
+        let mut wb = Xlsx::new(Cursor::new(full.render(&c, false, |_| Ok(())).unwrap())).unwrap();
+        let sheet = wb.sheet_names()[0].clone();
+        let values = wb.worksheet_range(&sheet).unwrap();
+        assert_eq!(values[(2, 5)], Data::Float(-100.));
+        assert_eq!(values[(2, 9)], Data::Float(-100.));
+        assert!(!wb.worksheet_formula(&sheet).unwrap().is_empty());
+        for j in [5, 9] {
+            let sel = Selection::new(&c, t.clone(), &[[0, j, 0, j]], "选区").unwrap();
+            let mut w = Xlsx::new(Cursor::new(sel.render(&c, false, |_| Ok(())).unwrap())).unwrap();
+            assert_eq!(
+                w.worksheet_range_at(0).unwrap().unwrap()[(2, 0)],
+                Data::Float(-100.)
+            );
+            assert!(String::from_utf8(sel.render(&c, true, |_| Ok(())).unwrap())
+                .unwrap()
+                .contains("-100.00"));
+            let mut pair = Selection::new(&c, t.clone(), &[[0, j - 1, 0, j]], "选区").unwrap();
+            assert!(
+                String::from_utf8(pair.render(&c, true, |_| Ok(())).unwrap())
+                    .unwrap()
+                    .contains("贷,100.00")
+            );
+            pair.net = true;
+            assert!(
+                String::from_utf8(pair.render(&c, true, |_| Ok(())).unwrap())
+                    .unwrap()
+                    .contains("贷,-100.00")
+            );
+        }
+    }
+}
+
+#[test]
+fn r05_撤销恢复人工负号和合计() {
+    let c = income();
+    c.execute_batch("update flows set cr=720780000 where code='6001' and p=202501")
+        .unwrap();
+    let mut s = session(c);
+    let old = json!({"item":"营业收入","side":-1,"show":-1,"add":-1,"kind":"收入"});
+    let req = json!({"from":202501,"to":202501,"version":"一般企业·新准则","readOnly":true});
+    let mut start = req.clone();
+    start["readOnly"] = json!(false);
+    start["save"] = json!(true);
+    start["settings"] = json!({"maps":{"6001":old}});
+    let before = ask(&mut s, "reports", start);
+    for value in [json!("营业外收入"), old.clone()] {
+        let mut a = json!({"year":2025,"version":req["version"],"patch":{"6001":value}});
+        a["baseRev"] = ask(&mut s, "previewMapping", a.clone())["baseRev"].clone();
+        ask(&mut s, "patchMapping", a);
+    }
+    let v = ask(&mut s, "reports", req);
+    assert_eq!(v["settings"]["maps"]["6001"], old);
+    assert_eq!(v["income"], before["income"]);
+    assert!(v["income"].to_string().contains("-72078.00"));
+}
+
+#[test]
+fn r06_旧整体预览不能覆盖新归属() {
+    let mut s = session(books());
+    let mut a = change();
+    let mut old = json!({"from":202401,"to":202412,"version":a["version"],"readOnly":true});
+    let v = ask(&mut s, "reports", old.clone());
+    a["baseRev"] = v["baseRev"].clone();
+    ask(&mut s, "patchMapping", a);
+    old["readOnly"] = json!(false);
+    old["save"] = json!(true);
+    old["baseRev"] = v["baseRev"].clone();
+    old["settings"] = v["settings"].clone();
+    assert!(s
+        .act("reports", old, &crate::workspace::Desk::default())
+        .is_err_and(|e| e.to_string().contains("冲突")));
+    assert_eq!(
+        ask(
+            &mut s,
+            "reports",
+            json!({"from":202401,"to":202412,"readOnly":true})
+        )["settings"]["maps"]["1122"]["item"],
+        "其他应收款"
+    );
+}
+
+#[test]
+fn r07_偏好只更新指定字段并拒绝旧版本() {
+    let mut s = session(books());
+    let align = json!([{"year":2023,"code":"1002","name":"独立复核"}]);
+    let a = ask(
+        &mut s,
+        "analysisPrefs",
+        json!({"save":true,"align":align,"merges":["甲"]}),
+    );
+    let b = ask(
+        &mut s,
+        "analysisPrefs",
+        json!({"save":true,"alerts":false,"baseRev":a["baseRev"]}),
+    );
+    assert_eq!(b["align"], align);
+    assert_eq!(b["merges"], json!(["甲"]));
+    assert!(s
+        .act(
+            "analysisPrefs",
+            json!({"save":true,"baseRev":a["baseRev"],"align":[]}),
+            &crate::workspace::Desk::default()
+        )
+        .is_err());
+    assert_eq!(ask(&mut s, "analysisPrefs", json!({})), b);
+}
+
+#[test]
+fn y01_主图按分月与自定义期间取数() {
+    let c = income();
+    c.execute_batch("insert into flows select 202502,code,name,dr,cr,src,line,qty,min_unit,max_unit,'202502' from flows where p=202501").unwrap();
+    let mut s = session(c);
+    for mode in ["分月分季度", "自定义期间"] {
+        let v = ask(
+            &mut s,
+            "finance",
+            json!({"kind":1,"from":202501,"to":202501,"mode":mode,"ranges":[[202501,202501]]}),
+        );
+        let y = &v["options"]["annual"][0];
+        assert_eq!(y["revenue"], 100.0);
+        assert_eq!(y["months"].as_array().unwrap().len(), 1);
+        assert_eq!(y["months"][0]["period"], 202501);
+    }
+    let v = ask(
+        &mut s,
+        "finance",
+        json!({"kind":1,"from":202501,"to":202501}),
+    );
+    assert_eq!(v["options"]["annual"][1]["revenue"], 200.0);
+}
+
+#[test]
+fn y07_十二期独立排名后仍可联查并导出十表() {
+    let c = income();
+    for p in 202502..=202512 {
+        c.execute_batch(&format!("insert into entries(k,p,rawp,day,word,no,v,code,name,memo,dr,cr,dims,main,party,qty,unit,price,fx,src,line,extra) select k,{p},'{p}',day,word,no,'{p}',code,name,memo,dr,cr,dims,main,party,qty,unit,price,fx,src,line,extra from entries where p=202501;insert into flows select * from monthly where p={p}")).unwrap();
+    }
+    let mut s = session(c);
+    let mut req = json!({"tabId":"主表","kind":7,"rank":"借方发生","mode":"分月分季度","from":202501,"to":202512,"rankMode":"per_year"});
+    let v = ask(&mut s, "finance", req.clone());
+    let rankings = v["options"]["rankings"].as_array().unwrap();
+    assert_eq!(rankings.len(), 12);
+    for (i, r) in rankings.iter().enumerate() {
+        assert_eq!(r["period"]["from"], 202501 + i);
+        assert!(r["names"][0].as_str().unwrap().contains("2025"));
+        ask(
+            &mut s,
+            "finance",
+            json!({"tabId":format!("主表-rank-{i}"),"kind":7,"from":202501+i,"to":202501+i,"mode":"分月分季度","rankMode":"per_year"}),
+        );
+    }
+    ask(
+        &mut s,
+        "explain",
+        json!({"tabId":"主表","ticket":v["ticket"],"index":rankings[11]["rows"][0][0][0]}),
+    );
+    req["batch"] = json!(true);
+    req["rankMode"] = json!("latest");
+    let suite = crate::analysis::Suite::build(s.db.as_mut().unwrap(), &req).unwrap();
+    let w = xlsx(
+        crate::analysis::excel::render(&suite.graph, &suite.sheets, &req, |_| Ok(())).unwrap(),
+        "十表",
+    );
+    assert_eq!(w.sheet_names().len(), 11);
+}
+
+#[test]
+fn y09_同名对方按编码汇总() {
+    let c = income();
+    c.execute_batch("update entries set name='同名科目' where id in (1,2);insert into entries(k,p,rawp,code,name,cr) values('J',202401,'202401','6602','同名科目',400000);update entries set dr=0,cr=400000 where id in (1,2);insert into allocation(v,i,j,a,b,why) select '2024',3,id,400000,-400000,'测试' from entries where id in (1,2,7)").unwrap();
+    let mut s = session(c);
+    let req = json!({"from":202401,"to":202401,"code":"1122"});
+    let list = ask(&mut s, "pairs", req.clone());
+    assert_eq!(list["rows"][0][16], "6001");
+    let g = ask(&mut s, "pairGroups", req.clone());
+    assert_eq!(g["groups"][0]["voucherCount"], 1);
+    assert_eq!(g["groups"][0]["types"], json!(["按规则分配"]));
+    let mut detail = req;
+    detail["peerCode"] = json!("6401");
+    detail["structured"] = json!(true);
+    let v = ask(&mut s, "pairs", detail);
+    assert_eq!(v["total"], "1");
+    assert_eq!(v["rows"][0]["peerCode"], "6401");
+    let rows = g["groups"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (r, code) in rows.iter().zip(["6001", "6401", "6602"]) {
+        assert_eq!(r["peerCode"], code);
+        assert_eq!(r["code"], "1122");
+        assert_eq!(r["debit"], "40.00");
+        assert_eq!(r["count"], 1);
+    }
+}
+
+#[test]
+fn r08_签名变化与旧账重复均可恢复标签备注() {
+    for (kind, key) in [("凭证", "v2"), ("分录", "1")] {
+        let mut c = sample();
+        db::audit::mark_details(&mut c, kind, key, Some("待复核"), Some("合同编号三")).unwrap();
+        c.execute_batch("create temp table scope(k,rawp);insert into scope values('J','202601')")
+            .unwrap();
+        if kind == "分录" {
+            c.execute_batch("insert into entries(k,p,rawp,day,word,no,v,code,name,memo,dr,dims,main,party,qty,unit,price,fx,src,line,extra) select k,p,rawp,day,word,no,v,code,name,memo,dr,dims,main,party,qty,unit,price,fx,src,line,extra from entries where id=1").unwrap();
+            db::audit::suspend_duplicates(&c).unwrap();
+        }
+        c.execute_batch("update entries set memo='变化' where id=1")
+            .unwrap();
+        db::audit::restore(&c).unwrap();
+        let path = c.path().unwrap().to_string();
+        drop(c);
+        let mut s = session(db::open(path.as_ref()).unwrap());
+        assert!(
+            db::audit::sets(s.db.as_ref().unwrap(), "select * from pending").unwrap()[0]
+                .contains(&"合同编号三".to_owned())
+        );
+        let list = ask(&mut s, "pendingMarks", json!({}));
+        let r = &list[0];
+        assert_eq!(r["originalKey"], key);
+        assert_eq!(r["tag"], "待复核");
+        assert_eq!(r["note"], "合同编号三");
+        assert!(s
+            .act(
+                "restorePending",
+                json!({"id":r["id"],"key":"不存在"}),
+                &crate::workspace::Desk::default()
+            )
+            .is_err());
+        ask(&mut s, "restorePending", json!({"id":r["id"],"key":key}));
+        assert_eq!(ask(&mut s, "pendingMarks", json!({})), json!([]));
+        assert_eq!(
+            db::audit::sets(
+                s.db.as_ref().unwrap(),
+                "select kind,key,tag,note from marks"
+            )
+            .unwrap()[0],
+            [kind, key, "待复核", "合同编号三"]
+        );
+    }
+}
+
+#[test]
+fn r08_旧五版已有挂起记录原样保留() {
+    let c = sample();
+    let path = c.path().unwrap().to_string();
+    if db::audit::sets(&c, "select version from schema_version").unwrap()[0][0] == "6" {
+        c.execute_batch("alter table issues drop column evidence;alter table pending drop column note;alter table pending drop column tag;alter table pending drop column original_key;update schema_version set version=5").unwrap();
+    }
+    c.execute_batch("insert into pending(kind,summary,reason) values('凭证','旧签名','待核')")
+        .unwrap();
+    drop(c);
+    let c = db::open(path.as_ref()).unwrap();
+    assert_eq!(
+        db::audit::sets(
+            &c,
+            "select summary,reason,tag,note,original_key from pending"
+        )
+        .unwrap()[0],
+        ["旧签名", "待核", "", "", ""]
+    );
+}
+
+#[test]
+fn r10_筛选排序去重并按全账科目客商翻页() {
+    let c = sample();
+    c.execute_batch("update entries set party='甲',code='2202' where id=3;insert into entries(k,p,rawp,day,word,no,v,code,dr,party) values('J',202601,'202601','2026-01-02','记','2','v2','1122',2,'甲')").unwrap();
+    let mut s = session(c);
+    let tab = ask(
+        &mut s,
+        "query",
+        json!({"tabId":"序","q":{"page":"序时账","sortKeys":[["dr",true]]}}),
+    );
+    for (scope, total, idx, prev, next) in [
+        ("filter", 3, 0, "", "v0"),
+        ("account", 2, 1, "v1", ""),
+        ("party", 2, 1, "v0", ""),
+        ("all", 3, 2, "v1", ""),
+    ] {
+        let a = json!({"tabId":"序","epoch":tab["epoch"],"scope":scope,"key":"v2","source":"4"});
+        let r = ask(&mut s, "voucherNav", a.clone());
+        assert_eq!(r["index"], idx);
+        assert_eq!(r["total"], total);
+        assert_eq!(r["current"]["source"], "4");
+        assert_eq!(r["current"]["count"], 2);
+        assert_eq!(r["prev"]["v"].as_str().unwrap_or(""), prev);
+        assert_eq!(r["next"]["v"].as_str().unwrap_or(""), next);
+        if scope == "filter" {
+            assert_eq!(r["next"]["source"], "3");
+            let mut at = a;
+            at["index"] = json!(2);
+            assert_eq!(ask(&mut s, "voucherAt", at)["current"]["v"], "v1");
+        }
+    }
+    let a = ask(
+        &mut s,
+        "query",
+        json!({"tabId":"序","q":{"page":"序时账","redOnly":true}}),
+    );
+    assert!(s
+        .act(
+            "voucherNav",
+            json!({"tabId":"序","epoch":tab["epoch"],"key":"v2"}),
+            &crate::workspace::Desk::default()
+        )
+        .is_err());
+    assert_eq!(
+        ask(
+            &mut s,
+            "voucherNav",
+            json!({"tabId":"序","epoch":a["epoch"],"key":"v1"})
+        )["total"],
+        1
+    );
+}
+
+#[test]
+fn r02_体检直接给累计金额范围来源及调整期() {
+    let c = book();
+    c.execute_batch("insert into sources(id,file,sheet) values(1,'凭证文件','日记账'),(2,'余额文件','余额');
+insert into entries(k,p,rawp,firstp,cover,code,name,opening,dr,cr,closing,src,line,v) values
+('J',202601,'202601',202601,202601,'1001','现金',null,1000001,0,null,1,1,'1'),
+('J',202602,'202602',202602,202602,'1001','现金',null,1000000,0,null,1,2,'2'),
+('B',202602,'202602',202601,202602,'1001','现金',0,2200001,0,2100001,2,3,''),
+('H',202602,'202602',202601,202602,'1001','现金',0,1000000,0,1000000,2,4,''),
+('B',202612,'202612',202612,202613,'1001','现金',0,30000,0,30000,2,5,''),
+('J',202613,'202613',202613,202613,'1001','现金',null,30000,0,null,1,6,'3'),
+('J',202699,'2026-AA',202699,202699,'1001','现金',null,10000,0,null,1,7,'4'),
+('B',202701,'202701',202701,202701,'1001','现金',50000,0,0,50000,2,8,'');insert into flows select * from monthly;").unwrap();
+    db::audit::refresh(&c, &[202602, 202612, 202701].into_iter().collect()).unwrap();
+    let v = q(&c, json!({"page":"体检"})).page(&c, 0).unwrap();
+    let get = |p: &str, item: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["cells"][0] == p && r["cells"][1] == item)
+            .unwrap()
+    };
+    let r = get("202602", "账表发生核对");
+    assert_eq!(r["cells"][2], "借差 20.0000 贷差 0.0000");
+    assert_eq!(r["bookAmount"], "200.0001");
+    assert_eq!(r["refAmount"], "220.0001");
+    assert_eq!(r["bookDr"], "200.0001");
+    assert_eq!(r["refCr"], "0.00");
+    assert_eq!(r["from"], 202601);
+    assert_eq!(r["to"], 202602);
+    assert_eq!(r["bookSource"]["file"], "凭证文件");
+    assert_eq!(r["refSource"]["line"], 3);
+    for (item, x, y) in [
+        ("序时账全表", "100.00", "0.00"),
+        ("凭证借贷", "100.00", "0.00"),
+        ("科目余额变动", "220.0001", "210.0001"),
+        ("辅助余额核对", "210.0001", "100.00"),
+    ] {
+        let r = get("202602", item);
+        assert_eq!(r["bookAmount"], x, "{item}");
+        assert_eq!(r["refAmount"], y);
+        assert!(r["bookSource"].is_object() && r["refSource"].is_object());
+    }
+    let r = get("202612", "账表发生核对");
+    assert_eq!(r["adjustments"], json!(["202613"]));
+    assert_eq!(r["bookDr"], "3.00");
+    let r = get("202701", "跨年衔接");
+    assert_eq!(r["bookAmount"], "4.00");
+    assert_eq!(r["refAmount"], "5.00");
+    assert_eq!(r["adjustments"], json!(["2026-AA"]));
+}
+
+#[test]
+fn r09_全局取消覆盖独立任务() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = crate::workspace::Desk::default();
+    let jobs = [json!("甲"), json!("乙"), Value::Null].map(|id| d.export_job(&id).unwrap());
+    d.cancel(None);
+    assert_eq!(jobs.each_ref().map(|(j, n)| j.load(SeqCst) - n), [1, 1, 1]);
+}
+
+#[test]
+fn r09_写盘中关账等待退出且不留下文件() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = crate::workspace::Desk::default();
+    let mut s = session(sample());
+    let dir =
+        std::path::PathBuf::from(s.db.as_ref().unwrap().path().unwrap()).with_extension("导出");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("结果.csv");
+    let (job, generation) = d.export_job(&json!("页签")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut ticks = 0;
+            d.write_export(&path, &vec![1; 4 * 1024 * 1024], || {
+                ticks += 1;
+                if ticks == 3 {
+                    tx.send(()).unwrap();
+                    let start = std::time::Instant::now();
+                    while job.load(SeqCst) == generation && start.elapsed().as_secs() < 5 {
+                        std::thread::yield_now();
+                    }
+                }
+                anyhow::ensure!(job.load(SeqCst) == generation, "已取消导出");
+                Ok(())
+            })
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        s.act("close", json!({}), &d).unwrap();
+        assert!(worker.join().unwrap().is_err());
+    });
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    d.write_export(&path, b"ok", || Ok(())).unwrap();
+    assert!(d.write_export(&path, b"bad", || Ok(())).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"ok");
+}
+
+#[test]
+fn r02_升级旧账可直接查看原有体检金额() {
+    let c = sample();
+    db::audit::run(&c, false, 202601).unwrap();
+    let path = c.path().unwrap().to_owned();
+    c.execute_batch("alter table issues drop column evidence; alter table pending drop column note;alter table pending drop column tag;alter table pending drop column original_key;update schema_version set version=5").unwrap();
+    drop(c);
+    let c = db::open(path.as_ref()).unwrap();
+    let r = q(&c, json!({"page":"体检","search":"序时账全表"}))
+        .page(&c, 0)
+        .unwrap();
+    assert_eq!(r["rows"][0]["bookAmount"], "0.0001");
+    assert_eq!(r["rows"][0]["refAmount"], "0.00");
+}
+
+#[test]
+fn r10_大表四种范围定位() {
+    let c = if let Some(file) = std::env::var_os("LEDGER_STAGE3_BOOK") {
+        Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    } else {
+        let c = book();
+        c.execute_batch("INSERT INTO sources(id,file,sheet) VALUES(1,'原账','表');
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i<9999)
+INSERT INTO entries(k,p,rawp,day,word,no,v,code,name,memo,dr,cr,dims,main,party,qty,unit,price,fx,src,line,extra)
+SELECT 'J',202601,'202601','2026-01-01','记',printf('%06d',i/2),printf('%06d',i/2),CASE WHEN i%2=0 THEN '001' ELSE '002' END,'科目','测试',1-i%2,i%2,'客户:甲','甲','甲','','','','',1,i+1,'' FROM s").unwrap();
+        c
+    };
+    核对四种凭证范围(c);
+}
+pub(crate) fn 核对四种凭证范围(c: Connection) {
+    let mut s = session(c);
+    let start = std::time::Instant::now();
+    let tab = ask(
+        &mut s,
+        "query",
+        json!({"tabId":"全账","q":{"page":"序时账"}}),
+    );
+    println!("首次查询 {:?}", start.elapsed());
+    let page = ask(&mut s, "page", tab.clone());
+    let first = &page["rows"][0];
+    let mut slow = vec![];
+    for scope in ["filter", "all", "account", "party"] {
+        let now = std::time::Instant::now();
+        let nav = ask(
+            &mut s,
+            "voucherNav",
+            json!({"tabId":"全账","epoch":tab["epoch"],"key":first["voucherKey"],"source":first["markKey"],"scope":scope}),
+        );
+        println!("{scope} {:?} 共{}张", now.elapsed(), nav["total"]);
+        if now.elapsed().as_millis() >= 1000 {
+            slow.push(scope);
+        }
+        assert_eq!(nav["index"], 0);
+        assert_eq!(nav["next"]["source"], "3");
+        assert_eq!(nav["total"], tab["count"].as_u64().unwrap() / 2);
+    }
+    assert!(slow.is_empty(), "{slow:?} 首次翻页超过一秒");
+    // 在真实序时账导出报告进度后关账，等待任务返回，不用固定延时判断结果。
+    let d = crate::workspace::Desk::default();
+    let (job, generation) = d.export_job(&json!("CSV")).unwrap();
+    let snapshot = Connection::open_with_flags(
+        s.db.as_ref().unwrap().path().unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let selection = Selection::new(
+        &snapshot,
+        Arc::new(q(&snapshot, json!({"page":"序时账"}))),
+        &[],
+        "整表",
+    )
+    .unwrap();
+    let mut closed = false;
+    let result = selection.render(&snapshot, true, |n| {
+        if !closed && n > 0 {
+            s.act("close", json!({}), &d)?;
+            closed = true;
+        }
+        anyhow::ensure!(
+            job.load(std::sync::atomic::Ordering::SeqCst) == generation,
+            "已取消导出"
+        );
+        Ok(())
+    });
+    assert!(closed);
+    assert_eq!(result.unwrap_err().to_string(), "已取消导出");
+}
+
+#[test]
+fn r09_新建及重导提交同时取消全部任务并保留挂起记录() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = crate::workspace::Desk::default();
+    let mut s = Session::default();
+    let counters =
+        [json!("导出1"), json!("导出2"), Value::Null].map(|id| d.export_job(&id).unwrap());
+    let path = std::path::PathBuf::from(book().path().unwrap()).with_extension("重导.auditbook");
+    s.act(
+        "new",
+        json!({"dir":path.parent(),"name":path.file_name().unwrap().to_str()}),
+        &d,
+    )
+    .unwrap();
+    assert_eq!(
+        counters.each_ref().map(|(v, n)| v.load(SeqCst) - n),
+        [1, 1, 1]
+    );
+    let c = s.db.as_mut().unwrap();
+    let mut b = crate::importer::Batch::new(c, vec![crate::checks::journal(202601, 100)]).unwrap();
+    b.preview(c).unwrap();
+    b.commit(c, "更新").unwrap();
+    let v = db::audit::sets(c, "select v from entries where k='J'").unwrap()[0][0].clone();
+    c.execute_batch("update entries set memo='原合同' where k='J'")
+        .unwrap();
+    db::audit::mark_details(c, "凭证", &v, Some("待复核"), Some("合同编号三")).unwrap();
+    let cards = ask(&mut s, "reload", json!({"ids":[1]}));
+    ask(&mut s, "preview", json!({"cards":cards}));
+    s.act("commit", json!({"key":"更新","defer":true}), &d)
+        .unwrap();
+    assert_eq!(
+        counters.each_ref().map(|(v, n)| v.load(SeqCst) - n),
+        [2, 2, 2]
+    );
+    let pending = ask(&mut s, "pendingMarks", json!({}));
+    assert_eq!(pending[0]["note"], "合同编号三");
+    ask(
+        &mut s,
+        "restorePending",
+        json!({"id":pending[0]["id"],"key":v}),
+    );
+    let tab = ask(
+        &mut s,
+        "query",
+        json!({"tabId":"勾选","q":{"page":"凭证清单"}}),
+    );
+    let page = ask(&mut s, "page", tab);
+    assert_eq!(page["rows"][0]["note"], "合同编号三");
+    assert_eq!(page["rows"][0]["tag"], "待复核");
+}
+
+#[test]
+fn y14_混合维度中未识别项仍可复核() {
+    let c = sample();
+    c.execute_batch("update entries set dims='客户:甲；原文未拆分:另一个对象',main='待核'")
+        .unwrap();
+    let v = db::balance::multi_dim_accounts(&c).unwrap();
+    assert_eq!(v[0]["status"], "待核");
+    assert_eq!(v[0]["dims"], json!(["客户"]));
+}
+
+#[test]
+fn r02_多来源累计核对保留所有账页() {
+    let c = book();
+    c.execute_batch("insert into sources(id,file,sheet) values(1,'一月凭证','表一'),(2,'二月凭证','表二'),(3,'累计余额','余额表');
+insert into entries(k,p,rawp,firstp,cover,code,dr,cr,src,line,v) values
+('J',202601,'202601',202601,202601,'1001',1000001,0,1,9,'1'),
+('J',202602,'202602',202602,202602,'1001',1000000,0,2,2,'2'),
+('B',202602,'202602',202601,202602,'1001',2200001,0,3,5,'')").unwrap();
+    db::audit::run(&c, false, 202602).unwrap();
+    let page = q(&c, json!({"page":"体检","search":"账表发生核对"}))
+        .page(&c, 0)
+        .unwrap();
+    let r = &page["rows"][0];
+    let mut ids = r["bookSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["src"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!(r["refSources"][0]["file"], "累计余额");
+}
+
+#[test]
+fn 批次二_整张带出不重复且多条件排除() {
+    let mut c = sample();
+    db::audit::mark(&mut c, "凭证", "v1").unwrap();
+    db::audit::mark(&mut c, "凭证", "v2").unwrap();
+    db::audit::mark(&mut c, "分录", "1").unwrap();
+    assert_eq!(q(&c, json!({"page":"分录清单"})).len(), 1);
+    assert_eq!(q(&c, json!({"page":"分录清单","includeWhole":true})).len(), 2);
+    assert_eq!(q(&c, json!({"page":"序时账","exclude":"冲","excludes":["余"]})).len(), 1);
+    let mut s = session(c);
+    let v = ask(&mut s, "query", json!({"q":{"page":"序时账","excludes":["余"]}}));
+    assert_eq!(ask(&mut s, "copyStart", json!({"epoch":v["epoch"],"rects":[],"mode":"整表"})), 3);
 }

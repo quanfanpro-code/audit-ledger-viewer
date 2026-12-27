@@ -480,7 +480,7 @@ impl Batch {
  AND (s.rawp=b.rawp OR (t.p BETWEEN b.firstp AND max(b.p,b.cover) AND t.rawp=CAST(t.p AS TEXT) AND (t.p%100<=12 OR b.cover>b.p))
  OR s.rawp IN (SELECT value FROM json_each(b.included))));
  DELETE FROM issues WHERE item='状态排除' AND rawp IN (SELECT rawp FROM scope WHERE k='J');
- INSERT INTO issues SELECT p,'状态排除',reason,'',v,src,line,rawp FROM excluded WHERE rawp IN (SELECT rawp FROM scope);
+ INSERT INTO issues(p,item,result,code,v,src,line,rawp) SELECT p,'状态排除',reason,'',v,src,line,rawp FROM excluded WHERE rawp IN (SELECT rawp FROM scope);
  DELETE FROM entries WHERE (k,rawp) IN (SELECT k,rawp FROM scope);
  INSERT INTO entries SELECT * FROM stage ORDER BY rowid;
  DELETE FROM flows WHERE rawp IN (SELECT rawp FROM scope WHERE k='J');

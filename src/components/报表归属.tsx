@@ -54,7 +54,7 @@ type Change = {
   year: number
   version: string
   baseRev: string
-  patch: { code: string; item: string | null }[]
+  patch: { code: string; item: string | null | Report['accounts'][string] }[]
 }
 export function useMapping() {
   const [undo, set] = useState<Change>(),
@@ -108,7 +108,14 @@ export function Mapping({
     [error, warn] = useState('')
   const choices = optionsFor(r, codes)
   const key = codes.join(',')
-  const patch = codes.map((code) => ({ code, item }))
+  type Rule = Report['accounts'][string]
+  const [custom, change] = useState<Partial<Rule>>({})
+  const rule = r.catalog[item]
+  const patch = codes.map((code) => {
+    const old = r.settings.maps[code]
+    const base = old?.item === item ? old : rule
+    return { code, item: base && rule ? { ...base, item, ...custom } : item }
+  })
   useEffect(() => {
     let live = true
     set(undefined)
@@ -125,7 +132,7 @@ export function Mapping({
     return () => {
       live = false
     }
-  }, [item, key, r])
+  }, [item, key, r, custom])
   async function prior() {
     try {
       const x = await call<Report>('reports', {
@@ -142,6 +149,7 @@ export function Mapping({
         )
       )
         throw Error('上年没有同名同码且可共同沿用的归属')
+      change({})
       choose(old)
     } catch (e) {
       warn(String(e))
@@ -163,7 +171,10 @@ export function Mapping({
         <select
           aria-label="归入项目"
           value={item}
-          onChange={(e) => choose(e.target.value)}
+          onChange={(e) => {
+            change({})
+            choose(e.target.value)
+          }}
         >
           {['', '恢复默认', '取消映射', ...choices].map((k) => (
             <option value={k} key={k}>
@@ -173,6 +184,39 @@ export function Mapping({
         </select>
       </div>
       <div className="bar">
+        {rule && (
+          <details>
+            <summary>高级设置</summary>
+            {(['side', 'show', 'add'] as const).map((k, i) => {
+              const values = patch.map((x) =>
+                typeof x.item === 'object' ? x.item[k] : undefined,
+              )
+              const current = values.every((x) => x === values[0])
+                ? values[0]
+                : ''
+              return (
+                <label key={k}>
+                  {['取数方向', '列示方向', '参与合计'][i]}
+                  <select
+                    value={current}
+                    onChange={(e) =>
+                      change({ ...custom, [k]: +e.target.value })
+                    }
+                  >
+                    {current === '' && (
+                      <option value="" disabled>
+                        保留各自设置
+                      </option>
+                    )}
+                    <option value={1}>{['借减贷', '正号', '加'][i]}</option>
+                    <option value={-1}>{['贷减借', '负号', '减'][i]}</option>
+                    {k === 'add' && <option value={0}>不参与</option>}
+                  </select>
+                </label>
+              )
+            })}
+          </details>
+        )}
         <button onClick={prior}>沿用上年</button>
         <button onClick={() => choose('恢复默认')}>恢复默认</button>
         <button onClick={() => choose('取消映射')}>取消映射</button>
@@ -207,7 +251,7 @@ export function Mapping({
                   { year, version, patch, baseRev: preview.baseRev },
                   codes.map((code) => ({
                     code,
-                    item: r.settings.maps[code]?.item ?? null,
+                    item: r.settings.maps[code] ?? null,
                   })),
                 )
               )

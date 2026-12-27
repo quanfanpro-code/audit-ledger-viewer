@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { Drawer } from '../components/Drawer'
 import { call } from '../Import'
 import type { Filter, Info } from '../Workspace'
 import type { RecordRow, Total } from '../Grid'
@@ -12,6 +14,8 @@ export type Totals = {
   cr: string
   closingDr: string
   closingCr: string
+  balanceReason?: string
+  parentChildDiff?: (Amounts & { code: string })[]
   complete: boolean
   balanced: boolean | null
 }
@@ -33,6 +37,7 @@ type Children = {
 export const balanceFields = (q: Filter) => [
   'code',
   'name',
+  ...(q.page === '辅助余额' ? ['dims'] : []),
   ...(q.net ? [] : ['openDir']),
   'opening',
   'dr',
@@ -72,11 +77,23 @@ export function project(
   keys: string[],
   fields: string[],
   index: number,
+  net = false,
 ): RecordRow {
+  const get = (k: string) => r[keys.indexOf(k)]
   return Object.assign(
-    fields.map((k) =>
-      k === 'dims' ? displayDims(r[keys.indexOf(k)]) : r[keys.indexOf(k)],
-    ),
+    fields.map((k) => {
+      if (k === 'account') return [get('code'), get('name')].join(' ')
+      const value = get(k)
+      if (k === 'dims') return displayDims(value)
+      if (
+        net &&
+        value &&
+        (k === 'opening' || k === 'closing') &&
+        get(k === 'opening' ? 'openDir' : 'dir') === '贷'
+      )
+        return '-' + value
+      return value
+    }),
     {
       raw: r,
       index,
@@ -112,14 +129,8 @@ export async function balanceRows(
   for (const [i, r] of data.entries()) {
     const get = (k: string) => r[keys.indexOf(k)]
     const code = get('code')
-    const row = project(r, keys, fields, i)
+    const row = project(r, keys, fields, i, q.net)
     row.rowKind = get('level') === '1' ? 'root' : 'balance'
-    if (q.net)
-      for (const [k, d] of [
-        ['opening', 'openDir'],
-        ['closing', 'dir'],
-      ])
-        if (get(d) === '贷' && get(k)) row[fields.indexOf(k)] = '-' + get(k)
     rows.push(row)
     if (!r.hasAux || r.hasChildren || !(code in q.auxOpen)) continue
     const group = await call<Children>('balanceAuxChildren', {
@@ -251,12 +262,56 @@ export function BalanceTools({
         />
         隐藏全零科目
       </label>
-      <button onClick={() => update({ net: !q.net })}>
-        {q.net ? '借正贷负' : '方向 + 余额'}
-      </button>
       <button onClick={() => update({ full: !q.full })}>
         {q.full ? '全称' : '简称'}
       </button>
+    </>
+  )
+}
+function Carry({
+  code,
+  items,
+}: {
+  code: string
+  items: NonNullable<RecordRow['carryDiffs']>
+}) {
+  const [open, show] = useState(false)
+  return (
+    <>
+      <button
+        className="negative"
+        aria-label={'查看 ' + code + ' 跨年衔接'}
+        onClick={(e) => {
+          e.stopPropagation()
+          show(true)
+        }}
+      >
+        衔接差异 {items.length} 笔
+      </button>
+      {open && (
+        <Drawer title={code + ' 跨年衔接（元）'} close={() => show(false)}>
+          {items.map((x) => (
+            <section key={x.year}>
+              <h4>
+                {x.year} 年差额 {x.diff} 元
+              </h4>
+              <div className="compare-check">
+                {[x.prevSource, x.nextSource].map((s, i) => (
+                  <article key={i}>
+                    <b>
+                      {i ? '本年期初' : '上年期末'} {i ? x.nextOpen : x.prevEnd}
+                    </b>
+                    <p>
+                      {s.label}　源表 {s.src || '未提供'}　行号{' '}
+                      {s.line || '未提供'}
+                    </p>
+                  </article>
+                ))}
+              </div>
+            </section>
+          ))}
+        </Drawer>
+      )}
     </>
   )
 }
@@ -277,7 +332,7 @@ export function accountCell(
         {name} {r.note && <small>{r.note}</small>}
       </span>
     )
-  const { hasChildren, hasAux, carryDiff } = r.raw
+  const { hasChildren, hasAux, carryDiffs } = r.raw
   const level = +r.raw[info.colKeys!.indexOf('level')]
   const open = hasChildren
     ? q.levelMode === 'upto' && (level < q.level || q.expand.includes(code))
@@ -343,14 +398,26 @@ export function accountCell(
           ))}
         </select>
       )}
-      {carryDiff && (
-        <strong className="negative" title="本年期初减上年期末">
-          {' '}
-          衔接差异 {amount(carryDiff).text} 元
-        </strong>
-      )}
+      {!!carryDiffs?.length && <Carry code={code} items={carryDiffs} />}
     </span>
   )
+}
+export function categoryIndex(rows: RecordRow[], prefix: string) {
+  const patterns: Record<string, RegExp> = {
+    '1': /资产类|现金|存款|应收|预付|存货|原材料|库存商品|固定资产|累计折旧|坏账准备|在建工程|无形资产|投资性房地产/,
+    '2': /负债类|应付|预收|应交|借款|合同负债|递延收益/,
+    '4': /权益类|实收资本|股本|公积|本年利润|利润分配/,
+    '5': /成本类|生产成本|制造费用|劳务成本|研发支出/,
+    '6': /损益类|收入|营业成本|业务成本|费用|损益|利得|损失|税金及附加|营业外支出/,
+  }
+  let fallback = -1
+  for (const [i, row] of rows.entries()) {
+    if (row.index == null) continue
+    const match = Object.keys(patterns).find((k) => patterns[k].test(row[1]))
+    if (match === prefix) return i
+    if (!match && fallback < 0 && row[0].startsWith(prefix)) fallback = i
+  }
+  return fallback
 }
 export function balanceTotals(
   info: Info,
@@ -379,33 +446,49 @@ export function balanceTotals(
         values[d] = net < 0n ? '贷' : net > 0n ? '借' : '平'
       }
     }
-    const status = !t.complete
-      ? '资料不全'
-      : t.balanced
-        ? '借贷平衡'
-        : '存在差额'
+    const diffs = t.parentChildDiff ?? []
+    const ok =
+      t.complete && t.balanced === true && !diffs.length && !t.balanceReason
+    const reason = [
+      t.balanceReason,
+      ...diffs.map(
+        (d) =>
+          d.code +
+          ' 父减子（元） ' +
+          (['opening', 'dr', 'cr', 'closing'] as const)
+            .map((k, i) =>
+              d[k] != null && Number(d[k]) === 0
+                ? ''
+                : ['期初', '借方', '贷方', '期末'][i] + (d[k] ?? '未提供'),
+            )
+            .filter(Boolean)
+            .join(' '),
+      ),
+    ]
+      .filter(Boolean)
+      .join('；')
+    const status = !t.complete ? '资料不全' : ok ? '借贷平衡' : '存在差额'
     return {
       label: (
-        <span title={tip}>
+        <span title={tip + ' ' + reason}>
           {full ? (
             <>
               {'全账套合计　'}
-              <b
-                className={
-                  !t.complete ? '' : t.balanced ? 'balanced' : 'negative'
-                }
-              >
-                ● {status}
+              <b className={ok ? 'balanced' : 'negative'}>
+                ● {reason || status}
               </b>{' '}
               · {prefs.金额单位}
             </>
           ) : (
             <>
               当前筛选合计{' '}
+              {reason && <small className="negative">{reason}</small>}
               {stat && (
                 <small>
                   选区 {stat.count}　合计 {amount(stat.sum, prefs).text}　平均{' '}
-                  {amount(stat.avg, prefs).text}
+                  {amount(stat.avg, prefs).text}　最大{' '}
+                  {amount(stat.max, prefs).text}　最小{' '}
+                  {amount(stat.min, prefs).text}
                 </small>
               )}
             </>

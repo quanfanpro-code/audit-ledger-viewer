@@ -1,6 +1,6 @@
 import { output, connect } from './桌面环境.js'
 import { spawnSync } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, statSync, readdirSync } from 'node:fs'
 const dialog =
   "import sys,time,win32gui as w,win32process as proc,win32con as con,os\npid=int(sys.argv[1])\nassert not os.path.exists(sys.argv[2])\nfor _ in range(100):\n wins=[]\n w.EnumWindows(lambda h,_:wins.append(h) if proc.GetWindowThreadProcessId(h)[1]==pid and w.GetClassName(h)=='#32770' and w.IsWindowVisible(h) else None,None)\n for h in wins:\n  kids=[]\n  w.EnumChildWindows(h,lambda c,_:kids.append(c) if w.GetClassName(c)=='Edit' and w.IsWindowVisible(c) else None,None)\n  for c in kids:\n   if '查账结果' in w.GetWindowText(c) or w.GetDlgCtrlID(c)==1001:\n    w.SendMessage(c,con.WM_SETTEXT,0,sys.argv[2])\n    w.PostMessage(h,con.WM_COMMAND,1,w.GetDlgItem(h,1))\n    sys.exit(0)\n time.sleep(.1)\nraise Exception('未找到验收程序的保存对话框')"
 import { chromium } from 'playwright-core'
@@ -82,6 +82,25 @@ try {
     .getByText(/已取消复制/)
     .first()
     .waitFor()
+  // 记录真实命令的最终返回，页面卸载后仍能等待后台写出线程。
+  await p.evaluate(() => {
+    window.exportsDone = []
+    window.addEventListener('ledger-export-end', (e) =>
+      window.exportsDone.push(e.detail),
+    )
+  })
+  const stopped = async (index, path, before) => {
+    await p.waitForFunction((i) => window.exportsDone.length > i, index)
+    const result = await p.evaluate((i) => window.exportsDone[i], index)
+    console.log('导出终止结果', index, result)
+    assert.match(result?.error ?? '', /取消导出|导出已取消/)
+    assert.ok(!existsSync(path))
+    assert.deepEqual(
+      readdirSync(output).filter((x) => !before.includes(x)),
+      [],
+    )
+    console.log('后台已终止', result.error, '新增文件 0')
+  }
   const save = async (what, csv = false) => {
     const name = book + '.' + what + (csv ? '.csv' : '.xlsx')
     await btn('导出 XLSX').click()
@@ -119,6 +138,7 @@ try {
   console.log('切换后导出完成', normal, statSync(normal).size)
   await nav('序时账')
   await grid(2500000)
+  const beforeReload = readdirSync(output)
   const reload = await save('重导')
   await btn('账套菜单').click()
   await btn('导入结构映射').click()
@@ -128,17 +148,17 @@ try {
   await btn('开始查账').click()
   await nav('序时账')
   await grid(2500000)
-  assert.ok(!existsSync(reload))
+  await stopped(2, reload, beforeReload)
   console.log('导出中重导后 250 万行可查，无旧导出文件')
   assert.ok(
     !(await p.getByText('结果已更新，请重试', { exact: false }).count()),
   )
+  const beforeClose = readdirSync(output)
   const close = await save('关闭')
   await btn('账套菜单').click()
   await btn('关闭账套').click()
   await btn('打开账套').waitFor()
-  await wait(1800)
-  assert.ok(!existsSync(close))
+  await stopped(3, close, beforeClose)
   console.log('关闭账套，未产生文件', book)
   assert.deepEqual(errors, [])
   console.log('未观察到外网请求或页面异常')

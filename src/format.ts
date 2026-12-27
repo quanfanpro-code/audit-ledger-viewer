@@ -1,7 +1,12 @@
 type Options = Partial<
   Record<'金额单位' | '小数位' | '负数' | '零值' | '负数红字', string>
 >
-const unitShifts: Record<string, number> = { 元: 0, 万元: 4, 百万元: 6, 亿元: 8 }
+const unitShifts: Record<string, number> = {
+  元: 0,
+  万元: 4,
+  百万元: 6,
+  亿元: 8,
+}
 export const units = Object.keys(unitShifts)
 type Value = string | number | null | undefined
 
@@ -48,7 +53,9 @@ export function amount(raw: Value, p: Options = {}, normalCredit = false) {
       red: false,
     }
   const title =
-    String(raw) + ' 元' + (v.roundedToZero ? '（非零小额，按当前单位舍入）' : '')
+    String(raw) +
+    ' 元' +
+    (v.roundedToZero ? '（非零小额，按当前单位舍入）' : '')
   if (v.zero && p.零值 !== '数字')
     return { text: p.零值 === '空白' ? '' : '—', title, red: false }
   const frac = automatic
@@ -66,6 +73,10 @@ export function amount(raw: Value, p: Options = {}, normalCredit = false) {
     red: v.negative && !normalCredit && p.负数红字 !== '关闭',
   }
 }
+export const twoDecimals = new Intl.NumberFormat('zh-CN', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+}).format
 const ratio = new Intl.NumberFormat('zh-CN', {
   style: 'percent',
   minimumFractionDigits: 2,

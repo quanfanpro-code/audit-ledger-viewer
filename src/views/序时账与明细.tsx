@@ -9,9 +9,11 @@ export type Account = {
   code: string
   name: string
   level: number
+  dims?: string[]
   leaf: boolean
 }
 export const journalNames: Record<string, string> = {
+  account: '会计科目',
   entryMark: '勾选',
   running: '原账逐笔余额',
 }
@@ -22,7 +24,11 @@ export function journalFields(q: Filter, accounts: Account[]) {
     'entryMark',
     'day',
     'no',
-    ...(single ? [] : ['code', 'name']),
+    ...(single
+      ? []
+      : q.page === '序时账' && !q.splitAccount
+        ? ['account']
+        : ['code', 'name']),
     'memo',
     ...(q.page === '辅助明细' && q.exactAux && q.aux ? [] : ['dims']),
     'dr',
@@ -31,8 +37,8 @@ export function journalFields(q: Filter, accounts: Account[]) {
     ...(q.optional ?? []),
   ]
 }
-export function journalWidths(fields: string[]) {
-  const single = !fields.includes('code'),
+export function journalWidths(fields: string[]): Record<string, number> {
+  const single = !fields.includes('code') && !fields.includes('account'),
     detail = fields.includes('running')
   if (detail && !single)
     return {
@@ -49,6 +55,7 @@ export function journalWidths(fields: string[]) {
       running: 134,
     }
   return {
+    account: 210,
     entryMark: 48,
     day: 102,
     no: 94,

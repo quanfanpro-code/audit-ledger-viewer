@@ -9,7 +9,9 @@ const [balance, journal] = [
   process.env.REAL_BALANCE_XLSX?.trim(),
   process.env.REAL_JOURNAL_XLSX?.trim(),
 ]
-const onlySynthetic = process.argv.includes('--synthetic')
+const onlySynthetic = ['--synthetic', '--batch', '--cases'].some((flag) =>
+  process.argv.includes(flag),
+)
 if (!onlySynthetic && Boolean(balance) !== Boolean(journal))
   throw Error('实账验收需同时提供 REAL_BALANCE_XLSX 和 REAL_JOURNAL_XLSX')
 export const runs =
@@ -50,6 +52,19 @@ export async function importReal(call, dir, pid) {
     }
     return { file, path, original }
   })
+  const cards = await pickFiles(call, files, pid)
+  const trial = await call('preview', { cards, review: true })
+  if (trial.error) throw Error(trial.error)
+  console.log(
+    '实账导入',
+    cards.map((c) => [c.kind, c.period]),
+  )
+  await call('commit', { key: '补新', defer: true, auto: false })
+  files.forEach(({ path, original }) =>
+    assert.ok(readFileSync(path).equals(readFileSync(original))),
+  )
+}
+export async function pickFiles(call, files, pid) {
   const picker = call('pick')
   picker.catch(() => {})
   const ps = `$ErrorActionPreference='Stop'
@@ -103,14 +118,5 @@ throw '未找到文件选择框'`
     cards.map((c) => c.file).sort(),
     files.map((f) => f.file).sort(),
   )
-  const trial = await call('preview', { cards, review: true })
-  if (trial.error) throw Error(trial.error)
-  console.log(
-    '实账导入',
-    cards.map((c) => [c.kind, c.period]),
-  )
-  await call('commit', { key: '补新', defer: true, auto: false })
-  files.forEach(({ path, original }) =>
-    assert.ok(readFileSync(path).equals(readFileSync(original))),
-  )
+  return cards
 }

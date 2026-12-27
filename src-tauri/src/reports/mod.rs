@@ -558,6 +558,18 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         .unwrap_or_else(|| version_for(y, &saved));
     validate(v, y)?;
 
+    if a["readOnly"] != true
+        && (a["save"] == true || a["edits"].is_array() || a["settings"].is_object())
+    {
+        let rev = revision(c, y, v)?;
+        ensure!(
+            a.get("baseRev").is_none() || a["baseRev"] == rev,
+            "报表设置冲突，映射已变化，请重新预览"
+        );
+        if a["save"] == true || a["edits"].is_array() {
+            db::put(c, &format!("修订:{v}:{y}"), rev.as_str().unwrap())?;
+        }
+    }
     let cfg: Settings = if a["settings"].is_object() {
         serde_json::from_value(a["settings"].clone())?
     } else {
@@ -1427,7 +1439,11 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
                 patch
                     .insert(
                         r["code"].as_str().context("缺少科目")?,
-                        r.get("item").context("缺少项目")?
+                        if r.get("side").is_some() {
+                            r
+                        } else {
+                            r.get("item").context("缺少项目")?
+                        }
                     )
                     .is_none(),
                 "重复设置科目"
@@ -1435,7 +1451,14 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
         }
     } else if let Some(obj) = a["patch"].as_object() {
         if let Some(code) = obj.get("code").and_then(Value::as_str) {
-            patch.insert(code, obj.get("item").context("缺少项目")?);
+            patch.insert(
+                code,
+                if obj.contains_key("side") {
+                    &a["patch"]
+                } else {
+                    obj.get("item").context("缺少项目")?
+                },
+            );
         } else {
             for (k, x) in obj {
                 patch.insert(k.as_str(), x);
@@ -1452,11 +1475,27 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
             cfg.map_names.remove(code);
             continue;
         }
-        let item = value.as_str().context("项目名无效")?;
+        let item = value
+            .as_str()
+            .or_else(|| value["item"].as_str())
+            .context("项目名无效")?;
         let rule = if item == "取消映射" {
             Rule::new("取消映射", "取消")
         } else {
             导入映射::checked_rule(&cat, name, item)?
+        };
+        let rule = if value.is_object() {
+            let custom: Rule = serde_json::from_value(value.clone())?;
+            ensure!(
+                custom.kind == rule.kind
+                    && matches!(custom.side, -1 | 1)
+                    && matches!(custom.show, -1 | 1)
+                    && (-1..=1).contains(&custom.add),
+                "人工映射规则无效"
+            );
+            custom
+        } else {
+            rule
         };
         cfg.maps.insert(code.into(), rule);
         cfg.map_names.insert(code.into(), name.into());

@@ -35,6 +35,9 @@ pub struct Query {
     pub number: String,
     pub include: String,
     pub exclude: String,
+    pub excludes: Vec<String>,
+    #[serde(alias = "includeWhole")]
+    pub include_whole: bool,
     pub side: String,
     #[serde(deserialize_with = "amount_text")]
     pub low: String,
@@ -367,6 +370,209 @@ pub fn candidates(c: &Connection, no: &str, key: &str, step: i64) -> Result<Vec<
     }
     sets(c, &sql)
 }
+// 每个账套共用一份轻量目录，只保存分录号、凭证序号和科目、客商的内部编号。
+#[derive(Default)]
+struct NavPart {
+    codes: HashMap<String, usize>,
+    parties: HashMap<String, usize>,
+    rows: Vec<(i64, usize, usize, usize)>,
+    count: usize,
+}
+impl NavPart {
+    fn read(c: &Connection, years: &[i64]) -> Result<Self> {
+        fn intern(map: &mut HashMap<String, usize>, value: &str) -> usize {
+            if let Some(&id) = map.get(value) {
+                return id;
+            }
+            let id = map.len();
+            map.insert(value.to_owned(), id);
+            id
+        }
+        let mut part = Self::default();
+        let mut st=c.prepare("SELECT id,v,code,party FROM entries WHERE k='J' AND p BETWEEN ? AND ? AND v<>'' ORDER BY p,rawp,word,no,v,id")?;
+        let mut prev = String::new();
+        for year in years {
+            let mut rs = st.query([year * 100, year * 100 + 99])?;
+            while let Some(r) = rs.next()? {
+                let key = r.get_ref(1)?.as_str()?;
+                if key != prev {
+                    part.count += 1;
+                    prev.clear();
+                    prev.push_str(key);
+                }
+                let code = intern(&mut part.codes, r.get_ref(2)?.as_str().unwrap_or(""));
+                let party = intern(&mut part.parties, r.get_ref(3)?.as_str().unwrap_or(""));
+                part.rows.push((r.get(0)?, part.count - 1, code, party));
+            }
+        }
+        Ok(part)
+    }
+}
+#[derive(Default)]
+pub struct VoucherIndex {
+    parts: Vec<NavPart>,
+    by_id: Vec<(i64, usize)>,
+    count: usize,
+}
+impl VoucherIndex {
+    pub fn load(c: &Connection) -> Result<Self> {
+        let years = c
+            .prepare("SELECT DISTINCT p/100 FROM entries WHERE k='J' ORDER BY 1")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let mut parts =
+            match super::resources::parallel_read(c, &years, |db, ys| NavPart::read(db, ys))? {
+                Some(parts) => parts,
+                None => vec![NavPart::read(c, &years)?],
+            };
+        let mut by_id = Vec::with_capacity(parts.iter().map(|p| p.rows.len()).sum());
+        let mut count = 0;
+        for part in &mut parts {
+            for (id, v, _, _) in &mut part.rows {
+                *v += count;
+                by_id.push((*id, *v));
+            }
+            count += part.count;
+        }
+        if !by_id.is_sorted() {
+            by_id.sort_unstable();
+        }
+        Ok(Self {
+            parts,
+            by_id,
+            count,
+        })
+    }
+    fn voucher(&self, id: i64) -> Option<usize> {
+        if let Some(&(key, v)) = self.by_id.get(id.wrapping_sub(1) as usize) {
+            if key == id {
+                return Some(v);
+            }
+        }
+        self.by_id
+            .binary_search_by_key(&id, |r| r.0)
+            .ok()
+            .map(|i| self.by_id[i].1)
+    }
+}
+#[derive(Default)]
+pub struct VoucherNav {
+    scope: (String, String),
+    hits: Vec<(usize, i64, usize)>,
+}
+impl VoucherNav {
+    pub fn navigate(
+        &mut self,
+        c: &Connection,
+        dir: &VoucherIndex,
+        t: &Table,
+        a: &Value,
+        at: bool,
+    ) -> Result<Value> {
+        let scope = a["scope"].as_str().unwrap_or("filter");
+        let source = a["source"]
+            .as_i64()
+            .or_else(|| a["source"].as_str()?.parse().ok());
+        let key = a["key"]
+            .as_str()
+            .or_else(|| a["voucherKey"].as_str())
+            .unwrap_or("");
+        let field = match scope {
+            "account" => "code",
+            "party" => "party",
+            "all" | "filter" => "",
+            _ => anyhow::bail!("翻页范围无效"),
+        };
+        let value = if field.is_empty() {
+            String::new()
+        } else if let Some(v) = a[field].as_str() {
+            v.to_owned()
+        } else {
+            c.query_row(
+                &format!("SELECT {field} FROM entries WHERE id=?"),
+                [source],
+                |r| r.get::<_, String>(0),
+            )?
+        };
+        ensure!(field.is_empty() || !value.is_empty(), "来源缺少科目或客商");
+        if self.scope.0 != scope || self.scope.1 != value {
+            let mut hits = Vec::<(usize, i64, usize)>::new();
+            if scope == "filter" {
+                // 排序后同一凭证的分录可能不相邻，以首次命中的位置为准。
+                let mut seen = vec![usize::MAX; dir.count];
+                let mut link = c.prepare_cached("SELECT link FROM entries WHERE id=?")?;
+                for &(id, _) in &t.ids {
+                    let (v, src) = if let Some(v) = dir.voucher(id) {
+                        (v, id)
+                    } else {
+                        let Some(src) = link.query_row([id], |r| r.get::<_, Option<i64>>(0))?
+                        else {
+                            continue;
+                        };
+                        let Some(v) = dir.voucher(src) else { continue };
+                        (v, src)
+                    };
+                    if seen[v] == usize::MAX {
+                        seen[v] = hits.len();
+                        hits.push((v, src, 1));
+                    } else {
+                        hits[seen[v]].2 += 1;
+                    }
+                }
+            } else {
+                for part in &dir.parts {
+                    let code = part.codes.get(&value).copied();
+                    let party = part.parties.get(&value).copied();
+                    for &(id, v, k, p) in &part.rows {
+                        if scope == "account" && Some(k) != code
+                            || scope == "party" && Some(p) != party
+                        {
+                            continue;
+                        }
+                        if let Some(last) = hits.last_mut().filter(|r| r.0 == v) {
+                            last.2 += 1;
+                        } else {
+                            hits.push((v, id, 1));
+                        }
+                    }
+                }
+            }
+            self.hits = hits;
+            self.scope = (scope.into(), value);
+        }
+        let index = if at {
+            a["index"].as_u64().map(|i| i as usize)
+        } else {
+            let first = c.query_row(
+                "SELECT id FROM entries WHERE v=? AND k='J' LIMIT 1",
+                [key],
+                |r| r.get(0),
+            )?;
+            dir.voucher(first)
+                .and_then(|v| self.hits.iter().position(|r| r.0 == v))
+        }
+        .ok_or_else(|| anyhow::anyhow!("凭证不在翻页范围"))?;
+        ensure!(index < self.hits.len(), "凭证序号越界");
+        let mut stmt = c.prepare_cached("SELECT v,line FROM entries WHERE id=?")?;
+        let mut hit = |i: usize| -> Result<Value> {
+            let Some(&(v, mut id, count)) = self.hits.get(i) else {
+                return Ok(Value::Null);
+            };
+            if i == index && !at {
+                if let Some(src) = source.filter(|&n| dir.voucher(n) == Some(v)) {
+                    id = src;
+                }
+            }
+            let (key, line) = stmt.query_row([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
+            Ok(json!({"v":key,"source":id.to_string(),"line":line,"count":count}))
+        };
+        Ok(
+            json!({"index":index,"total":self.hits.len(),"current":hit(index)?,"prev":hit(index.wrapping_sub(1))?,"next":hit(index+1)?}),
+        )
+    }
+}
 pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     let mut rules = vec![];
     if q.from > 0 {
@@ -391,7 +597,84 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             .split('|')
             .map(String::from)
             .collect();
-        t.rows=sets(c,&format!("SELECT rawp,item,result,code,v,src,line,s.file,s.sheet FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
+        t.rows=sets(c,&format!("SELECT rawp,item,result,code,v,src,line,s.file,s.sheet,evidence,p FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
+        let sources = sets(c, "SELECT id,file,sheet FROM sources")?
+            .into_iter()
+            .map(|r| (r[0].clone(), r))
+            .collect::<HashMap<_, _>>();
+        for row in &mut t.rows {
+            let p = row.pop().unwrap().parse::<i64>()?;
+            let evidence = row.pop().unwrap();
+            if evidence.is_empty() {
+                continue;
+            }
+            let mut data: Value = serde_json::from_str(&evidence)?;
+            let labels = match row[1].as_str() {
+                "账表发生核对" => ["序时账", "科目余额表"],
+                "科目余额变动" => ["期初加借减贷", "原表期末"],
+                "辅助余额核对" => ["科目余额表", "辅助余额表"],
+                "跨年衔接" => ["上年期末含调整", "本年期初"],
+                "辅助分配" => ["主账", "辅助明细"],
+                _ => ["借方", "贷方"],
+            };
+            for (prefix, label) in ["book", "ref"].iter().zip(labels) {
+                let field = |k: &str, i: usize| {
+                    data.get(format!("{prefix}{k}"))
+                        .cloned()
+                        .unwrap_or_else(|| json!(row[i].parse::<i64>().ok()))
+                };
+                let src = field("Src", 5);
+                let line = field("Line", 6);
+                let mut ids = data
+                    .get(format!("{prefix}Ids"))
+                    .or_else(|| data.get("sources"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .split(',')
+                    .filter_map(|x| x.parse::<i64>().ok())
+                    .collect::<std::collections::BTreeSet<_>>();
+                ids.extend(src.as_i64());
+                let list = ids
+                    .into_iter()
+                    .map(|id| {
+                        let file = sources.get(&id.to_string());
+                        json!({"src":id,"file":file.map(|r|&r[1]),"sheet":file.map(|r|&r[2])})
+                    })
+                    .collect::<Vec<_>>();
+                data[format!("{prefix}Sources")] = Value::Array(list);
+                let file = sources.get(&src.to_string());
+                data[format!("{prefix}Source")] = json!({"label":label,"src":src,"line":line,"file":file.map(|r|&r[1]),"sheet":file.map(|r|&r[2])});
+            }
+            data["from"] = json!(data["from"].as_i64().filter(|&n| n > 0).unwrap_or(p));
+            data["to"] = json!(p);
+            let mut adj = data["adj"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .filter(|x| !x.is_empty())
+                .collect::<std::collections::BTreeSet<_>>();
+            if p % 100 > 12 {
+                adj.insert(&row[0]);
+            }
+            data["adjustments"] = json!(adj);
+            if labels[0] == "借方" {
+                data["bookDr"] = data["bookAmount"].clone();
+                data["refCr"] = data["refAmount"].clone();
+            }
+            for k in [
+                "bookAmount",
+                "refAmount",
+                "bookDr",
+                "bookCr",
+                "refDr",
+                "refCr",
+            ] {
+                if let Some(n) = data[k].as_i64() {
+                    data[k] = json!(money(n));
+                }
+            }
+            t.row_meta.insert(json!(row).to_string(), data);
+        }
         if balance::enabled(c)? && super::audit::journal_only(c)? {
             t.rows.insert(
                 0,
@@ -507,7 +790,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
                 }
                 let mut begin = (!balances.rows.is_empty()).then_some(0i64);
                 for (i, row) in balances.rows.iter().enumerate() {
-                    if q.exact_code
+                    if q.exact_code && !q.code.is_empty() && row[0] != q.code
                         || !is_aux
                             && balances
                                 .rows
@@ -558,8 +841,8 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             rules.push(format!("instr({col},{})>0", quote(s)))
         }
     }
-    if !q.exclude.is_empty() {
-        rules.push(format!("instr(memo,{})=0", quote(&q.exclude)))
+    for term in q.excludes.iter().chain([&q.exclude]).filter(|s| !s.is_empty()) {
+        rules.push(format!("instr(memo,{})=0", quote(term)))
     }
     if q.side == "借" {
         rules.push("dr!=0".into())
@@ -600,7 +883,12 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         rules = vec![format!("k='J' AND v={}", quote(&q.voucher))]
     }
     if q.page == "分录清单" {
-        rules.push("id IN (SELECT CAST(key AS INTEGER) FROM marks WHERE kind='分录')".into())
+        let direct = "id IN (SELECT CAST(key AS INTEGER) FROM marks WHERE kind='分录')";
+        rules.push(if q.include_whole {
+            format!("({direct} OR v IN (SELECT key FROM marks WHERE kind='凭证'))")
+        } else {
+            direct.into()
+        })
     }
     if q.page == "凭证清单" {
         let mut list = Table::small(

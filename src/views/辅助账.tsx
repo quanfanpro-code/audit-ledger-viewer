@@ -4,17 +4,6 @@ import type { Account, Change } from './序时账与明细'
 import { call } from '../Import'
 import { displayDims, type Amounts } from './科目余额表'
 import type { RecordRow } from '../Grid'
-export const auxFields = [
-  'code',
-  'name',
-  'dims',
-  'openDir',
-  'opening',
-  'dr',
-  'cr',
-  'dir',
-  'closing',
-]
 export const crossFields = [
   'code',
   'name',

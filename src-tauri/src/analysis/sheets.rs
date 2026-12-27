@@ -94,7 +94,10 @@ impl Suite {
                 let s = project(
                     &mut g,
                     std::slice::from_ref(f),
-                    std::slice::from_ref(p),
+                    &[Period {
+                        prior: None,
+                        ..p.clone()
+                    }],
                     7,
                     a,
                 )?;
@@ -139,8 +142,19 @@ impl Suite {
                     }
                     json!({"period":period,"revenue":revenue,"cost":cost,"gross":gross,"margin":margin,"marginPp":pp})
                 };
+                let full = matches!(strv(&a["mode"]), "" | "多年度比较");
+                let mut ranges = Vec::<(i64, i64)>::new();
                 for m in 1..=12 {
                     let period = year * 100 + m;
+                    if !full && !ps.iter().any(|p| (p.from..=p.to).contains(&period)) {
+                        continue;
+                    }
+                    if let Some((_, end)) = ranges.last_mut().filter(|(_, end)| *end + 1 == period)
+                    {
+                        *end = period;
+                    } else {
+                        ranges.push((period, period));
+                    }
                     let mut row = if months.contains(&period)
                         || m == 12 && months.range(period + 1..=period + 87).next().is_some()
                     {
@@ -159,16 +173,31 @@ impl Suite {
                     }
                     detail.push(row);
                 }
-                let report = reports::run(
-                    c,
-                    &json!({"from":year*100+1,"to":year*100+12,"readOnly":true,"reclass":a["reclass"]}),
-                )?;
-                let [rev, cost] = amounts(&report);
+                let mut totals = [Some(0.); 2];
+                let mut warnings = Vec::new();
+                let mut coverage = Vec::new();
+                for &(from, to) in &ranges {
+                    let report = reports::run(
+                        c,
+                        &json!({"from":from,"to":to,"readOnly":true,"reclass":a["reclass"]}),
+                    )?;
+                    for (sum, n) in totals.iter_mut().zip(amounts(&report)) {
+                        *sum = sum.zip(n).map(|(x, y)| x + y);
+                    }
+                    warnings.extend_from_slice(arr(&report["warnings"]));
+                    coverage.push(report["coverage"].clone());
+                }
+                let [rev, cost] = totals;
                 let mut y = metric(year * 100, rev, cost);
                 y["months"] = Value::Array(detail);
                 y["year"] = json!(year);
-                y["coverage"] = report["coverage"].clone();
-                y["warnings"] = report["warnings"].clone();
+                y["ranges"] = json!(ranges);
+                y["coverage"] = if coverage.len() == 1 {
+                    coverage.pop().unwrap()
+                } else {
+                    json!(coverage)
+                };
+                y["warnings"] = json!(warnings);
                 annual.push(y);
             }
             options["annual"] = Value::Array(annual);

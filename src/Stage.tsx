@@ -99,7 +99,9 @@ export type Props = {
   templates: () => void
   periods: string[]
   bookPath: string
-  openPage: (name: string) => void
+  openPage: (name: string, drill?: Drill) => void
+  initialCode?: string
+  changeCategory?: (name: string) => void
   visible: boolean
   revision: number
   tabId: string
@@ -129,9 +131,10 @@ export function Stage(props: Props) {
   if (props.name === '往来重分类') return <Reclass {...props} />
   if (props.name === '财务报表' && props.initialTab !== '科目映射')
     return <Statements {...props} />
-  return <StageView {...props} name="对方科目分析" />
+  return <StageView {...props} />
 }
 function StageView({
+  initialCode,
   revision,
   initialTab,
   visible,
@@ -162,7 +165,7 @@ function StageView({
     [error, err] = useState(''),
     [message, msg] = useState(''),
     [status, state] = useState('')
-  const [code, account] = useState(''),
+  const [code, account] = useState(initialCode ?? ''),
     [aux, dimension] = useState(''),
     [other, opposite] = useState(''),
     [pending, review] = useState(false)

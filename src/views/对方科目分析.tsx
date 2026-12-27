@@ -9,12 +9,13 @@ type Page = { total: string; rows: string[][]; auto: boolean }
 type Group = {
   code: string
   name: string
-  other: string
-  dr: number
-  cr: number
-  v: Set<string>
-  types: Set<string>
-  rows: string[][]
+  peer: string
+  peerCode: string
+  debit: string
+  credit: string
+  count: number
+  voucherCount: number
+  types: string[]
 }
 const type = (r: string[]) =>
   !r[8] || /待核|未决/.test(r[13])
@@ -63,40 +64,45 @@ export function Opponent(p: Props) {
     load([])
     warn('')
     async function query() {
-      const map = new Map<string, Group>()
-      for (let off = 0; live; off += 500) {
-        const page = await call<Page>('pairs', { from, to, code, offset: off })
-        for (const r of page.rows) {
-          if (!r[4].startsWith(code)) continue
-          const key = JSON.stringify([r[4], r[8]])
-          if (!map.has(key))
-            map.set(key, {
-              code: r[4],
-              name: r[5],
-              other: r[8] || '尚未确定',
-              dr: 0,
-              cr: 0,
-              v: new Set(),
-              types: new Set(),
-              rows: [],
-            })
-          const x = map.get(key)!
-          x.dr += Math.round(+r[10] * 10000)
-          x.cr += Math.round(+r[11] * 10000)
-          x.v.add(r[14])
-          x.types.add(type(r))
-          x.rows.push(r)
-        }
-        if (off + 500 >= +page.total || !page.rows.length) break
-      }
+      const { groups } = await call<{ groups: Group[] }>('pairGroups', {
+        from,
+        to,
+        code,
+      })
       if (live)
-        load([...map.values()].sort((a, b) => b.dr + b.cr - a.dr - a.cr))
+        load(
+          groups
+            .filter((g) => g.code.startsWith(code))
+            .sort((a, b) => +b.debit + +b.credit - +a.debit - +a.credit),
+        )
     }
     query().catch((e) => live && warn(String(e)))
     return () => {
       live = false
     }
   }, [code, from, to, p.revision, p.visible, rev])
+  const [detail, setDetail] = useState<string[][]>([])
+  const queryDetails = (g: Group, offset: number) =>
+    call<Page>('pairs', {
+      from,
+      to,
+      accountCode: g.code,
+      peerCode: g.peerCode,
+      offset,
+    })
+  useEffect(() => {
+    setDetail([])
+    if (!focus || !p.visible) return
+    let live = true
+    queryDetails(focus, offset)
+      .then((x) => {
+        if (live) setDetail(x.rows)
+      })
+      .catch((e) => live && warn(String(e)))
+    return () => {
+      live = false
+    }
+  }, [focus, offset, p.visible])
   async function split(a: object) {
     try {
       const s = await call<string>('split', a)
@@ -112,37 +118,65 @@ export function Opponent(p: Props) {
     const timer = setInterval(() => split({}), 700)
     return () => clearInterval(timer)
   }, [running, p.visible])
-  const dr = groups.reduce((a, x) => a + x.dr, 0),
-    cr = groups.reduce((a, x) => a + x.cr, 0)
+  const dr = groups.reduce((a, x) => a + Number(x.debit), 0),
+    cr = groups.reduce((a, x) => a + Number(x.credit), 0)
   const headers = (
     focus
       ? '期间 凭证字号 摘要 对方科目 借方金额 贷方金额 对应类型 分配依据'
       : '本方科目 对方科目 借方流入 借方占比 贷方流出 贷方占比 笔数 凭证数 对应类型'
   ).split(' ')
+  const detailRow = (r: string[]) => [
+    r[0],
+    r[1],
+    r[6],
+    r[16] + ' ' + r[8],
+    r[10],
+    r[11],
+    type(r),
+    r[13],
+  ]
   const rows = focus
-    ? focus.rows.map((r) => [
-        r[0],
-        r[1],
-        r[6],
-        r[8],
-        r[10],
-        r[11],
-        type(r),
-        r[13],
-      ])
+    ? detail.map(detailRow)
     : groups.map((g) => [
         g.code + ' ' + g.name,
-        g.other,
-        String(g.dr / 10000),
-        dr ? percent(g.dr / dr) : '无法计算',
-        String(g.cr / 10000),
-        cr ? percent(g.cr / cr) : '无法计算',
-        String(g.rows.length),
-        String(g.v.size),
+        g.peerCode ? g.peerCode + ' ' + g.peer : '尚未确定',
+        g.debit,
+        dr ? percent(+g.debit / dr) : '无法计算',
+        g.credit,
+        cr ? percent(+g.credit / cr) : '无法计算',
+        String(g.count),
+        String(g.voucherCount),
         [...g.types].join('、'),
       ])
+  const count = focus?.count ?? rows.length,
+    size = focus ? 500 : 200
+  async function output(copy: boolean) {
+    try {
+      const data = focus ? [] : rows
+      if (focus)
+        for (let i = 0; i < focus.count; i += 500) {
+          const batch = await queryDetails(focus, i)
+          if (+batch.total !== focus.count) throw Error('拆分结果变化，请刷新')
+          data.push(...batch.rows.map(detailRow))
+        }
+      if (copy) await writeTable([headers, ...data])
+      else
+        say(
+          await exportSheet(p.tabId, {
+            title: '对方科目分析',
+            headers,
+            rows: data,
+            colMeta: headers.map((h) => ({
+              role: /流入|流出|金额|占比/.test(h) ? 'amount' : 'text',
+            })),
+          }),
+        )
+    } catch (e) {
+      warn(String(e))
+    }
+  }
   function open(i: number) {
-    if (focus) p.drill({ voucher: focus.rows[i][14] })
+    if (focus) p.drill({ voucher: detail[i - offset][14] })
     else {
       select(groups[i])
       skip(0)
@@ -180,29 +214,8 @@ export function Opponent(p: Props) {
         </button>
         <button onClick={() => p.openPage('分配明细')}>分配明细</button>
         <button onClick={() => p.openPage('损益结转核对')}>结转依据</button>
-        <button
-          onClick={() =>
-            writeTable([headers, ...rows]).catch((e) => warn(String(e)))
-          }
-        >
-          复制
-        </button>
-        <button
-          onClick={() =>
-            exportSheet(p.tabId, {
-              title: '对方科目分析',
-              headers,
-              rows,
-              colMeta: headers.map((h) => ({
-                role: /流入|流出|金额|占比/.test(h) ? 'amount' : 'text',
-              })),
-            })
-              .then(say)
-              .catch((e) => warn(String(e)))
-          }
-        >
-          导出 XLSX
-        </button>
+        <button onClick={() => output(true)}>复制</button>
+        <button onClick={() => output(false)}>导出 XLSX</button>
       </div>
       <div className="band">
         {focus ? (
@@ -217,8 +230,9 @@ export function Opponent(p: Props) {
         ) : (
           <b>按对方科目汇总</b>
         )}
-        借方 <Money v={dr / 10000} /> 贷方 <Money v={cr / 10000} /> ·
-        借贷分别计算占比 {running && <progress />}
+        借方 <Money v={focus?.debit ?? dr} /> 贷方{' '}
+        <Money v={focus?.credit ?? cr} /> · 借贷分别计算占比{' '}
+        {running && <progress />}
         <span>{status}</span>
         {msg}
       </div>
@@ -233,7 +247,7 @@ export function Opponent(p: Props) {
             </tr>
           </thead>
           <tbody>
-            {rows.slice(offset, offset + 200).map((r, i) => (
+            {(focus ? rows : rows.slice(offset, offset + size)).map((r, i) => (
               <tr
                 key={i}
                 tabIndex={0}
@@ -259,15 +273,15 @@ export function Opponent(p: Props) {
         </table>
         {!rows.length && <p>暂无分配结果，请选择科目或开始全量拆分。</p>}
       </div>
-      {rows.length > 200 && (
+      {count > size && (
         <div className="bar">
-          <button disabled={!offset} onClick={() => skip(offset - 200)}>
+          <button disabled={!offset} onClick={() => skip(offset - size)}>
             上一页
           </button>
           {offset + 1}
           <button
-            disabled={offset + 200 >= rows.length}
-            onClick={() => skip(offset + 200)}
+            disabled={offset + size >= count}
+            onClick={() => skip(offset + size)}
           >
             下一页
           </button>

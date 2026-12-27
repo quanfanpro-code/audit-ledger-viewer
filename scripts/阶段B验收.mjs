@@ -89,7 +89,7 @@ function synthetic(path) {
   pair('202601', '1', -1200000, { memo: '大额红字' })
   pair('202601', '3', 300, { none: true })
   pair('202612', '001', 600, { memo: '验收货款' })
-  pair('202612', '1', 100)
+  pair('202612', '1', 100, { memo: '冲销货款' })
   pair('202613', '1', 50, { word: '' })
   pair('202699', '1', 30)
   pair('2026-AA', '9', 20)
@@ -290,8 +290,7 @@ try {
       '勾选',
       '记账日期',
       '凭证字号',
-      '科目编码',
-      '科目名称',
+      '会计科目',
       '摘要',
       '辅助项目',
       '借方金额',
@@ -306,6 +305,38 @@ try {
     await clean()
     await shots('序时账')
     if (!real) {
+      await btn('列设置').click()
+      await label('拆分会计科目').check()
+      await label('项目').check()
+      await ready()
+      assert.deepEqual((await headers()).slice(3, 5), ['科目编码', '科目名称'])
+      assert.ok((await headers()).includes('项目'))
+      await grid
+        .locator('[data-field="dim:项目"]')
+        .filter({ hasText: '生产线' })
+        .first()
+        .waitFor({ state: 'attached' })
+      await label('项目').uncheck()
+      await label('拆分会计科目').uncheck()
+      await p.keyboard.press('Escape')
+      await label('摘要关键词').fill('货款')
+      await p.locator('.grid:visible[aria-rowcount="4"]').waitFor()
+      await label('摘要关键词').fill('货款 !冲销')
+      await p.locator('.grid:visible[aria-rowcount="2"]').waitFor()
+      for (const i of [0, 1])
+        assert.equal(await field(i, 'memo').innerText(), '验收货款')
+      await btn('列设置').click()
+      await label('排除').fill('验收')
+      await p
+        .locator('.grid:visible[aria-rowcount="0"]')
+        .waitFor({ state: 'attached' })
+      await label('排除').fill('')
+      await p.keyboard.press('Escape')
+      await p.locator('.grid:visible[aria-rowcount="2"]').waitFor()
+      await label('摘要关键词').fill('')
+      await p
+        .locator('.grid:visible[aria-rowcount="2"]')
+        .waitFor({ state: 'hidden' })
       await field(0, 'entryMark').getByRole('checkbox').click()
       await row(0).locator('input:checked').waitFor()
       await row(0).getByRole('checkbox').click()
@@ -436,6 +467,7 @@ try {
     }
     await paper.waitFor()
     if (!real) {
+      assert.equal(await label('翻页范围').locator('option').count(), 4)
       await label('凭证年度').selectOption('2026')
       await period.selectOption('202612')
       await paper.getByText(/期间 2026-12/).waitFor()
@@ -465,6 +497,11 @@ try {
       await showNo('001')
       await label('整张勾选').click()
       await paper.locator('input:checked').waitFor()
+      await label('审计标签').selectOption('疑点')
+      await paper
+        .locator('select option:checked')
+        .filter({ hasText: '疑点' })
+        .waitFor({ state: 'attached' })
       await btn('审计备注').click()
       await label('凭证备注').fill('核对回款')
       await btn('保存并勾选').click()
@@ -472,6 +509,7 @@ try {
       await paper.getByText('记-1', { exact: true }).waitFor()
       await btn('上一张').click()
       await paper.getByText('记-001', { exact: true }).waitFor()
+      assert.equal(await label('审计标签').inputValue(), '疑点')
       await btn('审计备注').click()
       assert.equal(await label('凭证备注').inputValue(), '核对回款')
       await p.keyboard.press('Escape')
@@ -531,6 +569,19 @@ try {
     assert.equal(await paper.locator('tbody tr:nth-child(2).source').count(), 1)
     if (!real) {
       await p.getByText('筛选结果第 1 / 2 张', { exact: true }).waitFor()
+      for (const scope of ['同科目', '同客商', '全账顺序', '筛选结果']) {
+        await label('翻页范围').selectOption({ label: scope })
+        const position = p.getByText(new RegExp(scope + '第 '))
+        await position.waitFor()
+        const index = Number((await position.innerText()).match(/第 (\d+)/)[1])
+        await btn('下一张').click()
+        await p
+          .getByText(new RegExp(scope + '第 ' + (index + 1) + ' /'))
+          .waitFor()
+        await btn('上一张').click()
+        await p.getByText(new RegExp(scope + '第 ' + index + ' /')).waitFor()
+        await paper.getByText('记-1', { exact: true }).waitFor()
+      }
       await btn('下一张').click()
       await paper.getByText('记-2', { exact: true }).waitFor()
       assert.equal(await paper.locator('.source').count(), 1)
@@ -542,6 +593,12 @@ try {
     await ready()
     await btn('‹ 返回').click()
     await paper.locator('.source').waitFor()
+    if (!real) {
+      await btn('下一张').click()
+      await paper.getByText('记-2', { exact: true }).waitFor()
+      await btn('上一张').click()
+      await paper.getByText('记-1', { exact: true }).waitFor()
+    }
     await btn('‹ 返回').click()
     await ready()
     if (!real) {

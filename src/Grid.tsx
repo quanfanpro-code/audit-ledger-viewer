@@ -12,13 +12,21 @@ import {
   type Sort,
 } from './ledger'
 
+type CarrySource = { label: string; src: string; line: string }
 export type RecordRow = string[] & {
   raw?: RecordRow
   index?: number
   hasChildren?: boolean
   hasAux?: boolean
   auxDims?: string[]
-  carryDiff?: string
+  carryDiffs?: {
+    year: number
+    prevEnd: string
+    nextOpen: string
+    diff: string
+    prevSource: CarrySource
+    nextSource: CarrySource
+  }[]
   auxiliary?: string
   rowId?: string
   rowKind?: string

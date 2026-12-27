@@ -4,7 +4,9 @@ import {
   VoucherPaper,
   directory,
   type Directory,
-  type Hit,
+  type Origin,
+  type Nav,
+  voucherNav,
 } from './views/凭证查阅'
 import {
   JournalTools,
@@ -15,7 +17,7 @@ import {
   monthlyRows,
   type Account,
 } from './views/序时账与明细'
-import { AuxTools, auxFields, crossSummary, auxWidths } from './views/辅助账'
+import { AuxTools, crossSummary, auxWidths } from './views/辅助账'
 
 import { Display, type useSettings, amountText } from './偏好'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -41,6 +43,7 @@ import {
   type MappingChoice,
 } from './Import'
 import './workspace.css'
+import { exportSheet } from './components/报表归属'
 import { Finance } from './Finance'
 import { Stage } from './Stage'
 import { Sidebar, pages } from './layout/Sidebar'
@@ -70,12 +73,16 @@ import {
   balanceNames,
   balanceWidths,
   balanceTotals,
+  categoryIndex,
   accountCell,
   type Totals,
   units4,
   decimal4,
 } from './views/科目余额表'
 export type Info = {
+  sourceQuery?: object
+  nav?: Nav
+  tag?: string
   directory?: Directory
   remark?: string
   cross?: { closingDr: string; closingCr: string }
@@ -99,6 +106,7 @@ export type Filter = {
   redOnly?: boolean
   monthly?: boolean
   unassigned?: string
+  splitAccount?: boolean
   optional?: string[]
   party?: string
   tree?: boolean
@@ -130,13 +138,12 @@ export type Filter = {
   expand: string[]
   zero: boolean
   idle: boolean
-  direct: boolean
   full: boolean
   voucher: string
 }
 type View = {
-  hits?: Hit[]
-  filtered?: boolean
+  origin?: Origin
+  nav?: Nav
   subject?: string
   q: Filter
   rects: Rect[]
@@ -165,7 +172,6 @@ const blank: Filter = {
   expand: [],
   zero: false,
   idle: false,
-  direct: false,
   full: false,
   voucher: '',
 }
@@ -970,7 +976,7 @@ export function Workspace({
   )
 }
 
-async function readPage(
+export async function readPage(
   tabId: string,
   epoch: number | undefined,
   index: number,
@@ -1077,7 +1083,9 @@ function Pane({
     msg('')
     let query = next.q
     const catalog =
-      query.page === '凭证' ? await directory(query.voucher) : undefined
+      query.page === '凭证'
+        ? await directory(query.voucher, {}, false, !!next.origin)
+        : undefined
     if (n !== ticket.current) return
     if (catalog && catalog.current.v !== query.voucher) {
       query = { ...query, voucher: catalog.current.v }
@@ -1099,29 +1107,46 @@ function Pane({
         code: r[catalog.colKeys!.indexOf('code')],
         name: r[catalog.colKeys!.indexOf('name')],
         level: +r[catalog.colKeys!.indexOf('level')],
+        dims: r.auxDims,
         leaf: !r.hasChildren,
       }))
       if (n !== ticket.current) return
       accountList = list
       setAccounts(list)
     }
+    const excludes: string[] = []
+    const include = query.include
+      ?.replace(/(^|\s)[!！]([^\s]+)/g, (_, space, word) => {
+        excludes.push(word)
+        return space
+      })
+      .trim()
+    const dimKeys = query.optional
+      ?.filter((k) => k.startsWith('dim:'))
+      .map((k) => k.slice(4))
     const isCross = query.page === '按客商跨科目汇总'
+    const sourceQuery = { ...query, include, excludes, dimKeys }
     const data = await call<Info>('query', {
-      tabId,
-      q: isCross ? { page: '辅助余额', from: query.from, to: query.to } : query,
+      tabId: catalog ? tabId + '-paper' : tabId,
+      q: isCross
+        ? { page: '辅助余额', from: query.from, to: query.to }
+        : sourceQuery,
     })
+    data.sourceQuery = sourceQuery
     if (catalog) {
       data.directory = catalog
-      data.rows = await readAll(tabId, data)
+      data.rows = await readAll(tabId + '-paper', data)
       if (data.rows[0]?.[data.colKeys!.indexOf('voucherMark')] === '☑') {
         const id = tabId + '-marks'
         const marks = await call<Info>('query', {
           tabId: id,
           q: { page: '凭证清单', direct: true, number: catalog.current.no },
         })
-        data.remark = (await readAll(id, marks)).find(
+        const mark = (await readAll(id, marks)).find(
           (r) => r.rowId === query.voucher,
-        )?.note
+        )
+        data.remark = mark?.note
+        data.tag = mark?.tag
       }
     }
     if (isCross) await crossSummary(query, data)
@@ -1161,8 +1186,9 @@ function Pane({
     if (query.page === '辅助余额') {
       const all = await readAll(tabId, data)
       const options = new Set<string>()
+      const fields = balanceFields(query)
       data.rows = all.map((r, i) => {
-        const row = project(r, data.colKeys!, auxFields, i)
+        const row = project(r, data.colKeys!, fields, i, query.net)
         const raw = JSON.parse(r.rowId!)[1] as string
         const keys = raw
           .split('；')
@@ -1184,7 +1210,19 @@ function Pane({
         await balanceRows(next.q, data.colKeys!, await readAll(tabId, data)),
       )
     if (n !== ticket.current) return
+    data.nav = next.nav
     setInfo(data)
+    if (next.origin && !next.nav)
+      void voucherNav(next.origin)
+        .then(({ nav, origin }) => {
+          if (n === ticket.current) {
+            setInfo({ ...data, nav })
+            setView((v) => ({ ...v, origin, nav }))
+          }
+        })
+        .catch((e) => {
+          if (n === ticket.current) err(String(e))
+        })
     scope(next.rects.length ? '选区' : '全部筛选结果')
   }
   function go(next: View) {
@@ -1196,7 +1234,7 @@ function Pane({
     if (patch.sort?.length && q.monthly) patch.monthly = false
     if (patch.aux !== undefined && patch.exactAux === undefined)
       patch.exactAux = false
-    if (patch.optional) patch.sort = []
+    if (patch.optional || patch.splitAccount !== undefined) patch.sort = []
     const next = fresh({ ...q, ...patch })
     next.subject =
       next.q.code === q.code
@@ -1209,7 +1247,10 @@ function Pane({
       next.position = { ...view.position }
     if (patch.sort)
       next.q.sortKeys = info?.colKeys
-        ? patch.sort.map(([j, desc]) => [shown[j], desc])
+        ? patch.sort.map(([j, desc]) => [
+            shown[j] === 'account' ? 'code' : shown[j],
+            desc,
+          ])
         : []
     setView(next)
     clearTimeout(timer.current)
@@ -1265,7 +1306,7 @@ function Pane({
     name: string,
     params?: Partial<Filter>,
     subject?: string,
-    hits?: Hit[],
+    origin?: Origin,
   ) {
     const next = fresh({
       ...blank,
@@ -1274,8 +1315,7 @@ function Pane({
       page: name,
       ...params,
     })
-    next.hits = hits
-    next.filtered = !!hits
+    next.origin = origin
     next.subject = subject
     if (tab.pinned || stage) {
       add({ ...makeTab(name, next), origin: tabId })
@@ -1292,14 +1332,11 @@ function Pane({
     } else if (tab.origin) backTo(tab.origin)
   }
   const fields = info?.colKeys ?? info?.cols ?? []
-  const shown =
-    page === '余额'
-      ? balanceFields(q)
-      : journal
-        ? journalFields(q, accounts)
-        : page === '辅助余额'
-          ? auxFields
-          : fields
+  const shown = isBalance
+    ? balanceFields(q)
+    : journal
+      ? journalFields(q, accounts)
+      : fields
   const names = shown.map(
     (k) =>
       (isBalance && balanceNames[k]) ||
@@ -1315,7 +1352,9 @@ function Pane({
         .flatMap((r) => (r.index == null ? [] : [r.index]))
       if (rows && !rows.length) return []
       const mapped: Rect[] = []
-      for (const k of shown.slice(b, d + 1)) {
+      for (const k of shown
+        .slice(b, d + 1)
+        .flatMap((k) => (k === 'account' ? ['code', 'name'] : [k]))) {
         const j = fields.indexOf(k),
           last = mapped.at(-1)
         if (last && last[3] + 1 === j) last[3] = j
@@ -1324,34 +1363,57 @@ function Pane({
       return mapped
     })
   }
-  function localSelection() {
+  const amountKeys = [
+    'opening',
+    'closing',
+    'dr',
+    'cr',
+    'running',
+    'closingDr',
+    'closingCr',
+  ]
+  function localSelection(all = false, exporting = false) {
+    const columns = shown
+      .map((_, j) => j)
+      .filter((j) => all || rects.some(([, b, , d]) => b <= j && j <= d))
     let sum = 0n,
       count = 0,
-      numbers = 0
+      numbers = 0,
+      min: bigint | undefined,
+      max: bigint | undefined
     const lines: string[][] = []
     info?.rows?.forEach((r, i) => {
-      const line: string[] = []
-      shown.forEach((k, j) => {
-        if (!rects.some(([a, b, c, d]) => a <= i && i <= c && b <= j && j <= d))
-          return
-        line.push(r[j])
-        count++
-        if (
-          ['opening', 'closing', 'dr', 'cr', 'running'].includes(k) &&
-          r[j] &&
-          r.rowKind !== 'subtotal' &&
-          r.rowKind !== 'gap'
-        ) {
-          sum += units4(r[j])
-          numbers++
-        }
-      })
-      if (line.length) lines.push(line)
+      const skip = r.rowKind === 'gap' || r.rowKind === 'subtotal'
+      if (exporting && skip) return
+      const ranges = rects.filter(([a, , c]) => a <= i && i <= c)
+      if (!all && !ranges.length) return
+      lines.push(
+        columns.map((j) => {
+          if (!all && !ranges.some(([, b, , d]) => b <= j && j <= d)) return ''
+          count++
+          if (!skip && amountKeys.includes(shown[j]) && r[j]) {
+            const value = units4(r[j])
+            sum += value
+            if (min == null || min > value) min = value
+            if (max == null || max < value) max = value
+            numbers++
+          }
+          return r[j] ?? ''
+        }),
+      )
     })
     const value = Number(decimal4(sum))
     return {
+      columns,
       lines,
-      stat: { sum: value, count, numbers, avg: numbers ? value / numbers : 0 },
+      stat: {
+        sum: value,
+        count,
+        numbers,
+        avg: numbers ? value / numbers : 0,
+        min: Number(decimal4(min ?? 0n)),
+        max: Number(decimal4(max ?? 0n)),
+      },
     }
   }
   useEffect(() => {
@@ -1388,34 +1450,32 @@ function Pane({
       return
     }
     const source = record.markKey ?? record.rowId
-    const current = ticket.current
-    run(async () => {
-      const hits = new Map<string, Hit>()
-      for (let i = 0; i < info.count; i += 512) {
-        if (current !== ticket.current) return
-        const batch = q.unassigned
-          ? info.rows!.slice(i, i + 512)
-          : await readPage(tabId, info.epoch, i)
-        for (const r of batch) {
-          const v = r.voucherKey
-          if (!v) continue
-          const hit = hits.get(v) ?? {
-            v,
-            source: r.markKey ?? r.rowId!,
-            count: 0,
+    navigate(
+      '凭证',
+      { voucher: key },
+      undefined,
+      source
+        ? {
+            tabId,
+            epoch: info.epoch,
+            key,
+            source,
+            scope: 'filter',
+            query: info.sourceQuery ?? q,
           }
-          hit.count++
-          if (v === key && source) hit.source = source
-          hits.set(v, hit)
-        }
-      }
-      if (current === ticket.current)
-        navigate('凭证', { voucher: key }, undefined, [...hits.values()])
-    }, '正在按筛选顺序读取凭证…')
+        : undefined,
+    )
   }
-  function markVoucher(note?: string) {
+  function markVoucher(note?: string, tag?: string) {
     run(async () => {
-      await call('mark', { tabId, epoch, kind: '凭证', key: q.voucher, note })
+      await call('mark', {
+        tabId: tabId + '-paper',
+        epoch,
+        kind: '凭证',
+        key: q.voucher,
+        note,
+        tag,
+      })
       await load(view)
     })
   }
@@ -1441,11 +1501,11 @@ function Pane({
     const key = markEntry
       ? (r.markKey ?? r[info!.cols.length] ?? r.rowId)
       : voucher
-    const canMark = !!key && (entry || page === '凭证清单')
+    const canMark = !!key && entry
     const save = (tag?: string, note?: string) =>
       run(async () => {
         await call('mark', {
-          tabId,
+          tabId: page === '凭证' ? tabId + '-paper' : tabId,
           epoch,
           kind: markEntry ? '分录' : '凭证',
           key,
@@ -1515,12 +1575,6 @@ function Pane({
       action.source?.()
       return
     }
-    if (page === '体检') {
-      if (code && ['code', '科目编码'].includes(field))
-        navigate('明细', { code })
-      else (action.voucher ?? action.source)?.()
-      return
-    }
     if (isBalance || cross) {
       const detail = !!row.auxiliary || page === '辅助余额'
       navigate(
@@ -1542,7 +1596,9 @@ function Pane({
         },
         subject,
       )
-    } else if (['name', 'code', '科目编码', '科目名称'].includes(field)) {
+    } else if (
+      ['account', 'name', 'code', '科目编码', '科目名称'].includes(field)
+    ) {
       navigate(
         page === '凭证' ? '明细' : '余额',
         { code, level: 99, ...(page === '凭证' ? { from: 0, to: 0 } : {}) },
@@ -1558,7 +1614,7 @@ function Pane({
       action.voucher?.()
   }
   function locateCategory(prefix: string) {
-    const i = info?.rows?.findIndex((r) => r[0].startsWith(prefix)) ?? -1
+    const i = categoryIndex(info?.rows ?? [], prefix)
     if (i < 0) return err('当前范围内无该类科目')
     go({ ...view, position: { ...view.position, top: i } })
   }
@@ -1574,37 +1630,44 @@ function Pane({
     msg('')
     task(copy ? '准备复制…' : '准备导出…')
     const a = {
-      tabId,
+      tabId: page === '凭证' ? tabId + '-paper' : tabId,
       jobId: tabId,
+      net: !!q.net,
       epoch,
       rects: mapped(),
       mode: selectionOnly ? '选区' : mode,
       format,
     }
     try {
-      if ((cross || q.unassigned) && a.mode !== '选区') {
-        await writeTable([names, ...info.rows!])
-        return
-      }
-      if (a.mode === '选区' && info.rows) {
-        if (copy) {
-          const { lines } = localSelection()
-          if (headers)
-            lines.unshift(
-              names.filter((_, j) =>
-                rects.some(([, b, , d]) => b <= j && j <= d),
-              ),
-            )
-          await writeTable(lines)
-          msg('已复制选区（元）')
-          return
-        }
-        if (
+      const selected = a.mode === '选区'
+      const local =
+        cross ||
+        q.unassigned ||
+        (selected &&
+          info.rows &&
           rects.some(([a, , c]) =>
             info.rows!.slice(a, c + 1).some((r) => r.index == null),
+          ))
+      if (info.rows && (local || (copy && selected))) {
+        const { columns, lines } = localSelection(!selected, !copy)
+        if (!lines.length || !columns.length) throw Error('请先选择有效数据')
+        const labels = columns.map((j) => names[j])
+        if (copy) {
+          await writeTable(headers || !selected ? [labels, ...lines] : lines)
+          msg('已复制（元）')
+        } else
+          msg(
+            await exportSheet(tabId, {
+              title: pages[page] ?? page,
+              headers: labels,
+              rows: lines,
+              colMeta: columns.map((j) => ({
+                role: amountKeys.includes(shown[j]) ? 'amount' : 'text',
+                key: shown[j],
+              })),
+            }),
           )
-        )
-          throw Error('选区含展开行，请复制选区或在辅助账导出原始明细')
+        return
       }
       if (copy) {
         const count = await call<number>('copyStart', a)
@@ -1613,21 +1676,38 @@ function Pane({
           if (cancel.current) throw Error('已取消复制')
           task('复制 ' + i.toLocaleString() + ' / ' + count.toLocaleString())
           parts.push(
-            await call<string>('copyChunk', { tabId, index: i, epoch }),
+            await call<string>('copyChunk', {
+              tabId: a.tabId,
+              index: i,
+              epoch,
+            }),
           )
         }
         if (cancel.current) throw Error('已取消复制')
         let values = parts.join('').slice(0, -2)
         if (a.mode === '选区' && journal) {
-          const order = shown
-            .filter((_, j) => rects.some(([, b, , d]) => b <= j && j <= d))
-            .map((k) => fields.indexOf(k))
+          const selectedFields = shown.filter((_, j) =>
+            rects.some(([, b, , d]) => b <= j && j <= d),
+          )
+          const order = selectedFields.flatMap((k) =>
+            k === 'account'
+              ? [fields.indexOf('code'), fields.indexOf('name')]
+              : [fields.indexOf(k)],
+          )
           const sorted = [...order].sort((a, b) => a - b)
           values = values
             .split('\r\n')
             .map((line) => {
               const cells = line.split('\t')
-              return order.map((k) => cells[sorted.indexOf(k)]).join('\t')
+              const get = (k: string) =>
+                cells[sorted.indexOf(fields.indexOf(k))]
+              return selectedFields
+                .map((k) =>
+                  k === 'account'
+                    ? [get('code'), get('name')].join(' ').trim()
+                    : get(k),
+                )
+                .join('\t')
             })
             .join('\r\n')
           if (headers) values = withHeaders(names, rects, values)
@@ -1648,7 +1728,25 @@ function Pane({
           path: string
           count: number
           large?: number
-        } | null>('save_table', { a, progress })
+        } | null>('save_table', { a, progress }).then(
+          (result) => {
+            if (!result?.large)
+              window.dispatchEvent(
+                new CustomEvent('ledger-export-end', {
+                  detail: { count: result?.count },
+                }),
+              )
+            return result
+          },
+          (error) => {
+            window.dispatchEvent(
+              new CustomEvent('ledger-export-end', {
+                detail: { error: String(error) },
+              }),
+            )
+            throw error
+          },
+        )
         if (out?.large) {
           warn(out.large)
           return
@@ -1724,17 +1822,16 @@ function Pane({
       )}
     </div>
   )
-  const values: Total['values'] =
-    info?.lines || page === '凭证清单'
-      ? {
-          dr: info?.debit,
-          cr: info?.credit,
-          借方金额: info?.debit,
-          贷方金额: info?.credit,
-          借方合计: info?.debit,
-          贷方合计: info?.credit,
-        }
-      : { dr: info?.filteredTotals?.dr, cr: info?.filteredTotals?.cr }
+  const values: Total['values'] = info?.lines
+    ? {
+        dr: info?.debit,
+        cr: info?.credit,
+        借方金额: info?.debit,
+        贷方金额: info?.credit,
+        借方合计: info?.debit,
+        贷方合计: info?.credit,
+      }
+    : { dr: info?.filteredTotals?.dr, cr: info?.filteredTotals?.cr }
   const totals: Total[] = cross
     ? [{ label: <>合计 · {info?.note}</>, values: info?.cross ?? {} }]
     : page === '余额' && info?.fullTotals
@@ -1752,7 +1849,6 @@ function Pane({
     q.high,
     q.zero,
     q.idle,
-    q.direct,
     q.full,
     page === '余额' && q.level !== 1,
   ].filter(Boolean).length
@@ -1772,7 +1868,17 @@ function Pane({
             tabId={tabId}
             periods={book.periods.flat()}
             bookPath={book.path}
-            openPage={(n) => add(makeTab(n))}
+            changeCategory={(name) => updateTab({ initial: name, title: name })}
+            initialCode={tab.view.q.code}
+            openPage={(n, params) => {
+              const next = makeTab(n)
+              if (params?.from && params.to) {
+                next.range = [params.from, params.to]
+                next.view.q.code = params.code ?? ''
+                next.origin = tabId
+              }
+              add(next)
+            }}
             initialTab={tab.initial}
             active={active}
             override={override}
@@ -1784,7 +1890,7 @@ function Pane({
             start={book.start}
             end={book.end}
             source={sourceAt}
-            close={close}
+            close={tab.origin ? () => backTo(tab.origin!) : close}
             drill={(params) => {
               navigate(
                 params.voucher ? '凭证' : params.aux ? '辅助明细' : '明细',
@@ -1836,12 +1942,11 @@ function Pane({
             {isBalance && book.journalOnly && !book.estimate && (
               <small title={hint}>尚无余额表</small>
             )}
-            {book.estimate &&
-              (isBalance || page.includes('明细') || page === '体检') && (
-                <strong className="estimate-switch" title={estimateHelp}>
-                  期初为0推算
-                </strong>
-              )}
+            {book.estimate && (isBalance || page.includes('明细')) && (
+              <strong className="estimate-switch" title={estimateHelp}>
+                期初为0推算
+              </strong>
+            )}
             {auxiliary && (
               <AuxTools
                 q={q}
@@ -1849,15 +1954,6 @@ function Pane({
                 accounts={accounts}
                 parties={parties}
               />
-            )}
-            {page.endsWith('清单') && (
-              <button
-                onClick={() =>
-                  navigate(page === '分录清单' ? '凭证清单' : '分录清单')
-                }
-              >
-                {page === '分录清单' ? '凭证清单' : '分录清单'}
-              </button>
             )}
             {page !== '凭证' && (
               <>
@@ -1881,16 +1977,21 @@ function Pane({
                 ) : page === '余额' ? (
                   <BalanceTools q={q} update={update} locate={locateCategory} />
                 ) : (
-                  !auxiliary && page !== '体检' && filter('code', '科目编码')
+                  !auxiliary && filter('code', '科目编码')
+                )}
+                {isBalance && (
+                  <button onClick={() => update({ net: !q.net })}>
+                    {q.net ? '借正贷负' : '方向 + 余额'}
+                  </button>
                 )}
                 {journal
                   ? filter('include', '摘要关键词')
                   : auxiliary
                     ? null
-                    : filter(
-                        'search',
-                        page === '体检' ? '搜索检查结果' : '编码或名称',
-                      )}
+                    : filter('search', '编码或名称')}
+                {journal && (
+                  <button onClick={() => showMore(true)}>列设置</button>
+                )}
                 {!cross && (
                   <button onClick={() => showMore(true)}>
                     更多筛选{extra ? ' (' + extra + ')' : ''}
@@ -1902,67 +2003,78 @@ function Pane({
                       {journal && (
                         <>
                           {filter('search', '科目名称或编码')}
-                          {['qty', 'unit', 'price', 'fx', 'rawp'].map(
-                            (k, i) => (
-                              <label key={k}>
-                                <input
-                                  type="checkbox"
-                                  checked={!!q.optional?.includes(k)}
-                                  onChange={(e) =>
-                                    update({
-                                      optional: e.target.checked
-                                        ? [...(q.optional ?? []), k]
-                                        : q.optional?.filter((x) => x !== k),
-                                    })
-                                  }
-                                />
-                                {
-                                  [
-                                    '数量',
-                                    '单位',
-                                    '单价',
-                                    '原币及汇率',
-                                    '原始期间',
-                                  ][i]
+                          {page === '序时账' && (
+                            <label>
+                              <input
+                                type="checkbox"
+                                checked={!!q.splitAccount}
+                                onChange={(e) =>
+                                  update({ splitAccount: e.target.checked })
                                 }
-                              </label>
-                            ),
+                              />
+                              拆分会计科目
+                            </label>
                           )}
+                          {[
+                            'qty',
+                            'unit',
+                            'price',
+                            'fx',
+                            'rawp',
+                            ...new Set(
+                              accounts.flatMap((a) =>
+                                (a.dims ?? [])
+                                  .filter((k) => !k.endsWith('未拆分'))
+                                  .map((k) => 'dim:' + k),
+                              ),
+                            ),
+                          ].map((k, i) => (
+                            <label key={k}>
+                              <input
+                                type="checkbox"
+                                checked={!!q.optional?.includes(k)}
+                                onChange={(e) =>
+                                  update({
+                                    optional: e.target.checked
+                                      ? [...(q.optional ?? []), k]
+                                      : q.optional?.filter((x) => x !== k),
+                                  })
+                                }
+                              />
+                              {[
+                                '数量',
+                                '单位',
+                                '单价',
+                                '原币及汇率',
+                                '原始期间',
+                              ][i] ?? k.slice(4)}
+                            </label>
+                          ))}
                         </>
                       )}
-                      {page !== '体检' &&
-                        page !== '余额' &&
-                        filter('aux', '辅助项目 · 空格组合')}
+                      {page !== '余额' && filter('aux', '辅助项目 · 空格组合')}
                       {!isBalance && (
                         <>
-                          {page !== '体检' && filter('number', '凭证字号')}
-                          {filter(
-                            'include',
-                            page === '体检' ? '差异包含' : '摘要包含',
-                          )}
+                          {filter('number', '凭证字号')}
+                          {filter('include', '摘要包含')}
                           {filter('exclude', '排除')}
-                          {page !== '体检' && (
-                            <>
-                              <label>
-                                起始日 {filter('start', '起始日', 'date')}
-                              </label>
-                              <label>
-                                截止日 {filter('end', '截止日', 'date')}
-                              </label>
-                              <select
-                                value={q.side}
-                                onChange={(e) =>
-                                  update({ side: e.target.value })
-                                }
-                              >
-                                <option value="">借贷方向</option>
-                                <option>借</option>
-                                <option>贷</option>
-                              </select>
-                              {filter('low', '最低金额')}
-                              {filter('high', '最高金额')}
-                            </>
-                          )}
+
+                          <label>
+                            起始日 {filter('start', '起始日', 'date')}
+                          </label>
+                          <label>
+                            截止日 {filter('end', '截止日', 'date')}
+                          </label>
+                          <select
+                            value={q.side}
+                            onChange={(e) => update({ side: e.target.value })}
+                          >
+                            <option value="">借贷方向</option>
+                            <option>借</option>
+                            <option>贷</option>
+                          </select>
+                          {filter('low', '最低金额')}
+                          {filter('high', '最高金额')}
                         </>
                       )}
                       {isBalance && (
@@ -2018,18 +2130,6 @@ function Pane({
                           </label>
                         </>
                       )}
-                      {page === '凭证清单' && (
-                        <label>
-                          <input
-                            type="checkbox"
-                            checked={q.direct}
-                            onChange={(e) =>
-                              update({ direct: e.target.checked })
-                            }
-                          />
-                          仅直接勾选
-                        </label>
-                      )}
                       <button onClick={() => go(fresh({ ...blank, page }))}>
                         重置
                       </button>
@@ -2054,12 +2154,20 @@ function Pane({
             {page === '凭证' && info?.directory && (
               <VoucherTools
                 d={info.directory}
-                hits={view.hits}
-                filtered={!!view.filtered}
+                origin={view.origin}
+                nav={info.nav}
+                direct={{
+                  tabId: tabId + '-nav',
+                  epoch: 0,
+                  source: info.rows?.[0]?.markKey ?? '',
+                  key: q.voucher,
+                  scope: 'all',
+                  query: { page: '序时账' },
+                }}
                 active={active}
                 error={err}
-                jump={(voucher, filtered) =>
-                  go({ ...fresh({ ...q, voucher }), hits: view.hits, filtered })
+                jump={(voucher, origin, nav) =>
+                  go({ ...fresh({ ...q, voucher }), origin, nav })
                 }
               />
             )}
@@ -2095,12 +2203,15 @@ function Pane({
             </button>
             <button
               className="primary"
-              disabled={cross || !!q.unassigned || !info?.count || !!job}
+              disabled={!info?.count || !!job}
               onClick={() => void output(false)}
             >
               导出 XLSX
             </button>
           </div>{' '}
+          {(isBalance || cross) && (message || job) && (
+            <div className="band">{job || message}</div>
+          )}
           <div className="ledger-work">
             {page === '明细' && q.tree && !focusMode && (
               <AccountTree accounts={accounts} q={q} update={update} />
@@ -2113,9 +2224,10 @@ function Pane({
                   key={q.voucher}
                   info={info}
                   hit={
-                    view.filtered
-                      ? view.hits?.find((h) => h.v === q.voucher)
-                      : undefined
+                    info.nav?.current ??
+                    (view.origin
+                      ? { v: q.voucher, source: view.origin.source, count: 1 }
+                      : undefined)
                   }
                   org={book.org || book.book || book.path.split(/[\\/]/).pop()!}
                   position={view.position}
@@ -2146,7 +2258,9 @@ function Pane({
                 }}
                 sort={
                   q.sortKeys?.map(([k, d]): [number, boolean] => [
-                    shown.indexOf(k),
+                    shown.indexOf(
+                      k === 'code' && shown.includes('account') ? 'account' : k,
+                    ),
                     d,
                   ]) ?? q.sort
                 }
