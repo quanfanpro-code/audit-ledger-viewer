@@ -17,12 +17,18 @@ import {
   monthlyRows,
   type Account,
 } from './views/序时账与明细'
-import { AuxTools, crossSummary, auxWidths } from './views/辅助账'
+import {
+  AuxTools,
+  crossSummary,
+  auxWidths,
+  auxLink,
+  normalizeAux,
+} from './views/辅助账'
 
 import { Display, type useSettings, amountText } from './偏好'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
-import { PeriodPicker } from './components/PeriodPicker'
+import { PeriodPicker, type YearRanges } from './components/PeriodPicker'
 import { Drawer } from './components/Drawer'
 import {
   SourceDialog,
@@ -58,6 +64,7 @@ type Book = {
   start: number
   end: number
   periods: string[][]
+  years: YearRanges
   estimate: boolean
   journalOnly: boolean
 }
@@ -85,7 +92,7 @@ export type Info = {
   tag?: string
   directory?: Directory
   remark?: string
-  cross?: { closingDr: string; closingCr: string }
+  cross?: Record<string, string>
   rows?: RecordRow[]
   children?: Awaited<ReturnType<typeof balanceRows>>['children']
   fullTotals?: Totals
@@ -110,7 +117,8 @@ export type Filter = {
   unassigned?: string
   splitAccount?: boolean
   optional?: string[]
-  party?: string
+  dimFilters?: [string, string][]
+  crossDim?: string
   tree?: boolean
   hideAllZero: boolean
   levelMode: 'upto' | 'exact' | 'leaf'
@@ -178,7 +186,7 @@ const blank: Filter = {
   voucher: '',
 }
 const fresh = (q: Filter): View => ({
-  q,
+  q: normalizeAux(q),
   rects: [],
   position: { top: 0, left: 0 },
 })
@@ -410,9 +418,11 @@ function caption({ q, subject }: View) {
       return q.voucher
     }
   }
+  const aux =
+    displayDims(q.aux) || q.dimFilters?.map(([k, v]) => v || k).join('、')
   return (
-    (displayDims(q.aux) || subject || q.code || q.number || q.search || '') +
-    (q.aux || q.code || q.number || q.search ? ' · ' : '') +
+    (aux || subject || q.code || q.number || q.search || '') +
+    (aux || q.code || q.number || q.search ? ' · ' : '') +
     (pages[q.page] ?? q.page)
   )
 }
@@ -1030,7 +1040,10 @@ function Pane({
     tabId = tab.id,
     stage = tab.stage
   const [info, setInfo] = useState<Info>(),
-    [view, setView] = useState(tab.view),
+    [view, setView] = useState(() => ({
+      ...tab.view,
+      q: normalizeAux(tab.view.q),
+    })),
     [stack, back] = useState(tab.stack)
   const [more, showMore] = useState(false),
     [paths, showPaths] = useState(false)
@@ -1057,9 +1070,8 @@ function Pane({
     cancel = useRef(false),
     timer = useRef(0),
     selection = useRef<Rect[]>([])
-  const [accounts, setAccounts] = useState<Account[]>([]),
-    [parties, setParties] = useState<string[]>([])
-  const cross = page === '按客商跨科目汇总'
+  const [accounts, setAccounts] = useState<Account[]>([])
+  const cross = page === '跨科目汇总'
   const auxiliary = page.startsWith('辅助') || cross
   const journal = ['序时账', '明细', '辅助明细'].includes(page)
   const isBalance = page === '余额' || page === '辅助余额'
@@ -1090,7 +1102,7 @@ function Pane({
     }
     let accountList = accounts
     if (
-      ['序时账', '明细', '辅助明细', '辅助余额', '按客商跨科目汇总'].includes(
+      ['序时账', '明细', '辅助明细', '辅助余额', '跨科目汇总'].includes(
         query.page,
       ) &&
       (!accounts.length || (!info && query.page === '明细' && !q.code))
@@ -1100,6 +1112,7 @@ function Pane({
         tabId: id,
         q: { page: '余额', level: 99 },
       })
+      if (n !== ticket.current) return
       const list = (await readAll(id, catalog)).map((r) => ({
         code: r[catalog.colKeys!.indexOf('code')],
         name: r[catalog.colKeys!.indexOf('name')],
@@ -1121,24 +1134,27 @@ function Pane({
     const dimKeys = query.optional
       ?.filter((k) => k.startsWith('dim:'))
       .map((k) => k.slice(4))
-    const isCross = query.page === '按客商跨科目汇总'
+    const isCross = query.page === '跨科目汇总'
     const sourceQuery = { ...query, include, excludes, dimKeys }
-    const data = await call<Info>('query', {
-      tabId: catalog ? tabId + '-paper' : tabId,
-      q: isCross
-        ? { page: '辅助余额', from: query.from, to: query.to }
-        : sourceQuery,
-    })
+    const data = isCross
+      ? await crossSummary(query, n)
+      : await call<Info>('query', {
+          tabId: catalog ? tabId + '-paper' : tabId,
+          q: sourceQuery,
+        })
+    if (n !== ticket.current) return
     data.sourceQuery = sourceQuery
     if (catalog) {
       data.directory = catalog
       data.rows = await readAll(tabId + '-paper', data)
+      if (n !== ticket.current) return
       if (data.rows[0]?.[data.colKeys!.indexOf('voucherMark')] === '☑') {
         const id = tabId + '-marks'
         const marks = await call<Info>('query', {
           tabId: id,
           q: { page: '凭证清单', direct: true, number: catalog.current.no },
         })
+        if (n !== ticket.current) return
         const mark = (await readAll(id, marks)).find(
           (r) => r.rowId === query.voucher,
         )
@@ -1146,7 +1162,7 @@ function Pane({
         data.tag = mark?.tag
       }
     }
-    if (isCross) await crossSummary(query, data)
+
     if (query.page === '明细' && query.unassigned) {
       const keys = data.colKeys!,
         dim = query.unassigned,
@@ -1180,26 +1196,6 @@ function Pane({
         journalFields(query, accountList),
         query,
       )
-    if (query.page === '辅助余额') {
-      const all = await readAll(tabId, data)
-      const options = new Set<string>()
-      const fields = balanceFields(query)
-      data.rows = all.map((r, i) => {
-        const row = project(r, data.colKeys!, fields, i, query.net)
-        const raw = JSON.parse(r.rowId!)[1] as string
-        const keys = raw
-          .split('；')
-          .filter((x) => x && !/^(原文)?未拆分:/.test(x))
-        row.auxiliary = keys.length === 1 ? keys[0] : raw
-        for (const pair of raw.split('；')) {
-          const [key, ...value] = pair.split(':')
-          if (/客户|供应商|客商|往来|员工|职员|个人/.test(key) && value.length)
-            options.add(value.join(':'))
-        }
-        return row
-      })
-      setParties([...options])
-    }
     if (n !== ticket.current) return
     if (next.q.page === '余额')
       Object.assign(
@@ -1223,7 +1219,16 @@ function Pane({
     scope(next.rects.length ? '选区' : '全部筛选结果')
   }
   function go(next: View) {
-    run(() => load(next), '正在查询…')
+    const id = ticket.current + 1
+    err('')
+    setBusy('正在查询…')
+    void load(next)
+      .catch((e) => {
+        if (ticket.current === id) err(String(e))
+      })
+      .finally(() => {
+        if (ticket.current === id) setBusy('')
+      })
   }
   function update(patch: Partial<Filter>, delay = false) {
     if (patch.code !== undefined && patch.code !== q.code)
@@ -1249,6 +1254,7 @@ function Pane({
             desc,
           ])
         : []
+    ticket.current++
     setView(next)
     clearTimeout(timer.current)
     if (composing.current) return
@@ -1366,6 +1372,8 @@ function Pane({
     'dr',
     'cr',
     'running',
+    'openingDr',
+    'openingCr',
     'closingDr',
     'closingCr',
   ]
@@ -1572,7 +1580,26 @@ function Pane({
       action.source?.()
       return
     }
-    if (isBalance || cross) {
+    const restrictions = { rawPeriod: q.rawPeriod, adjustments: q.adjustments }
+    if (cross) {
+      const dim = q.crossDim || '@party'
+      navigate(
+        '辅助余额',
+        {
+          ...restrictions,
+          code,
+          exactCode: true,
+          aux: q.aux,
+          exactAux: q.exactAux,
+          dimFilters: [
+            ...new Map<string, string>([[dim, ''], ...(q.dimFilters ?? [])]),
+          ],
+        },
+        subject,
+      )
+      return
+    }
+    if (isBalance) {
       const detail = !!row.auxiliary || page === '辅助余额'
       navigate(
         detail ? '辅助明细' : '明细',
@@ -1582,9 +1609,18 @@ function Pane({
             row.rowKind === 'unassigned'
               ? info?.children?.get(code)?.dimBy
               : undefined,
-          aux: row.auxiliary ?? aux ?? '',
-          exactAux: detail,
-          exactCode: false,
+          ...restrictions,
+          ...(detail
+            ? auxLink(
+                row.auxiliary ??
+                  (page === '辅助余额' && row.rowId
+                    ? JSON.parse(row.rowId)[1]
+                    : aux) ??
+                  '',
+                q.dimFilters,
+              )
+            : {}),
+          exactCode: detail,
           side: ['dr', '借方发生'].includes(field)
             ? '借'
             : ['cr', '贷方发生'].includes(field)
@@ -1604,8 +1640,8 @@ function Pane({
     } else if (['dims', '辅助项目'].includes(field) && aux)
       navigate('辅助明细', {
         code,
-        aux: aux.split('；').find((x) => x.includes(':')) ?? aux,
-        exactAux: aux.includes(':'),
+        ...restrictions,
+        ...auxLink(row.auxiliary ?? aux, q.dimFilters),
       })
     else if (!['entryMark', 'voucherMark', '分录', '整张'].includes(field))
       action.voucher?.()
@@ -1830,7 +1866,7 @@ function Pane({
       }
     : { dr: info?.filteredTotals?.dr, cr: info?.filteredTotals?.cr }
   const totals: Total[] = cross
-    ? [{ label: <>合计 · {info?.note}</>, values: info?.cross ?? {} }]
+    ? [{ label: <>{info?.note}</>, values: info?.cross ?? {} }]
     : page === '余额' && info?.fullTotals
       ? balanceTotals(info, q, prefs, stat)
       : [{ label: status, values }]
@@ -1891,7 +1927,11 @@ function Pane({
             close={tab.origin ? () => backTo(tab.origin!) : close}
             drill={(params) => {
               navigate(
-                params.voucher ? '凭证' : params.aux ? '辅助明细' : '明细',
+                params.voucher
+                  ? '凭证'
+                  : params.aux || params.dimFilters?.length
+                    ? '辅助明细'
+                    : '明细',
                 params,
               )
             }}
@@ -1950,7 +1990,7 @@ function Pane({
                 q={q}
                 update={update}
                 accounts={accounts}
-                parties={parties}
+                revision={book.revision}
               />
             )}
             {page !== '凭证' && (
@@ -1979,13 +2019,11 @@ function Pane({
                   end={book.end}
                   from={q.from}
                   to={q.to}
-                  change={(v) =>
-                    update({
-                      ...v,
-                      rawPeriod: undefined,
-                      adjustments: undefined,
-                    })
-                  }
+                  rawPeriod={q.rawPeriod}
+                  adjustments={q.adjustments}
+                  periods={book.periods.flat()}
+                  years={book.years}
+                  change={update}
                 />
                 {journal ? (
                   <JournalTools
@@ -2207,7 +2245,7 @@ function Pane({
                 {[
                   '选区',
                   '全部筛选结果',
-                  ...(q.unassigned || cross
+                  ...(q.unassigned
                     ? []
                     : [
                         '整表',
@@ -2234,6 +2272,24 @@ function Pane({
           </div>{' '}
           {(isBalance || cross) && (message || job) && (
             <div className="band">{job || message}</div>
+          )}
+          {auxiliary &&
+            info &&
+            info.count === 0 &&
+            !!(q.aux || q.dimFilters?.length) && (
+              <div className="band">
+                {q.from && Math.floor(q.from / 100) === Math.floor(q.to / 100)
+                  ? '该年度无匹配记录'
+                  : '当前范围无匹配记录'}
+              </div>
+            )}
+          {page === '辅助余额' && info?.note && (
+            <div className="band">{info.note}</div>
+          )}
+          {page === '辅助明细' && info && (
+            <div className="band">
+              筛选借方 {fmt(info.debit)}　贷方 {fmt(info.credit)}　{info.note}
+            </div>
           )}
           <div className="ledger-work">
             {page === '明细' && q.tree && !focusMode && (
@@ -2310,9 +2366,11 @@ function Pane({
                     ? journalWidths(shown)
                     : page === '余额'
                       ? balanceWidths
-                      : auxiliary
-                        ? auxWidths
-                        : undefined,
+                      : cross
+                        ? { ...auxWidths, code: 86, name: 102, dims: 130 }
+                        : auxiliary
+                          ? auxWidths
+                          : undefined,
                   render: journal
                     ? (r, k) =>
                         k === 'entryMark' ? (
@@ -2337,7 +2395,12 @@ function Pane({
                   load: async (index) =>
                     info.rows?.slice(index, index + 512) ??
                     (await readPage(tabId, epoch, index)).map((r, i) =>
-                      journal ? project(r, fields, shown, index + i) : r,
+                      journal || page === '辅助余额'
+                        ? Object.assign(
+                            project(r, fields, shown, index + i, q.net),
+                            { auxiliary: r.auxiliary },
+                          )
+                        : r,
                     ),
                   open,
                   toggle: (row, j) => context(row, j).mark?.(),

@@ -769,7 +769,12 @@ fn 防静默_跨年科目同码变项不得合并为分母() {
     let s=crate::analysis::Suite::build(&mut c,&json!({"from":202512,"to":202601,"mode":"自定义期间","ranges":[[202512,202601]],"expenseBases":["科目:6001"],"kind":2})).unwrap();
     let t = &s.sheets[0];
     let i = t.names.iter().position(|x| x == "营业收入").unwrap();
-    assert_eq!(s.graph.0[t.rows[i][1]].value, None);
+    let col = t
+        .headers
+        .iter()
+        .position(|h| h.ends_with("占科目:6001"))
+        .unwrap();
+    assert_eq!(s.graph.0[t.rows[i][col]].value, None);
     assert!(s.options["notices"].to_string().contains("6001"));
     assert!(crate::analysis::Suite::build(
         &mut c,
@@ -847,5 +852,32 @@ fn 防静默_已核零发生参与均值和归零检测() {
             assert_eq!(t.graph.0[s.rows[i][s.headers.len() - 3]].value, Some(20.));
             assert!(s.hits.contains_key(&format!("{i}:1")));
         }
+    }
+}
+
+#[test]
+fn 三波_费用分层分母负数零合计及追加() {
+    for (finance, total) in [(-20, 100), (-120, 0)] {
+        let mut c = fresh();
+        save(&mut c, vec![sheet("余额", &format!("期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,660101,销售费用—运输,0,30,0,30\n202501,660102,销售费用—工资,0,60,0,60\n202501,6602,管理费用,0,30,0,30\n202501,6603,财务费用,0,{finance},0,{finance}\n202501,6001,主营业务收入,0,0,200,-200"))]);
+        let s = crate::analysis::Suite::build(&mut c, &json!({"kind":2,"from":202501,"to":202501,"expenseBases":["科目:6001","营业收入","科目:6001"]})).unwrap();
+        let t = &s.sheets[0];
+        assert_eq!(t.names[0], "销售费用");
+        assert!(!t.names.iter().any(|n| n.starts_with("研发费用")));
+        assert_eq!(t.headers.len(), 4);
+        assert!(t.headers[1].ends_with("内部结构占比"));
+        assert!(t.headers[2].ends_with("占营业收入"));
+        assert!(t.headers[3].ends_with("占科目:6001"));
+        let get = |key, col: usize| {
+            let row = t.names.iter().position(|n| n == key).unwrap();
+            s.graph.0[t.rows[row][col]].value
+        };
+        assert_eq!(get("期间费用合计", 0), Some(total as f64));
+        assert_eq!(get("销售费用", 1), (total != 0).then_some(0.9));
+        assert_eq!(get("财务费用", 1), (total != 0).then_some(-0.2));
+        assert_eq!(get("期间费用合计", 1), (total != 0).then_some(1.));
+        assert!((get("销售费用 · 运输", 1).unwrap() - 1. / 3.).abs() < 1e-8);
+        assert_eq!(get("销售费用", 2), Some(0.45));
+        assert_eq!(get("销售费用", 3), Some(0.45));
     }
 }

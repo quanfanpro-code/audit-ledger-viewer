@@ -50,7 +50,14 @@ pub fn alerts(a: &Value, x: Option<f64>, y: Option<f64>, z: Option<f64>) -> Stri
                                 _ => None,
                             }
                             .is_some_and(|v| {
-                                let v = if dir == "绝对值" { v.abs() } else { v };
+                                let v = if dir == "绝对值"
+                                    || matches!(dir, "上升" | "下降")
+                                        && matches!(key, "变动额" | "变动率")
+                                {
+                                    v.abs()
+                                } else {
+                                    v
+                                };
                                 match op {
                                     "≥" => v >= limit,
                                     "≤" => v <= limit,

@@ -119,7 +119,10 @@ try {
     assert.equal(value, process.env.LEDGER_EXPECT_ASSET)
     await nav('财务分析')
     await nav('杜邦分析')
-    await p.getByLabel('杜邦期间').selectOption('0')
+    await p.locator('.finance .band').waitFor()
+    const periods = p.getByLabel('杜邦期间')
+    if (await periods.count()) await periods.selectOption('0')
+    else await p.locator('.finance .band button[aria-pressed]').first().click()
     assert.equal(
       await p.locator('[data-depth="0"] text').nth(1).textContent(),
       '缺依据',
@@ -189,7 +192,7 @@ try {
     await p.getByLabel('比较方式').selectOption('同比分析')
     await p.locator('.finance .sheet').waitFor()
     await change('期间费用分析')
-    await p.getByText('选择分母', { exact: true }).click()
+    await p.getByText('高级分母', { exact: true }).click()
     await p.getByLabel('流动资产合计', { exact: true }).check()
     await p.locator('.finance .sheet').waitFor()
     await p
@@ -199,6 +202,16 @@ try {
       .locator('input')
       .check()
     await p.locator('.finance .sheet').waitFor()
+    await p
+      .locator('.finance thead th')
+      .filter({ hasText: '占科目:' })
+      .first()
+      .waitFor()
+    const titles = await p.locator('.finance thead th').allTextContents()
+    assert.match(titles[2], /内部结构占比/)
+    assert.match(titles[3], /费用率.*占营业收入/)
+    assert.match(titles[4], /流动资产合计/)
+    assert.match(titles[5], /科目:/)
     console.log('五年结构分母、图表、无业务项目及费用多分母通过')
     await change('收入成本分析')
     await p.bringToFront()

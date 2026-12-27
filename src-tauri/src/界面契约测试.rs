@@ -1690,3 +1690,545 @@ fn 批次二_整张带出不重复且多条件排除() {
         3
     );
 }
+
+fn 单张累计(p: i64) -> Connection {
+    let c = book();
+    c.execute_batch(&format!("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price)
+        VALUES('B',{p},'{p}',202601,{p},'1002','银行存款','',0,3000000,0,3000000,1,1,'','','')")).unwrap();
+    c
+}
+
+#[test]
+fn Y01_残年摘要能取累计发生() {
+    let mut s = session(单张累计(202609));
+    let info = ask(&mut s, "info", json!({}));
+    let y = &info["years"]["2026"];
+    assert_eq!(y["from"], 202601);
+    assert_eq!(y["to"], 202609);
+    assert_eq!(y["cumulative"], json!([[202601, 202609]]));
+    let t = q(
+        s.db.as_ref().unwrap(),
+        json!({"page":"余额","from":y["from"],"to":y["to"]}),
+    );
+    assert_eq!(t.rows[0][6], "300.00");
+}
+#[test]
+fn Y02_全年累计与全部一致() {
+    let c = 单张累计(202612);
+    let all = q(&c, json!({"page":"余额"}));
+    let year = q(&c, json!({"page":"余额","from":202601,"to":202612}));
+    assert_eq!(year.rows[0][6], "300.00");
+    assert_eq!(all.rows, year.rows);
+}
+#[test]
+fn 首波_仅调整期与年中缺月() {
+    let c = 单张累计(202609);
+    c.execute_batch(
+        "UPDATE entries SET firstp=p;
+        INSERT INTO entries(k,p,rawp) VALUES('A',202499,'2024-AA'),('A',202607,'202607')",
+    )
+    .unwrap();
+    let info = ask(&mut session(c), "info", json!({}));
+    let years = &info["years"];
+    assert_eq!(years["2024"]["from"], 202412);
+    assert_eq!(years["2024"]["to"], 202412);
+    assert_eq!(years["2024"]["adjustments"], json!(["2024-AA"]));
+    assert!(years["2025"].is_null());
+    assert_eq!(years["2026"]["missing"], json!([8]));
+}
+
+fn 辅助行(c: &Connection, k: &str, ds: &str, dr: i64, opening: i64) {
+    c.execute("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,closing,dr,cr,src,line,qty,unit,price,day,v,word,no,main,party,memo,fx,ref) VALUES(?,202601,'202601',202601,202601,'1122','应收账款',?,?,?, ?,0,1,10,'','','','2026-01-02','v2','记','2','','','新增','','')", rusqlite::params![k,ds,opening*10000,(opening+dr)*10000,dr*10000]).unwrap();
+}
+fn 明细(c: &Connection, f: Value) -> db::query::Table {
+    q(c, json!({"page":"辅助明细","dimFilters":f}))
+}
+#[test]
+fn F01_同笔三维且不拼接() {
+    let c = sample();
+    辅助行(&c, "J", "客户:丙；项目:P1；部门:研发", 60, 0);
+    assert_eq!(
+        明细(&c, json!([["客户", "丙"], ["项目", "P1"], ["部门", ""]])).dr,
+        600000
+    );
+    assert_eq!(明细(&c, json!([["客户", "甲"], ["项目", "P1"]])).len(), 0);
+}
+fn 拆分(乙: &str, n: i64) -> Connection {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dims='项目:P1；部门:研发',ref='' WHERE id=1")
+        .unwrap();
+    辅助行(&c, "A", "客户:甲", 60, 0);
+    辅助行(&c, "A", 乙, n, 0);
+    db::audit::link(&c, &[202601].into(), false).unwrap();
+    c
+}
+#[test]
+fn F05_核平继承() {
+    let c = 拆分("客户:乙", 40);
+    let t = 明细(&c, json!([["项目", "P1"]]));
+    assert_eq!((t.len(), t.dr), (2, 1000000));
+    assert_eq!(明细(&c, json!([["项目", "P1"], ["客户", "甲"]])).dr, 600000);
+    assert_eq!(明细(&c, json!([["客户", "乙"], ["项目", "P1"]])).dr, 400000);
+}
+#[test]
+fn F06_冲突或不平不继承() {
+    for c in [拆分("客户:乙；项目:P2", 40), 拆分("客户:乙", 39)] {
+        assert_eq!(明细(&c, json!([["部门", "研发"]])).len(), 0);
+    }
+}
+#[test]
+fn F07_多专栏() {
+    let c = sample();
+    辅助行(&c, "J", "项目#2:A", 60, 0);
+    assert_eq!(明细(&c, json!([["项目", "A"]])).dr, 1000000);
+    assert_eq!(明细(&c, json!([["项目#2", "A"]])).dr, 600000);
+}
+#[test]
+fn F08_完整编码() {
+    let c = sample();
+    for ds in [
+        "客户:001 甲；项目:P1",
+        "客户:1 甲；项目:P10",
+        "客户:002 甲",
+        "供应商:甲",
+    ] {
+        辅助行(&c, "J", ds, 1, 0);
+    }
+    for f in [
+        json!(["客户", "001 甲"]),
+        json!(["项目", "P1"]),
+        json!(["供应商", "甲"]),
+        json!(["客户", "甲"]),
+    ] {
+        assert_eq!(明细(&c, json!([f])).len(), 1);
+    }
+}
+#[test]
+fn F09_按分户先滚再筛() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲", 160, 500);
+    辅助行(&c, "H", "客户:乙", -100, 300);
+    辅助行(&c, "J", "客户:甲", 60, 0);
+    let t = q(
+        &c,
+        json!({"page":"辅助明细","include":"新增","side":"借","low":"60"}),
+    );
+    assert_eq!((t.dr, t.cr), (600000, 0));
+    assert_eq!(t.ids[0].1, Some(6600000));
+    assert_eq!(明细(&c, json!([])).ids[1].1, Some(2000000));
+    assert_eq!(明细(&c, json!([["项目", "A"]])).ids[0].1, None);
+}
+#[test]
+fn F11_目录按用途保留期初及交集() {
+    let c = sample();
+    辅助行(&c, "H", "客户:丙；原文未拆分:原始", 0, 100);
+    let mut s = session(c);
+    let a = ask(
+        &mut s,
+        "auxDirectory",
+        json!({"q":{"page":"辅助余额"},"dim":"客户"}),
+    );
+    assert_eq!(a["total"], 3);
+    assert!(!a["dims"].to_string().contains("未拆分"));
+    let b = ask(
+        &mut s,
+        "auxDirectory",
+        json!({"q":{"page":"辅助明细","dimFilters":[["项目","A"]]},"dim":"客户"}),
+    );
+    assert_eq!(b["items"], json!(["甲"]));
+}
+
+fn 项目账(c: &Connection) -> Vec<Vec<String>> {
+    q(
+        c,
+        json!({"page":"辅助余额","dimFilters":[["项目",""]],"from":202601,"to":202601}),
+    )
+    .rows
+}
+#[test]
+fn F02_客户期初不能分给项目() {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dr=600000 WHERE id=1")
+        .unwrap();
+    辅助行(&c, "J", "客户:甲；项目:B", 40, 0);
+    辅助行(&c, "H", "客户:甲", 100, 500);
+    for mode in ["", "1"] {
+        db::put(&c, db::balance::OPTION, mode).unwrap();
+        let t = q(
+            &c,
+            json!({"page":"辅助余额","dimFilters":[["客户","甲"],["项目","A"]]}),
+        );
+        assert_eq!(t.len(), 1);
+        assert_eq!(&t.rows[0][5..10], ["", "60.00", "0.00", "", ""]);
+        let a = q(&c, json!({"page":"辅助余额","dimFilters":[["客户","甲"]]}));
+        assert_eq!(
+            &a.rows[0][5..10],
+            ["500.00", "100.00", "0.00", "借", "600.00"]
+        );
+    }
+}
+#[test]
+fn F03_混合分户() {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dims='客户:乙；项目:B',dr=400000 WHERE id=2")
+        .unwrap();
+    辅助行(&c, "H", "客户:甲；项目:A", 100, 200);
+    辅助行(&c, "H", "客户:乙", 40, 500);
+    let rows = 项目账(&c);
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|r| r[3].ends_with(":B") && r[6] == "40.00" && r[5].is_empty() && r[9].is_empty()));
+    assert!(rows
+        .iter()
+        .any(|r| r[3].ends_with(":A") && r[9] == "300.00"));
+    let v = db::balance::aux_children(&c, "1122", 202601, 202601, "项目").unwrap();
+    assert_eq!(v["rows"][1]["dr"], "40.00");
+    assert!(v["rows"][1]["closing"].is_null());
+}
+#[test]
+fn F04_分项比分录更细且累计不拆月() {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dims='客户:甲' WHERE id=1")
+        .unwrap();
+    辅助行(&c, "H", "客户:甲；项目:A", 60, 20);
+    辅助行(&c, "H", "客户:甲；项目:B", 40, 30);
+    let rows = 项目账(&c);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .map(|r| crate::reports::val(&r[6]).unwrap())
+            .sum::<i64>(),
+        1000000
+    );
+    c.execute_batch("UPDATE entries SET p=202602,rawp='202602',cover=202602 WHERE k='H'")
+        .unwrap();
+    let t = q(
+        &c,
+        json!({"page":"辅助余额","from":202602,"to":202602,"dimFilters":[["项目","A"]]}),
+    );
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.rows[0][6], "");
+    assert_eq!(t.rows[0][9], "80.00");
+}
+#[test]
+fn F10_同科目分借贷和不完整合计() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲；项目:A", 100, 0);
+    辅助行(&c, "H", "客户:乙；项目:A", -80, 0);
+    辅助行(&c, "H", "客户:丙；项目:A", 0, 30);
+    辅助行(&c, "H", "客户:丁；项目:A", 0, 0);
+    c.execute_batch("UPDATE entries SET opening=NULL,closing=NULL,dr=NULL,cr=NULL WHERE dims LIKE '客户:丁%';UPDATE entries SET dims='' WHERE k='J'").unwrap();
+    db::put(&c, db::balance::OPTION, "").unwrap();
+    let v = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"q":{"page":"跨科目汇总","from":202601,"to":202601,"code":"2202","crossDim":"项目","dimFilters":[["项目","A"]]}}),
+    );
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(v["totals"]["closingDr"], "130.00");
+    assert_eq!(v["totals"]["closingCr"], "80.00");
+    assert_eq!(v["openingComplete"], false);
+    assert_eq!(v["closingComplete"], false);
+    assert_eq!(v["flowComplete"], false);
+}
+#[test]
+fn F10_跨年首末和上下级() {
+    let c = book();
+    for d in ["客户:甲；项目:A", "客户:甲；项目:B"] {
+        辅助行(&c, "H", d, 10, 50);
+    }
+    c.execute_batch("UPDATE entries SET code='112201' WHERE id=2;INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,closing,dr,cr,src,line,qty,unit,price) SELECT k,202501,'202501',202501,202501,code,name,dims,200000,500000,300000,0,src,line,qty,unit,price FROM entries").unwrap();
+    let v = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"party":"甲","from":202501,"to":202601}),
+    );
+    assert_eq!(v["totals"]["openingDr"], "20.00");
+    assert_eq!(v["totals"]["dr"], "40.00");
+    assert_eq!(v["totals"]["closingDr"], "60.00");
+}
+
+#[test]
+fn F03_项目展开不能把已归属的发生额再列入未指定() {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dr=0 WHERE id=3")
+        .unwrap();
+    辅助行(&c, "H", "客户:甲", 100, 500);
+    let v = db::balance::aux_children(&c, "1122", 202601, 202601, "项目").unwrap();
+    assert_eq!(v["rows"][0]["dr"], "100.00");
+    assert_eq!(v["unassigned"]["dr"], "-100.00");
+}
+#[test]
+fn F04_已核平客户合计与多项目明细只计一次() {
+    let c = book();
+    辅助行(&c, "H", "客户:甲", 100, 50);
+    辅助行(&c, "H", "客户:甲；项目:A", 60, 20);
+    辅助行(&c, "H", "客户:甲；项目:B", 40, 30);
+    let v = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"party":"甲","from":202601,"to":202601}),
+    );
+    assert_eq!(v["totalDr"], "150.00");
+    assert_eq!(v["totals"]["dr"], "100.00");
+}
+#[test]
+fn F10_跨年完整累计期间不能漏算() {
+    let c = book();
+    辅助行(&c, "H", "客户:甲", 100, 50);
+    辅助行(&c, "H", "客户:甲；项目:A", 40, 150);
+    c.execute_batch("UPDATE entries SET p=202512,rawp='202512',firstp=202501,cover=202512 WHERE id=1;UPDATE entries SET dims='客户:甲',p=202609,rawp='202609',cover=202609 WHERE id=2").unwrap();
+    let v = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"party":"甲","from":202501,"to":202609}),
+    );
+    assert_eq!(v["totals"]["dr"], "140.00");
+    assert_eq!(v["totals"]["openingDr"], "50.00");
+    assert_eq!(v["totals"]["closingDr"], "190.00");
+}
+#[test]
+fn F11_切年后目录翻页和缓存失效() {
+    let c = sample();
+    辅助行(&c, "H", "客户:期初", 0, 20);
+    c.execute_batch("UPDATE entries SET p=202602,rawp='202602' WHERE k='J';UPDATE entries SET cover=-1 WHERE id=4").unwrap();
+    let mut s = session(c);
+    let a = json!({"q":{"page":"辅助余额","from":202601,"to":202601},"dim":"客户"});
+    assert_eq!(ask(&mut s, "auxDirectory", a.clone())["total"], 0);
+    s.db.as_ref()
+        .unwrap()
+        .execute_batch("UPDATE entries SET cover=202601 WHERE id=4")
+        .unwrap();
+    ask(&mut s, "config", json!({"estimate":false}));
+    assert_eq!(ask(&mut s, "auxDirectory", a)["items"], json!(["期初"]));
+}
+#[test]
+fn F09_仅按科目提供余额不能按部门推算() {
+    let c = sample();
+    辅助行(&c, "B", "", 100, 500);
+    c.execute_batch("UPDATE entries SET dims='部门:研发' WHERE id=1")
+        .unwrap();
+    let t = 明细(&c, json!([["部门", "研发"]]));
+    assert_eq!(t.ids, vec![(1, None)]);
+    let b = q(
+        &c,
+        json!({"page":"辅助余额","dimFilters":[["部门","研发"]]}),
+    );
+    assert_eq!(&b.rows[0][5..10], ["", "100.00", "0.00", "", ""]);
+}
+#[test]
+fn F11_选区复制和整表保留多维() {
+    let c = sample();
+    辅助行(&c, "J", "客户:乙；项目:A", 40, 0);
+    辅助行(&c, "J", "客户:甲；项目:B", 60, 0);
+    let mut s = session(c);
+    let a = ask(
+        &mut s,
+        "query",
+        json!({"q":{"page":"辅助明细","dimFilters":[["项目","A"],["客户","甲"]]}}),
+    );
+    assert_eq!(a["count"], 1);
+    for mode in ["选区", "整表"] {
+        let args = json!({"epoch":a["epoch"],"rects":[[0,5,0,6]],"mode":mode});
+        assert_eq!(ask(&mut s, "copyStart", args), 1);
+        let line = ask(&mut s, "copyChunk", json!({"epoch":a["epoch"],"index":0}));
+        assert!(line.as_str().unwrap().contains("客户:甲；项目:A"));
+        assert!(!line.as_str().unwrap().contains("乙"));
+    }
+}
+
+#[test]
+fn F11_目录和明细继承条件一致且原文可查() {
+    let c = 拆分("客户:乙", 40);
+    let mut s = session(c);
+    let a = ask(
+        &mut s,
+        "auxDirectory",
+        json!({"q":{"page":"辅助明细","dimFilters":[["项目","P1"]]},"dim":"客户"}),
+    );
+    assert_eq!(a["total"], 2);
+    let c = s.db.as_ref().unwrap();
+    c.execute_batch("UPDATE entries SET dims='客户:甲；未拆分:备注:原样' WHERE id=4")
+        .unwrap();
+    let t = 明细(c, json!([["项目", "P1"], ["@party", "甲"]]));
+    assert_eq!(t.dr, 600000);
+    let page = t.page(c, 0).unwrap();
+    assert_eq!(
+        page["rows"][0]["auxiliary"],
+        "客户:甲；未拆分:备注:原样；项目:P1；部门:研发"
+    );
+    assert!(page["rows"][0]["cells"][5]
+        .as_str()
+        .unwrap()
+        .contains("备注:原样"));
+}
+#[test]
+fn F03_缺失期初不应掩盖明确期末() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲；项目:A", 100, 100);
+    c.execute_batch("UPDATE entries SET opening=NULL WHERE k='H'")
+        .unwrap();
+    let v = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"q":{"crossDim":"项目","dimFilters":[["项目","A"]]}}),
+    );
+    assert_eq!(v["openingComplete"], false);
+    assert_eq!(v["closingComplete"], true);
+    assert_eq!(v["flowComplete"], true);
+    assert_eq!(v["totals"]["closingDr"], "200.00");
+}
+#[test]
+fn F09_跨年每年重取期初() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲", 100, 400);
+    辅助行(&c, "J", "客户:甲", 20, 0);
+    辅助行(&c, "H", "客户:甲", 20, 800);
+    c.execute_batch("UPDATE entries SET p=202701,firstp=202701,cover=202701,rawp='202701',day='2027-01-02' WHERE id>=5").unwrap();
+    let t = 明细(&c, json!([["客户", "甲"]]));
+    assert_eq!(t.ids, [(1, Some(5000000)), (5, Some(8200000))]);
+}
+
+#[test]
+fn F09_单期联查沿用原账前序余额() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲", 100, 500);
+    辅助行(&c, "J", "客户:甲", 60, 0);
+    c.execute_batch("UPDATE entries SET p=202602,rawp='202602',day='2026-02-01' WHERE id=5;INSERT INTO flows SELECT * FROM monthly WHERE p=202602").unwrap();
+    let v = q(
+        &c,
+        json!({"page":"辅助明细","rawPeriod":"202602","dimFilters":[["客户","甲"]]}),
+    );
+    assert_eq!(v.ids, [(5, Some(6600000))]);
+}
+#[test]
+fn F02_缺少分户月份不虚构余额或发生额() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲", 100, 500);
+    let t = q(
+        &c,
+        json!({"page":"辅助余额","from":202602,"to":202602,"dimFilters":[["项目","A"]]}),
+    );
+    assert!(t.rows.is_empty() || t.rows.iter().all(|r| r[6].is_empty() && r[9].is_empty()));
+}
+#[test]
+fn F10_跨年同名分户部分年份无发生额证据() {
+    let c = book();
+    辅助行(&c, "H", "客户:甲", 60, 80);
+    辅助行(&c, "H", "客户:甲", 0, 80);
+    c.execute_batch("UPDATE entries SET p=202512,rawp='202512',firstp=202512,cover=202512,dr=NULL,cr=NULL WHERE id=2").unwrap();
+    let v = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"party":"甲","from":202512,"to":202601}),
+    );
+    assert_eq!(v["totals"]["dr"], "60.00");
+    assert_eq!(v["flowComplete"], false);
+}
+
+#[test]
+fn F11_切至无匹配年度不显示历史推算行() {
+    let c = sample();
+    辅助行(&c, "J", "客户:丙；项目:B", 60, 0);
+    c.execute_batch("UPDATE entries SET p=202701,rawp='202701' WHERE id=4")
+        .unwrap();
+    let t = q(
+        &c,
+        json!({"page":"辅助余额","from":202701,"to":202701,"dimFilters":[["项目","A"]]}),
+    );
+    assert_eq!(t.len(), 0);
+}
+#[test]
+fn F02_辅助余额明示依据缺失() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲", 100, 500);
+    let t = q(&c, json!({"page":"辅助余额","dimFilters":[["项目","A"]]}));
+    assert!(t.note.contains("余额依据"));
+}
+#[test]
+fn F11_切换期间继续提供有效期初() {
+    let c = sample();
+    辅助行(&c, "H", "客户:期初", 0, 100);
+    let a = ask(
+        &mut session(c),
+        "auxDirectory",
+        json!({"q":{"page":"辅助余额","from":202602,"to":202602},"dim":"客户"}),
+    );
+    assert_eq!(a["items"], json!(["期初"]));
+}
+
+#[test]
+fn F04_跨年分项累计已覆盖凭证不能重计() {
+    let c = book();
+    辅助行(&c, "H", "客户:甲；项目:A", 60, 0);
+    辅助行(&c, "H", "客户:甲；项目:B", 40, 0);
+    辅助行(&c, "J", "客户:甲", 100, 0);
+    c.execute_batch("UPDATE entries SET p=202602,rawp='202602',cover=202602 WHERE k='H'")
+        .unwrap();
+    let a = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"party":"甲","from":202512,"to":202602}),
+    );
+    assert_eq!(a["totals"]["dr"], "100.00");
+}
+#[test]
+fn F10_只在末年出现的分户不能虚构首年余额() {
+    let c = sample();
+    辅助行(&c, "H", "客户:甲；项目:A", 100, 80);
+    let a = ask(
+        &mut session(c),
+        "partyCrossSummary",
+        json!({"party":"甲","from":202501,"to":202601}),
+    );
+    assert!(a["totals"]["openingDr"].is_null());
+    assert_eq!(a["openingComplete"], false);
+    assert_eq!(a["totals"]["closingDr"], "180.00");
+}
+
+#[test]
+fn 三波_月度毛利率变动取正式两期来源() {
+    let mut s = session(income());
+    let v = ask(
+        &mut s,
+        "finance",
+        json!({"tabId":"月度","kind":1,"from":202501,"to":202512,"mode":"同比分析"}),
+    );
+    let m = &v["options"]["annual"][1]["months"][0];
+    assert_eq!(m["marginPp"], 10.);
+    assert!(m["nodes"][4].is_number());
+    for (i, periods) in [
+        (0, vec![202501]),
+        (2, vec![202501]),
+        (4, vec![202401, 202501]),
+    ] {
+        let e = ask(
+            &mut s,
+            "explain",
+            json!({"tabId":"月度","ticket":v["ticket"],"index":m["nodes"][i]}),
+        );
+        let mut actual = e["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["from"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        actual.sort();
+        actual.dedup();
+        assert_eq!(actual, periods);
+    }
+}
+#[test]
+fn 三波_历史独立排名与末期名单不可混用() {
+    let v = ask(
+        &mut session(income()),
+        "finance",
+        json!({"kind":7,"from":202501,"to":202501,"rank":"借方发生","rankMode":"per_year"}),
+    );
+    assert_eq!(v["options"]["concentration"][0], json!([0., 0.]));
+    assert_eq!(
+        v["options"]["rankings"][0]["concentration"],
+        json!([1., 1.])
+    );
+}

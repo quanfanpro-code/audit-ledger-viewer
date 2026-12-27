@@ -18,7 +18,17 @@ fn 假表合并() {
 }
 #[test]
 fn 资源与版本() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(version, "1.2.0");
+    for config in [
+        include_str!("../../package.json"),
+        include_str!("../tauri.conf.json"),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(config).unwrap()["version"],
+            version
+        );
+    }
     let c = fresh();
     assert!(scalar(&c, "pragma cache_size") <= -8192);
     let budget = db::resources::budget();
@@ -734,4 +744,72 @@ fn 偏好原值样本() {
     let t = query(&c, &q("序时账")).unwrap();
     assert_eq!((t.len(), t.dr, t.cr), (4, 9500000000, 9500000000));
     println!("偏好样本 {}", file.display());
+}
+
+#[test]
+fn f11_财务联查保留第二专栏() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方,项目\n20260101,1,1002,银行存款,100,,\n20260101,1,6001,主营业务收入,,100,甲")]);
+    c.execute_batch("UPDATE entries SET dims='项目#2:003 丙' WHERE code='6001'")
+        .unwrap();
+    let s = analysis::Suite::build(&mut c, &json!({"from":202601,"to":202601,"kind":1})).unwrap();
+    assert!(s
+        .graph
+        .0
+        .iter()
+        .flat_map(|n| &n.sources)
+        .any(|v| v["dimFilters"] == json!([["项目#2", "003 丙"]])));
+}
+#[test]
+#[ignore = "百万行目录单独计时"]
+fn f12_百万行目录() {
+    let file = path("auditbook");
+    let c = db::open(&file).unwrap();
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<999999)
+ INSERT INTO entries(k,p,rawp,code,name,dims,dr,cr) SELECT 'J',202501+100*(i/500000),cast(202501+100*(i/500000) as text),CASE WHEN i%2=0 THEN '1122' ELSE '1123' END,'应收账款',printf('客户:%05d；项目:P%d；部门:D%d',i%100000,i%100,i%13),10000,0 FROM n").unwrap();
+    assert_eq!(scalar(&c, "SELECT sum(dr) FROM entries"), 10000000000);
+    drop(c);
+    let mut s = crate::workspace::Session::default();
+    s.db = Some(
+        Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
+    );
+    let desk = crate::workspace::Desk::default();
+    let mut ask = |from, code: &str, keyword: &str, offset| {
+        s.act("auxDirectory",json!({"q":{"page":"辅助明细","from":from,"code":code,"exactCode":true},"dim":"客户","keyword":keyword,"offset":offset}),&desk).unwrap()
+    };
+    let v = measure("首次", || ask(0, "", "", 0));
+    assert_eq!(v["total"], 100000);
+    assert_eq!(v["items"].as_array().unwrap().len(), 200);
+    assert_eq!(ask(0, "", "", 200)["items"][0], "00200");
+    measure("连续搜索10次", || {
+        for i in 0..10 {
+            let key = format!("{i}9999");
+            assert_eq!(ask(0, "", &key, 0)["items"], json!([key]));
+        }
+    });
+    assert_eq!(measure("切年", || ask(202601, "", "", 0))["total"], 100000);
+    assert_eq!(
+        measure("切科目", || ask(202601, "1122", "", 0))["total"],
+        50000
+    );
+    measure("并排", || {
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut other = crate::workspace::Session::default();
+                other.db = Some(
+                    Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap(),
+                );
+                other
+                    .act(
+                        "auxDirectory",
+                        json!({"q":{"page":"辅助明细","to":202512,"code":"1123"},"dim":"客户"}),
+                        &desk,
+                    )
+                    .unwrap()
+            });
+            assert_eq!(ask(202601, "1123", "", 0)["items"][0], "00001");
+            assert_eq!(second.join().unwrap()["total"], 50000);
+        })
+    });
 }

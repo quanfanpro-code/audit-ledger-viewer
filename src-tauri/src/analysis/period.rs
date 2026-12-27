@@ -32,7 +32,16 @@ impl Period {
             .map(|p| p.to_string())
             .collect::<Vec<_>>();
         let ok = gaps.is_empty();
-        let mut label = format!("{from}–{to}");
+        let (year, first, last) = (from / 100, from % 100, to % 100);
+        let mut label = if year != to / 100 {
+            format!("{year}年{first}月–{}年{last}月", to / 100)
+        } else if first == 1 && last == 12 {
+            format!("{year}年")
+        } else if first == last {
+            format!("{year}年{first}月")
+        } else {
+            format!("{year}年{first}–{last}月")
+        };
         let mut factor = 1.;
         if !ok {
             label += &format!(
@@ -64,20 +73,36 @@ impl Period {
     }
 }
 pub fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Period>> {
-    let f = a["from"].as_i64().context("选择起始月")?;
-    let t = a["to"].as_i64().context("选择截止月")?;
-    Period::new(f, t, months, false)?;
     let mode = strv(&a["mode"]);
+    let parallel = mode == "分月分季度" && a["same"] == true;
+    let (f, t) = if matches!(mode, "自定义期间" | "多年度比较") {
+        (0, 0)
+    } else {
+        let t = a["to"].as_i64().context("选择截止月")?;
+        let f = if parallel {
+            t
+        } else {
+            a["from"].as_i64().context("选择起始月")?
+        };
+        Period::new(f, t, months, false)?;
+        (f, t)
+    };
+    let cross = matches!(mode, "" | "同比分析") && f / 100 != t / 100;
+    let trend = cross && (f % 100, t % 100) != (1, 12) && f % 100 != t % 100;
     let years = months
         .iter()
         .map(|p| p / 100)
         .filter(|&y| {
-            y >= a["first"].as_i64().unwrap_or(0) && y <= a["last"].as_i64().unwrap_or(9999)
+            if cross {
+                (f / 100..=t / 100).contains(&y)
+            } else {
+                y >= a["first"].as_i64().unwrap_or(0) && y <= a["last"].as_i64().unwrap_or(9999)
+            }
         })
         .collect::<Set<_>>();
-    let step = if a["quarter"] == true { 3 } else { 1 };
+    let step = if !trend && a["quarter"] == true { 3 } else { 1 };
     let mut bounds = vec![];
-    let continuous = mode == "环比分析" || mode == "分月分季度" && a["same"] != true;
+    let continuous = trend || mode == "环比分析" || mode == "分月分季度" && !parallel;
     if mode == "自定义期间" {
         bounds = serde_json::from_value(a["ranges"].clone())?
     } else if continuous {
@@ -101,18 +126,17 @@ pub fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Per
                     let m = (t % 100 - 1) / step * step + 1;
                     (y * 100 + m, y * 100 + m + step - 1)
                 }
-                _ => {
-                    ensure!(f / 100 == t / 100, "跨年请选连续或自定义期间");
-                    (y * 100 + f % 100, y * 100 + t % 100)
-                }
+                _ => (y * 100 + f % 100, y * 100 + t % 100),
             };
             bounds.push((start, end))
         }
     }
     ensure!(!bounds.is_empty(), "期间内没有数据");
+    let annual = a["annual"] == true
+        && (a["batch"] == true || matches!(a["kind"].as_u64(), Some(3 | 5 | 9)));
     let mut out: Vec<Period> = vec![];
     for (f, t) in bounds {
-        let mut p = Period::new(f, t, flows, a["annual"] == true)?;
+        let mut p = Period::new(f, t, flows, annual)?;
         p.prior = if mode == "自定义期间" {
             out.len().checked_sub(1)
         } else if continuous {

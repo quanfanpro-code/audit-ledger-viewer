@@ -291,7 +291,7 @@ fn 任意调整期_已含部分的账表核对与跨年衔接() {
     assert_eq!(income[1], "129.00");
     let suite = analysis::Suite::build(
         &mut c,
-        &json!({"from":202612,"to":202612,"mode":"环比分析","annual":true}),
+        &json!({"from":202612,"to":202612,"mode":"环比分析","annual":true,"kind":3}),
     )
     .unwrap();
     assert!(suite.periods[0].label.contains("含调整期数据"));

@@ -346,7 +346,7 @@ try {
   await p.keyboard.press('Escape')
   assert.equal(await p.locator('dialog[open]').count(), 0)
   await btn('选择期间').click()
-  await btn('全年').click()
+  await p.getByRole('dialog', { name: '选择期间' }).getByRole('button', { name: '2022年', exact: true }).click()
   await cell(0, 6).getByText('1.00', { exact: true }).waitFor()
   await cell(0, 0).click()
   await p.keyboard.press('Control+c')

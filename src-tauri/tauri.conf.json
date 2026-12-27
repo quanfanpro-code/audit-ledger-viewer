@@ -1,6 +1,6 @@
 {
   "productName": "超级小账套",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "identifier": "cn.audit.ledger.viewer",
   "build": {
     "beforeDevCommand": "npm run dev",

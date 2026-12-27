@@ -321,9 +321,9 @@ export async function verify({
       if (cross) {
         await nav('辅助账')
         await ready()
-        await btn('按客商跨科目汇总').click()
-        await label('往来单位').fill('远航机电')
-        await label('往来单位').press('Enter')
+        await btn('跨科目汇总').click()
+        await label('搜索辅助项').fill('远航机电')
+        await label('辅助具体项').selectOption('远航机电')
         await grid
           .locator('[data-field=code][title="11220101"]')
           .first()

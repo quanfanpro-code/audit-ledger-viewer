@@ -33,9 +33,17 @@ export function Chart({
     right = max(true),
     dual = series.some((s) => s.right),
     width = dual ? 850 : 925
+  const positive = series.some((s) => s.values.some((v) => (v ?? 0) > 0))
+  const negative = series.some((s) => s.values.some((v) => (v ?? 0) < 0))
+  const zero = !negative ? 188 : !positive ? 34 : 111
+  const span = positive && negative ? 77 : 154
+  const ticks =
+    positive && negative
+      ? [-1, -0.5, 0, 0.5, 1]
+      : [0, 0.25, 0.5, 0.75, 1].map((v) => (negative ? -v : v))
   const step = width / Math.max(1, labels.length),
     x = (i: number) => 125 + step * (i + 0.5),
-    y = (v: number, s: Series) => 111 - (v / (s.right ? right : left)) * 77
+    y = (v: number, s: Series) => zero - (v / (s.right ? right : left)) * span
   const bars = series.filter((s) => !s.line),
     w = Math.min(48, (step * 0.75) / Math.max(1, bars.length))
   const fmt = (v: number, u: string) =>
@@ -46,8 +54,8 @@ export function Chart({
         viewBox="0 0 1080 222"
         aria-label={series.map((s) => s.name).join('、') || '暂无可用数据'}
       >
-        {[-1, -0.5, 0, 0.5, 1].map((t) => (
-          <g key={t} transform={'translate(0 ' + (111 - t * 77) + ')'}>
+        {ticks.map((t) => (
+          <g key={t} transform={'translate(0 ' + (zero - t * span) + ')'}>
             <line
               x1="125"
               x2={125 + width}
@@ -119,9 +127,9 @@ export function Chart({
                     ) : (
                       <rect
                         x={cx + w * (bars.indexOf(s) - bars.length / 2)}
-                        y={Math.min(111, cy)}
+                        y={Math.min(zero, cy)}
                         width={w * 0.91}
-                        height={Math.max(0.8, Math.abs(111 - cy))}
+                        height={Math.max(0.8, Math.abs(zero - cy))}
                         rx="2"
                       />
                     )}
@@ -247,7 +255,8 @@ export function Dupont({
   function card(n: Node, id: number, x: number, y: number) {
     const leaf = id >= 4,
       w = leaf ? 168 : 226,
-      h = leaf ? 66 : 48
+      h = 66
+    const missing = n.state === '缺依据' && n.reason
     const v =
       n.value == null
         ? n.state === '不适用'
@@ -298,7 +307,12 @@ export function Dupont({
         >
           {v}
         </text>
-        {n.closing != null && (
+        {missing && (
+          <text y="57" fontSize="12" fill="var(--muted)">
+            {n.reason.length > 13 ? n.reason.slice(0, 12) + '…' : n.reason}
+          </text>
+        )}
+        {!missing && n.closing != null && (
           <text y="57" className="num">
             期末 {amount(n.closing, p).text}
           </text>
@@ -308,35 +322,35 @@ export function Dupont({
   }
   return (
     <div className="chart">
-      <svg viewBox="0 0 1152 244" aria-label="杜邦分解" textAnchor="middle">
+      <svg viewBox="0 0 1152 282" aria-label="杜邦分解" textAnchor="middle">
         <path
-          d="M192 86V69H960V86M576 69V86"
+          d="M192 100V87H960V100M576 87V100"
           stroke="var(--muted)"
           fill="none"
         />
         {card(root, 0, 576, 1)}
-        <text x="576" y="64">
+        <text x="576" y="82">
           =
         </text>
         {root.children.map((n, i) => {
           const x = 192 + 384 * i
           return (
             <Fragment key={i}>
-              {card(n, 1 + i, x, 86)}
+              {card(n, 1 + i, x, 100)}
               {!!i && (
-                <text x={x - 192} y="116">
+                <text x={x - 192} y="137">
                   ×
                 </text>
               )}
               <path
-                d={'M' + x + ' 134v18m-96 20v-20h192v20'}
+                d={'M' + x + ' 166v19m-96 20v-20h192v20'}
                 stroke="var(--muted)"
                 fill="none"
               />
               {n.children.map((child, j) =>
-                card(child, 4 + i * 2 + j, x - 96 + j * 192, 172),
+                card(child, 4 + i * 2 + j, x - 96 + j * 192, 205),
               )}
-              <text x={x} y="212">
+              <text x={x} y="245">
                 ÷
               </text>
             </Fragment>

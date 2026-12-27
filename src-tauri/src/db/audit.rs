@@ -349,6 +349,16 @@ fn compare_aux(c: &Connection, p: i64) -> Result<()> {
     Ok(())
 }
 
+// 旧账套已在关联时写入补充项。读取时再核对整组借贷及冲突，原文仍可追溯。
+pub(crate) fn effective(alias: &str) -> String {
+    format!("CASE WHEN {alias}.k='A' AND {alias}.link IS NOT NULL AND {alias}.extra<>''
+ AND EXISTS(SELECT 1 FROM entries j JOIN entries a ON a.link=j.id
+ WHERE j.id={alias}.link AND j.k='J' AND a.k='A'
+ GROUP BY j.id HAVING sum(ifnull(a.dr,0))=ifnull(j.dr,0) AND sum(ifnull(a.cr,0))=ifnull(j.cr,0)
+ AND min(a.rawp=j.rawp AND a.v=j.v AND a.day=j.day AND a.code=j.code AND a.extra NOT LIKE '冲突 %')=1)
+ THEN trim({alias}.dims||'；'||{alias}.extra,'；') ELSE {alias}.dims END")
+}
+
 pub fn link(c: &Connection, periods: &BTreeSet<i64>, upgrading: bool) -> Result<()> {
     for &p in periods {
         c.execute_batch(&format!("UPDATE entries SET extra='' WHERE k='A' AND p={p}; UPDATE entries AS a SET link=(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM entries j WHERE j.k='J' AND j.v=a.v AND j.code=a.code AND j.day=a.day AND (a.ref='' OR j.ref=a.ref)) WHERE a.k='A' AND a.p={p};"))?;

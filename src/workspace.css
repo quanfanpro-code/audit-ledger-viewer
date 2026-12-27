@@ -730,7 +730,26 @@ summary {
   overflow-wrap: anywhere;
   padding: 8px;
 }
+.year-buttons {
+  display: inline-flex;
+  gap: 2px;
+}
+.year-buttons button[aria-pressed='true'],
+.period-range button[aria-pressed='true'] {
+  background: var(--accent);
+  color: white;
+}
+@container (width < 1200px) {
+  .year-buttons button:nth-last-child(n+5) { display: none; }
+}
+@container (width < 900px) {
+  .year-buttons button:nth-last-child(n+4) { display: none; }
+}
+@container (width < 650px) {
+  .year-buttons { display: none; }
+}
 .real .filters {
+  container-type: inline-size;
   height: 36px;
   min-height: 0;
   flex: none;

@@ -25,6 +25,14 @@ def check(app,path):
         truth=json.loads(truth_file.read_text(encoding='utf-8')) if truth_file.exists() else []
         if path.stem=='十类':
             assert len(truth)==14,'缺少软件原始取数'
+            fees=wb.Worksheets('期间费用分析').UsedRange.Value2
+            assert fees[1][2].endswith('内部结构占比') and fees[1][3].endswith('占营业收入')
+            assert fees[2][0]=='管理费用' and fees[2][2]==1 and fees[2][3]==1
+            parties=wb.Worksheets('往来及集中度分析').UsedRange.Value2
+            assert all(not h.endswith('往来余额') for h in parties[1])
+            assert parties[1][1].endswith('余额') and parties[1][4].endswith('借方发生额')
+            assert parties[1][5].endswith('贷方发生额') and parties[1][7].endswith('增减额')
+            same(parties[2][2],.8,'首名余额占比')
         if truth:
             assert [t['title'] for t in truth]==formulas.sheetnames[:-1]
         count=amounts=0

@@ -46,6 +46,7 @@ struct Tab {
 #[derive(Default)]
 pub(crate) struct Session {
     directory: Option<query::VoucherIndex>,
+    aux_cache: Arc<AuxCache>,
     tabs: std::collections::VecDeque<Tab>,
     revision: u64,
     serial: u64,
@@ -115,11 +116,62 @@ impl Session {
         let Some(c) = &self.db else {
             return Ok(Value::Null);
         };
-        let (start, end) = db::balance::bounds(c, &Query::default())?;
+        // 一次读取去重后的原始期间和累计范围，不向前端传逐笔数据。
+        #[derive(Default, serde::Serialize)]
+        struct Year {
+            from: i64,
+            to: i64,
+            cumulative: std::collections::BTreeSet<(i64, i64)>,
+            adjustments: Vec<String>,
+            missing: Vec<i64>,
+        }
+        let mut years = std::collections::BTreeMap::<i64, Year>::new();
+        let mut periods = Vec::<[String; 1]>::new();
+        let mut stmt = c.prepare(&format!(
+            "SELECT p,rawp,p FROM entries WHERE k NOT IN ('B','H')
+            UNION {} ORDER BY p,rawp",
+            db::balance::BALANCE_PERIODS
+        ))?;
+        let mut rs = stmt.query([])?;
+        while let Some(r) = rs.next()? {
+            let (p, raw, first) = (
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            );
+            let end = p.min(p / 100 * 100 + 12);
+            let start = first.min(end);
+            let y = years.entry(p / 100).or_insert_with(|| Year {
+                from: start,
+                to: end,
+                missing: (1..=12).collect(),
+                ..Default::default()
+            });
+            y.from = y.from.min(start);
+            y.to = y.to.max(end);
+            if start < end {
+                y.cumulative.insert((start, end));
+            }
+            if p == end {
+                y.missing.retain(|m| !(start % 100..=end % 100).contains(m));
+            }
+            if periods.last().is_none_or(|x| x[0] != raw) {
+                if p > end {
+                    y.adjustments.push(raw.clone());
+                }
+                periods.push([raw]);
+            }
+        }
+        for y in years.values_mut() {
+            y.missing
+                .retain(|m| (y.from % 100..=y.to % 100).contains(m));
+        }
+        let start = years.values().next().map_or(0, |y| y.from);
+        let end = years.values().next_back().map_or(0, |y| y.to);
         Ok(
             json!({"revision":self.revision,"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,
                 "estimate":db::balance::enabled(c)?, "journalOnly":audit::journal_only(c)?,
-                "periods":audit::sets(c,"SELECT DISTINCT rawp FROM entries ORDER BY p,rawp")?}),
+                "periods":periods,"years":years}),
         )
     }
     fn selection(&self, a: &Value) -> Result<Selection> {
@@ -188,6 +240,7 @@ impl Session {
         let result = self.execute(op, a, job)?;
         if changed {
             self.revision += 1;
+            self.aux_cache = Default::default();
             self.tabs.clear();
             if matches!(op, "commit" | "config") {
                 self.directory = None;
@@ -288,6 +341,7 @@ impl Session {
                     .context("请刷新分析")?
                     .explain(index)
             }
+            "auxDirectory" => self.aux_cache.page(c, &a, self.revision),
             "multiDimAccounts" => db::balance::multi_dim_accounts(c),
             "balanceAuxChildren" => db::balance::aux_children(
                 c,
@@ -296,12 +350,7 @@ impl Session {
                 a["to"].as_i64().unwrap_or(0),
                 a["dimBy"].as_str().unwrap_or(""),
             ),
-            "partyCrossSummary" => db::balance::party_cross_summary(
-                c,
-                a["from"].as_i64().unwrap_or(0),
-                a["to"].as_i64().unwrap_or(0),
-                a["party"].as_str().unwrap_or(""),
-            ),
+            "partyCrossSummary" => db::balance::party_cross_summary(c, &a),
             "voucherCatalog" => query::voucher_catalog(c, &a),
             "reportsMultiYear" => crate::reports::reports_multi_year(c, &a),
             "previewMapping" => crate::reports::preview_mapping_change(c, &a),
@@ -564,6 +613,170 @@ impl Session {
         }
     }
 }
+// 每次换账套或修订都会换一个缓存实例。相同范围的并发搜索只建立一次目录。
+type Directory = std::collections::BTreeMap<String, Vec<String>>;
+type DirectorySlot = Arc<std::sync::OnceLock<Result<Directory, String>>>;
+#[derive(Default)]
+struct AuxCache(Mutex<std::collections::VecDeque<(String, DirectorySlot)>>);
+impl AuxCache {
+    fn page(&self, c: &Connection, a: &Value, revision: u64) -> Result<Value> {
+        let mut q: Query = serde_json::from_value(a["q"].clone())?;
+        if q.page == "跨科目汇总" {
+            q.code.clear();
+            q.exact_code = false;
+        }
+        q.dim_filters.sort();
+        let key = json!([
+            c.path(),
+            revision,
+            q.page,
+            q.from,
+            q.to,
+            q.raw_period,
+            q.adjustments_raw,
+            q.code,
+            q.exact_code,
+            q.dim_filters,
+            q.aux,
+            q.exact_aux
+        ])
+        .to_string();
+        let slot = {
+            let mut cache = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("辅助目录缓存异常"))?;
+            let entry = cache
+                .iter()
+                .position(|x| x.0 == key)
+                .and_then(|i| cache.remove(i))
+                .unwrap_or_else(|| (key, Default::default()));
+            cache.push_front(entry);
+            cache.truncate(6);
+            cache[0].1.clone()
+        };
+        let map = slot
+            .get_or_init(|| Self::scan(c, &q).map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let dim = a["dim"].as_str().unwrap_or("");
+        let keyword = a["keyword"].as_str().unwrap_or("").trim().to_lowercase();
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let fold = keyword.chars().any(char::is_lowercase);
+        let mut total = 0;
+        let mut items = vec![];
+        if let Some(values) = map.get(dim) {
+            for value in values {
+                if !keyword.is_empty()
+                    && !value.contains(&keyword)
+                    && (!fold || !value.to_lowercase().contains(&keyword))
+                {
+                    continue;
+                }
+                if total >= offset && items.len() < 200 {
+                    items.push(value)
+                }
+                total += 1;
+            }
+        }
+        Ok(
+            json!({"dims":map.keys().filter(|k|k.as_str()!="@party").collect::<Vec<_>>(),"items":items,"total":total,"revision":revision}),
+        )
+    }
+    fn scan(c: &Connection, q: &Query) -> Result<Directory> {
+        use db::balance::{aux_flows, dimensions};
+        use std::collections::{BTreeMap, HashSet};
+        let mut terms = vec![];
+        if q.page == "辅助明细" || q.from == 0 || !q.raw_period.is_empty() {
+            terms.push(format!("p>={}", q.from));
+        } else {
+            terms.push(format!(
+                "(p>={} OR (k='H' AND p>={} AND closing IS NOT NULL))",
+                q.from,
+                q.from / 100 * 100 + 1
+            ));
+        }
+        if q.to > 0 {
+            terms.push(format!(
+                "p<={}",
+                q.to + if q.to % 100 == 12 { 87 } else { 0 }
+            ));
+        }
+        if !q.code.is_empty() {
+            let code = query::quote(&q.code);
+            terms.push(if q.exact_code {
+                format!("code={code}")
+            } else {
+                format!("code>={code} AND code<{code}||char(1114111)")
+            });
+        }
+        if !q.raw_period.is_empty() {
+            terms.push(format!("rawp={}", query::quote(&q.raw_period)))
+        }
+        if let Some(keys) = &q.adjustments_raw {
+            terms.push(format!(
+                "(p%100<=12 OR rawp IN ({}))",
+                keys.iter()
+                    .map(|k| query::quote(k))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        let mut kinds = aux_flows(c)?;
+        if q.page != "辅助明细" {
+            kinds = format!("({kinds} OR (k='H' AND cover>=0 AND dims!=''))")
+        }
+        let mut stmt = c.prepare(&format!(
+            "SELECT {} FROM entries WHERE {kinds} AND {}",
+            audit::effective("entries"),
+            terms.join(" AND ")
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut map = BTreeMap::<String, HashSet<String>>::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let ds = row.get_ref(0)?.as_str()?;
+            if !q.matches_dims(ds) || !q.matches_aux(ds) {
+                continue;
+            }
+            for (k, v) in dimensions(ds)
+                .filter_map(|s| s.split_once(':'))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            {
+                for key in [
+                    Some(k),
+                    (q.page == "跨科目汇总" && crate::importer::parse::party_kind(k))
+                        .then_some("@party"),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !map.contains_key(key) {
+                        bytes += key.len() + 128;
+                        map.insert(key.to_owned(), HashSet::new());
+                    }
+                    let set = map.get_mut(key).unwrap();
+                    if !set.contains(v) {
+                        bytes += v.len() + 64;
+                        ensure!(
+                            bytes <= 32 * 1024 * 1024,
+                            "辅助目录超过容量，请缩小期间或选择科目"
+                        );
+                        set.insert(v.into());
+                    }
+                }
+            }
+        }
+        Ok(map
+            .into_iter()
+            .map(|(k, set)| {
+                let mut values = set.into_iter().collect::<Vec<_>>();
+                values.sort_unstable();
+                (k, values)
+            })
+            .collect())
+    }
+}
 fn audit_read(c: &Connection, op: &str, a: &Value, revision: u64) -> Result<Value> {
     ensure!(
         op == "auditOverview" || a["revision"].as_u64() == Some(revision),
@@ -582,7 +795,10 @@ fn audit_read(c: &Connection, op: &str, a: &Value, revision: u64) -> Result<Valu
 pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Value, String> {
     let desk = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if matches!(op.as_str(), "auditOverview" | "auditPage" | "auditMembers") {
+        if matches!(
+            op.as_str(),
+            "auxDirectory" | "auditOverview" | "auditPage" | "auditMembers"
+        ) {
             // 在锁内固定只读快照，查询和组装分页结果时不占用账套会话。
             let read = || -> Result<Value> {
                 let session = desk
@@ -596,7 +812,11 @@ pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Valu
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )?;
                 c.execute_batch("BEGIN;SELECT version FROM schema_version")?;
+                let cache = session.aux_cache.clone();
                 drop(session);
+                if op == "auxDirectory" {
+                    return cache.page(&c, &a, revision);
+                }
                 audit_read(&c, &op, &a, revision)
             };
             return read().map_err(|e| format!("{e:#}"));

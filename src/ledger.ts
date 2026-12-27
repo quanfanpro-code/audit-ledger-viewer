@@ -104,7 +104,7 @@ export async function writeTable(data: string | string[][]) {
           .map((row) => row.map((v) => v.replace(/[\r\n\t]/g, ' ')).join('\t'))
           .join('\r\n')
   const formula = (v: string) =>
-    /^\s*[=+@＝＋－＠-]/.test(v) && !/^-?\d+(\.\d+)?$/.test(v)
+    /^\s*[=+@＝＋－＠-]/.test(v) && !/^-?\d+(\.\d+)?%?$/.test(v)
   const html =
     '<table>' +
     text

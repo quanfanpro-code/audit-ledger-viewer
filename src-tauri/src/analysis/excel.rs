@@ -76,7 +76,38 @@ pub fn render(
         .set_column_width(2, 24)?;
     base.write_row(0, 0, ["来源 / 冻结的原口径", "主分母 / 状态", "基准值"])?;
     let value_col = 2;
-    let partial = matches!(a["exportScope"].as_str(), Some("选区" | "搜索筛选"));
+    let rects: Vec<[usize; 4]> = if a["rects"].is_null() {
+        Vec::new()
+    } else {
+        serde_json::from_value(a["rects"].clone())?
+    };
+    let includes = |i, j| {
+        rects.is_empty()
+            || rects
+                .iter()
+                .any(|&[r, c, end, last]| (r..=end).contains(&i) && (c..=last).contains(&j))
+    };
+    let mut selections = vec![];
+    for t in sheets {
+        let rows = selected(&a["rowsSelected"], t.rows.len())?;
+        let cols = selected(&a["colsSelected"], t.headers.len())?;
+        ensure!(cols.len() < 16384, "超过 Excel 列数限制");
+        ensure!(
+            rects.iter().all(|&[r, c, end, last]| r <= end
+                && c <= last
+                && end < t.rows.len()
+                && last < t.headers.len()),
+            "选区已改变，请刷新"
+        );
+        let partial = rows.len() != t.rows.len()
+            || cols.len() != t.headers.len()
+            || !rects.is_empty() && rows.iter().any(|&i| cols.iter().any(|&j| !includes(i, j)));
+        ensure!(
+            !partial || matches!(a["exportScope"].as_str(), Some("选区" | "搜索筛选")),
+            "局部导出须指定选区或搜索筛选"
+        );
+        selections.push((rows, cols, partial));
+    }
     let mut shared = Map::new();
     let mut line = 1;
     let mut count = 0;
@@ -85,7 +116,7 @@ pub fn render(
         .set_font_color(0xffffff)
         .set_background_color(0x20476b)
         .set_text_wrap();
-    for t in sheets {
+    for (t, (rows, cols, partial)) in sheets.iter().zip(&selections) {
         if !t.base.is_empty() {
             let current = a["structureCategory"] == t.title
                 || (strv(&a["structureCategory"]).is_empty() && t.title == "资产结构");
@@ -100,17 +131,22 @@ pub fn render(
                     } else {
                         "默认口径"
                     },
-                    a["exportScope"].as_str().unwrap_or("整表")
+                    if *partial {
+                        strv(&a["exportScope"])
+                    } else {
+                        "整表"
+                    }
                 ),
             )?;
             base.write_string(line, 1, &t.base)?;
             line += 1;
-            if !partial {
-                for (i, row) in t.rows.iter().enumerate() {
-                    for (j, &id) in row.iter().enumerate() {
+            if !*partial {
+                for (y, &i) in rows.iter().enumerate() {
+                    for (x, &j) in cols.iter().enumerate() {
+                        let id = t.rows[i][j];
                         if id != 0 && (j == 0 || t.columns[j - 1] != t.columns[j]) {
                             shared.entry(id).or_insert_with(|| {
-                                format!("'{}'!{}{}", t.title, col(j as u16 + 1), i + 3)
+                                format!("'{}'!{}{}", t.title, col(x as u16 + 1), y + 3)
                             });
                         }
                     }
@@ -118,16 +154,7 @@ pub fn render(
             }
         }
     }
-    for t in sheets {
-        let rows = selected(&a["rowsSelected"], t.rows.len())?;
-        let cols = selected(&a["colsSelected"], t.headers.len())?;
-        ensure!(cols.len() < 16384, "超过 Excel 列数限制");
-        ensure!(
-            partial
-                || rows.iter().copied().eq(0..t.rows.len())
-                    && cols.iter().copied().eq(0..t.headers.len()),
-            "局部导出须指定选区或搜索筛选"
-        );
+    for (t, (rows, cols, partial)) in sheets.iter().zip(selections) {
         for (part, chunk) in rows
             .chunks(crate::exporter::CAP)
             .chain(rows.is_empty().then_some(&[][..]))
@@ -186,6 +213,9 @@ pub fn render(
             };
             for (y, &i) in chunk.iter().enumerate() {
                 for (x, &j) in cols.iter().enumerate() {
+                    if !includes(i, j) {
+                        continue;
+                    }
                     let id = t.rows[i][j];
                     if id != 0 {
                         refs.entry(id)
@@ -222,6 +252,9 @@ pub fn render(
                     s.write_string(y, 0, &t.names[i])?;
                 }
                 for (x, &j) in cols.iter().enumerate() {
+                    if !includes(i, j) {
+                        continue;
+                    }
                     let id = t.rows[i][j];
                     if id == 0 {
                         continue;
@@ -292,12 +325,15 @@ pub fn render(
                     }
                     s.write_string(y, 0, format!("{group} · 选区小计"))?;
                     for (x, &j) in cols.iter().enumerate() {
-                        if !t.headers[j].ends_with("金额 / 指标") {
+                        if t.roles.get(j) != Some(&"value") {
                             continue;
                         }
                         let letter = col(x as u16 + 1);
                         let mut sum = None;
                         for &(_, i) in &selected {
+                            if !includes(i, j) {
+                                continue;
+                            }
                             let cell = &g.0[t.rows[i][j]];
                             if let Some(v) = cell.value {
                                 sum = Some(sum.unwrap_or(0.) + v);
@@ -308,7 +344,10 @@ pub fn render(
                             let end = selected.last().unwrap().0 + 3;
                             let f = Formula::new(format!("SUM({letter}{begin}:{letter}{end})"))
                                 .set_result(v.to_string());
-                            if selected.iter().any(|&(_, i)| g.0[t.rows[i][j]].unsafe_num) {
+                            if selected
+                                .iter()
+                                .any(|&(_, i)| includes(i, j) && g.0[t.rows[i][j]].unsafe_num)
+                            {
                                 s.write_string(y, x as u16 + 1, v.to_string())?;
                             } else {
                                 s.write_formula_with_format(
@@ -325,14 +364,16 @@ pub fn render(
                 if y > start {
                     s.write_string(y, 0, "选区费用合计")?;
                     for (x, &j) in cols.iter().enumerate() {
-                        if !t.headers[j].ends_with("金额 / 指标") {
+                        if t.roles.get(j) != Some(&"value") {
                             continue;
                         }
                         let values = chunk
                             .iter()
                             .filter(|&&i| {
-                                FEES.iter()
-                                    .any(|k| t.names[i].starts_with(&format!("{k} · ")))
+                                includes(i, j)
+                                    && FEES
+                                        .iter()
+                                        .any(|k| t.names[i].starts_with(&format!("{k} · ")))
                             })
                             .map(|&i| &g.0[t.rows[i][j]])
                             .collect::<Vec<_>>();

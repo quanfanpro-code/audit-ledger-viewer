@@ -395,7 +395,14 @@ fn 十年真实入库逐月季度及缺月() {
             assert_eq!(s.periods.len(), (y - 2015) as usize);
             assert_eq!(s.sheets[0].headers.len(), 1 + 3 * (y as usize - 2016));
             assert_eq!(s.graph.0[s.sheets[0].rows[0][0]].value, Some(945.));
-            assert!(s.sheets[0].headers[0].contains("已年化"))
+            assert!(!s.sheets[0].headers[0].contains("已年化"));
+            let profit = Suite::build(
+                &mut c,
+                &json!({"kind":3,"from":y*100+1,"to":y*100+9,"annual":true}),
+            )
+            .unwrap();
+            assert!(profit.sheets[0].headers[0].contains("已年化"));
+            assert_eq!(profit.periods[0].factor, 12. / 9.);
         }
     }
     for quarter in [true, false] {
@@ -490,7 +497,12 @@ fn 防重_客户汇总与项目明细不叠加() {
         let s = Suite::build(&mut c, &a).unwrap();
         let t = &s.sheets[0];
         assert_eq!(s.graph.0[t.rows[0][0]].value, Some(100.));
-        assert_eq!(s.graph.0[t.rows[0][5]].value, Some(100.));
+        let balance = t
+            .headers
+            .iter()
+            .position(|h| h.ends_with("往来余额"))
+            .unwrap();
+        assert_eq!(s.graph.0[t.rows[0][balance]].value, Some(100.));
         let m =
             crate::monthly::read(&c, &json!({"from":202601,"to":202601,"aux":"客户:甲"})).unwrap();
         assert_eq!(m.as_array().unwrap().len(), 1);
@@ -879,4 +891,263 @@ fn 映射核对_备抵别名和多项混合不能误转() {
     assert_eq!(items["8803"]["item"], "信用减值损失");
     assert_eq!(items["8804"]["item"], "其他应收款");
     assert_eq!(r["detail"], json!([]));
+}
+
+fn 费用选区(args: serde_json::Value) -> Vec<Vec<String>> {
+    let s = Suite::build(
+        &mut sample(),
+        &json!({"kind":2,"from":202501,"to":202501,"first":2024}),
+    )
+    .unwrap();
+    let p = path("xlsx");
+    fs::write(
+        &p,
+        excel::render(&s.graph, &s.sheets, &args, |_| Ok(())).unwrap(),
+    )
+    .unwrap();
+    read(&p).unwrap().remove(0).rows
+}
+
+#[test]
+fn 首波_全选不冻结费用公式() {
+    let rows = 费用选区(json!({"exportScope":"选区"}));
+    assert!(!rows[0][0].contains("局部导出"));
+    assert!(!rows.iter().any(|r| r[0].contains("选区小计")));
+}
+#[test]
+fn 首波_多块导出不含交叉值和虚假小计() {
+    let rows = 费用选区(
+        json!({"exportScope":"选区","rowsSelected":[1,2],"colsSelected":[0,3],
+        "rects":[[1,0,1,0],[2,3,2,3]]}),
+    );
+    assert_eq!(rows[2][2], "");
+    assert_eq!(rows[3][1], "");
+    assert_eq!(rows[2][1], "200000");
+    assert_eq!(rows[3][2], "800000");
+    assert_eq!(
+        rows.last().unwrap()[1..],
+        [rows[2][1].clone(), rows[3][2].clone()]
+    );
+}
+
+#[test]
+fn 首波_费用列用途独立于显示名称() {
+    let mut s = Suite::build(
+        &mut sample(),
+        &json!({"kind":2,"from":202501,"to":202501,"first":2024}),
+    )
+    .unwrap();
+    let v = s.data();
+    assert_eq!(v["roles"][0], "value");
+    assert_eq!(v["roles"][4], "delta");
+    assert_eq!(v["roles"][5], "rate");
+    assert!(!v["headers"].to_string().contains("Δ÷"));
+    s.sheets[0].headers[0] = "改名后".into();
+    let p = path("xlsx");
+    fs::write(
+        &p,
+        excel::render(
+            &s.graph,
+            &s.sheets,
+            &json!({"exportScope":"选区","rowsSelected":[1]}),
+            |_| Ok(()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let data = read(&p).unwrap();
+    assert_eq!(data[0].rows.last().unwrap()[1], "200000");
+}
+
+#[test]
+fn 首波_三表补齐基础节点() {
+    let mut c = sample();
+    for (kind, names) in [
+        (3, ["净利润", "营业收入", "平均总资产"]),
+        (4, ["流动资产合计", "流动负债合计", "存货"]),
+        (5, ["平均应收账款", "平均存货", "平均应付账款"]),
+    ] {
+        let s = Suite::build(&mut c, &json!({"kind":kind,"from":202501,"to":202501})).unwrap();
+        let t = &s.sheets[0];
+        for name in names {
+            let i = t.names.iter().position(|k| k == name).expect(name);
+            assert_eq!(s.graph.0[t.rows[i][0]].name, name);
+        }
+        assert!(s.data()["baseStart"]
+            .as_u64()
+            .is_some_and(|i| i > 0 && i < t.names.len() as u64));
+    }
+}
+
+#[test]
+fn 首波_趋势分类与有效期统计() {
+    let mut c = sample();
+    for (ranges, show) in [
+        (json!([[202401, 202401], [202501, 202501]]), false),
+        (
+            json!([[202301, 202301], [202401, 202402], [202501, 202501]]),
+            false,
+        ),
+        (
+            json!([[202301, 202301], [202401, 202401], [202501, 202501]]),
+            true,
+        ),
+    ] {
+        let s = Suite::build(
+            &mut c,
+            &json!({"kind":8,"mode":"自定义期间","ranges":ranges}),
+        )
+        .unwrap();
+        let t = &s.sheets[0];
+        for h in ["期间排名", "同期均值", "最大值", "最小值"] {
+            assert_eq!(t.headers.iter().any(|x| x.ends_with(h)), show);
+        }
+        let v = s.data();
+        for (key, group) in [
+            ("存货", "资产"),
+            ("负债合计", "负债"),
+            ("权益合计", "权益"),
+            ("营业收入", "损益"),
+        ] {
+            let i = t.names.iter().position(|x| x == key).unwrap();
+            assert_eq!(v["categories"][i], group);
+        }
+        assert!(t.rows.iter().all(|r| r.len() == t.headers.len()));
+    }
+}
+#[test]
+fn 首波_杜邦保留后台勾稽且不重复展示() {
+    let s = Suite::build(&mut sample(), &json!({"kind":9,"from":202501,"to":202501})).unwrap();
+    assert!(s.graph.0.iter().any(|n| n.name == "杜邦乘积"));
+    assert!(!s.sheets[0].names.iter().any(|n| n == "杜邦乘积"));
+    assert!(!s.options["notices"].to_string().contains("勾稽一致"));
+}
+
+#[test]
+fn 首波_图表联查公式包含两期来源() {
+    let mut c = sample();
+    for (kind, key, role, op) in [
+        (6, "营业收入", "rate", "rate"),
+        (2, "业务招待费", "delta", "sub"),
+    ] {
+        let s = Suite::build(
+            &mut c,
+            &json!({"kind":kind,"from":202501,"to":202501,"first":2024}),
+        )
+        .unwrap();
+        let t = &s.sheets[0];
+        let row = &t.rows[t.names.iter().position(|n| n.contains(key)).unwrap()];
+        let col = t.roles.iter().position(|&r| r == role).unwrap();
+        let id = row[col];
+        assert_eq!(s.graph.0[id].op, op);
+        assert_eq!(
+            s.graph.0[id].deps,
+            [row[t.columns.iter().position(|&p| p == 1).unwrap()], row[0]]
+        );
+        let detail = s.explain(id).unwrap();
+        assert!(detail["forms"][0].as_str().unwrap().contains('='));
+        let sources = detail["sources"].to_string();
+        assert!(
+            sources.contains("202401") && sources.contains("202501"),
+            "{sources}"
+        );
+    }
+}
+
+#[test]
+fn 首波_单分母两期表头保留百分点单位() {
+    let s = Suite::build(
+        &mut sample(),
+        &json!({"kind":0,"from":202501,"to":202501,"first":2024}),
+    )
+    .unwrap();
+    let t = &s.sheets[0];
+    assert_eq!(
+        t.headers[t.roles.iter().position(|&r| r == "pp").unwrap()],
+        "变动(百分点)"
+    );
+}
+
+#[test]
+fn f11_原始组合辅助余额导出回读() {
+    use calamine::{Reader, Xlsx};
+    let mut c = fresh();
+    save(&mut c,vec![sheet("辅助余额","期间,科目编码,科目名称,客户,项目,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,应收账款,甲,东,0,60,0,60\n202601,1122,应收账款,甲,西,0,40,0,40\n202601,1122,应收账款,乙,东,0,50,0,50")]);
+    let query_args = serde_json::from_value(
+        json!({"page":"辅助余额","dimFilters":[["客户","甲"],["项目","东"]]}),
+    )
+    .unwrap();
+    let rows = query(&c, &query_args).unwrap();
+    let sel = crate::exporter::Selection::new(&c, std::sync::Arc::new(rows), &[], "整表").unwrap();
+    let mut file = Xlsx::new(std::io::Cursor::new(
+        sel.render(&c, false, |_| Ok(())).unwrap(),
+    ))
+    .unwrap();
+    let data = file.worksheet_range_at(0).unwrap().unwrap();
+    let v = data
+        .cells()
+        .map(|(_, _, v)| v.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        v.iter()
+            .any(|x| x.contains("客户:甲") && x.contains("项目:东")),
+        "{v:?}"
+    );
+    assert!(!v
+        .iter()
+        .any(|x| x.contains("项目:西") || x.contains("客户:乙")));
+}
+
+#[test]
+fn 三波_往来四口径两种排名只列一次并保留变动() {
+    let mut c = sample();
+    for (rank, duplicate) in [
+        ("余额", "往来余额"),
+        ("借方发生", "借方发生额"),
+        ("贷方发生", "贷方发生额"),
+        ("销售收入", "无重复"),
+    ] {
+        let s = Suite::build(&mut c,&json!({"kind":7,"from":202501,"to":202501,"first":2024,"rank":rank,"rankMode":"per_year"})).unwrap();
+        let t = &s.sheets[0];
+        let n = if rank == "销售收入" { 6 } else { 5 };
+        assert_eq!(t.headers.len(), n * 2 + 2);
+        assert!(t.headers[0].ends_with(rank));
+        assert!(!t.headers.iter().any(|h| h.ends_with(duplicate)));
+        assert_eq!(&t.roles[n + 1..n + 3], &["delta", "rate"]);
+        for r in s.options["rankings"].as_array().unwrap() {
+            assert_eq!(r["headers"].as_array().unwrap().len(), n + 2);
+            for row in r["rows"].as_array().unwrap() {
+                assert_eq!(row.as_array().unwrap().len(), n + 2);
+            }
+        }
+        if rank == "余额" {
+            assert_eq!(s.options["concentration"][0], json!([1., 1.]));
+            assert_eq!(s.options["rankings"][1]["concentration"], json!([1., 1.]));
+            assert_eq!(s.options["rankings"][1]["rows"][0][n][1], 0.);
+        }
+    }
+}
+#[test]
+fn 三波_多专栏分别联查且未归属成本不算毛利() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方,项目,项目,产品\n20250101,1,1002,银行存款,100,,,,\n20250101,1,6001,主营业务收入,,100,P1,P10,001\n20250102,2,6401,主营业务成本,60,,,,001\n20250102,2,1002,银行存款,,60,,,")]);
+    let s = Suite::build(&mut c, &json!({"kind":1,"from":202501,"to":202501})).unwrap();
+    let t = &s.sheets[0];
+    for (group, want, filters) in [
+        ("项目", None, json!([["项目", "P1"], ["项目#2", "P10"]])),
+        ("产品", Some(40.), json!([["产品", "001"]])),
+    ] {
+        let i = t
+            .names
+            .iter()
+            .position(|n| n.starts_with(group) && n.ends_with("·收入"))
+            .unwrap();
+        assert_eq!(
+            s.explain(t.rows[i][0]).unwrap()["sources"][0]["dimFilters"],
+            filters
+        );
+        assert_eq!(s.graph.0[t.rows[i + 2][0]].value, want);
+        assert_eq!(t.categories[i], group);
+    }
+    assert_eq!(s.graph.0[t.rows[0][0]].value, Some(100.));
 }

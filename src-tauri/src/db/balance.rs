@@ -80,6 +80,7 @@ struct Point {
     t: i64,
     b: bool,
     has_flow: bool,
+    assigned: bool,
     j: bool,
     dr: i64,
     cr: i64,
@@ -101,11 +102,29 @@ type Accounts = BTreeMap<(String, String), Account>;
 fn month(p: i64) -> i64 {
     p.min(p / 100 * 100 + 12)
 }
+// 同一原表行可同时写入本月与累计数，导入选定的主口径先写入。
+// 按来源与期间取首行，避免附带累计列扩大本月表查询范围。
+pub(crate) const BALANCE_PERIODS: &str = "SELECT p,rawp,
+    CASE WHEN firstp BETWEEN p/100*100+1 AND p THEN firstp ELSE p END AS start
+    FROM entries WHERE id IN (SELECT min(id) FROM entries WHERE k IN ('B','H') GROUP BY k,src,p,rawp)";
 pub fn bounds(c: &Connection, q: &Query) -> Result<(i64, i64)> {
     if q.from != 0 && q.to != 0 {
         return Ok((q.from, q.to));
     }
-    let (a,b)=c.query_row("SELECT min(p),max(p) FROM (SELECT p FROM flows UNION ALL SELECT p FROM entries WHERE k IN ('B','H','A'))",[],|r|Ok((r.get::<_,Option<i64>>(0)?.unwrap_or(0),r.get::<_,Option<i64>>(1)?.unwrap_or(0))))?;
+    let (a, b) = c.query_row(
+        &format!(
+            "SELECT min(start),max(p) FROM (
+        SELECT p AS start,p FROM flows UNION ALL SELECT p,p FROM entries WHERE k='A'
+        UNION ALL SELECT start,p FROM ({BALANCE_PERIODS}))"
+        ),
+        [],
+        |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            ))
+        },
+    )?;
     Ok((
         if q.from == 0 { month(a) } else { q.from },
         if q.to == 0 { month(b) } else { q.to },
@@ -467,7 +486,7 @@ fn roll(
 
 // 已逐行关联的分录由独立辅助明细替代。其余行按同凭证、同日、同科目核对。
 // 两边借贷分别相等时取独立辅助明细，覆盖不全时保留主账已有的辅助，未关联原行仍在体检中。
-pub(super) fn aux_flows(c: &Connection) -> Result<String> {
+pub(crate) fn aux_flows(c: &Connection) -> Result<String> {
     let main = "k='J' AND dims!='' AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.link=entries.id)";
     if !c.query_row(
         "SELECT EXISTS(SELECT 1 FROM entries WHERE k='A' AND link IS NULL)",
@@ -507,20 +526,89 @@ pub(crate) fn aux_subtotal(table: &str) -> String {
 
 // 按余额表实际列出的维度核对分录。保留完整标签和值，不用名称模糊匹配。
 // 例如客户余额只有一条，序时账中同一客户的多个项目应汇入这一条。
-fn dimensions(dims: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn dimensions(dims: &str) -> impl Iterator<Item = &str> {
     dims.split('；')
         .filter(|s| !s.is_empty() && !s.starts_with("未拆分:") && !s.starts_with("原文未拆分:"))
 }
 
 #[derive(Default)]
-struct AuxIndex(BTreeMap<(i64, String, String), BTreeSet<String>>);
+pub(super) struct AuxIndex(BTreeMap<(i64, String, String), BTreeSet<String>>);
 impl AuxIndex {
-    fn insert(&mut self, year: i64, code: &str, dims: &str) {
+    pub(super) fn insert(&mut self, year: i64, code: &str, dims: &str) {
         for first in dimensions(dims) {
             self.0
                 .entry((year, code.into(), first.into()))
                 .or_default()
                 .insert(dims.into());
+        }
+    }
+
+    // 非空维度也可能是上层小计。只在同一来源、期间、覆盖范围及各金额均一致时剔除。
+    fn remove_subtotals(&mut self, accounts: &mut Accounts) {
+        let mut skip = Vec::new();
+        for ((code, ds), a) in accounts.iter() {
+            let size = dimensions(ds).count();
+            if size == 0 {
+                continue;
+            }
+            for (period, x) in &a.points {
+                if x.cover < 0 || (x.open.is_none() && x.close.is_none() && !x.has_flow) {
+                    continue;
+                }
+                let year = period.0 / 100;
+                let Some(group) = dimensions(ds)
+                    .filter_map(|k| self.0.get(&(year, code.clone(), k.to_owned())))
+                    .min_by_key(|s| s.len())
+                else {
+                    continue;
+                };
+                let mut sums = [Some(0i128); 4];
+                let mut count = 0;
+                for child in group {
+                    if child == ds
+                        || dimensions(child).count() != size + 1
+                        || !dimensions(ds).all(|p| dimensions(child).any(|s| s == p))
+                    {
+                        continue;
+                    }
+                    let Some(y) = accounts[&(code.clone(), child.clone())].points.get(period)
+                    else {
+                        continue;
+                    };
+                    if y.src != x.src
+                        || y.first != x.first
+                        || y.cover != x.cover
+                        || y.included != x.included
+                        || y.has_flow != x.has_flow
+                    {
+                        continue;
+                    }
+                    for (sum, n) in sums.iter_mut().zip([y.open, Some(y.d), Some(y.t), y.close]) {
+                        *sum = sum.zip(n).map(|(s, n)| s + i128::from(n));
+                    }
+                    count += 1;
+                }
+                if count > 0
+                    && sums == [x.open, Some(x.d), Some(x.t), x.close].map(|v| v.map(i128::from))
+                {
+                    skip.push(((code.clone(), ds.clone()), period.clone()));
+                }
+            }
+        }
+        if skip.is_empty() {
+            return;
+        }
+        for (key, p) in skip {
+            accounts.get_mut(&key).unwrap().points.remove(&p);
+        }
+        accounts.retain(|_, a| !a.points.is_empty());
+        self.0.clear();
+        for ((code, ds), a) in accounts.iter() {
+            for ((p, _), x) in &a.points {
+                if x.cover >= 0 {
+                    self.insert(p / 100, code, ds)
+                }
+            }
         }
     }
 
@@ -545,7 +633,7 @@ impl AuxIndex {
             };
             let mut totals = BTreeMap::<(i64, i64), (i128, i128)>::new();
             for child in group {
-                if !dimensions(dims).all(|v| child.split('；').any(|s| s == v)) {
+                if child == dims || !dimensions(dims).all(|v| child.split('；').any(|s| s == v)) {
                     continue;
                 }
                 for ((p, _), x) in &accounts[&(code.into(), child.clone())].points {
@@ -568,7 +656,13 @@ impl AuxIndex {
                 }
                 if total == sum && sum != (0, 0) {
                     // 累计表无法提供单月发生额。此时保留凭证发生额，余额仍只取分项。
-                    let hide_flow = lo == hi || (lo, hi) == range || hi < range.0 || lo > range.1;
+                    let included_across_years =
+                        range.0 / 100 != range.1 / 100 && lo >= range.0 && hi <= range.1;
+                    let hide_flow = lo == hi
+                        || (lo, hi) == range
+                        || included_across_years
+                        || hi < range.0
+                        || lo > range.1;
                     for (k, _) in group {
                         *skip.entry(k.clone()).or_default() |= hide_flow;
                     }
@@ -578,7 +672,7 @@ impl AuxIndex {
         skip
     }
 
-    fn resolve(&self, year: i64, code: &str, dims: &str) -> Option<&str> {
+    pub(super) fn resolve(&self, year: i64, code: &str, dims: &str) -> Option<&str> {
         let mut found = None;
         for part in dimensions(dims) {
             let Some(group) = self.0.get(&(year, code.into(), part.into())) else {
@@ -636,18 +730,24 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
             quote(&q.code)
         ));
     }
-    let selected = |ds: &str| {
-        if q.exact_aux && !q.aux.is_empty() {
-            ds == q.aux
-                || ds
-                    .split('；')
-                    .any(|x| x == q.aux || x.split_once(':').is_some_and(|(_, v)| v == q.aux))
-        } else if q.page == "月间" {
-            q.aux.split([',', '，']).any(|s| ds.contains(s))
-        } else {
-            q.aux.split_whitespace().all(|s| ds.contains(s))
+    if aux {
+        if !q.raw_period.is_empty() {
+            cond.push_str(&format!(" AND rawp={}", quote(&q.raw_period)))
         }
-    };
+        if let Some(keys) = &q.adjustments_raw {
+            cond.push_str(&format!(
+                " AND (p%100<=12 OR rawp IN ({}))",
+                keys.iter().map(|k| quote(k)).collect::<Vec<_>>().join(",")
+            ))
+        }
+    }
+    let selected = |ds: &str| q.matches_aux(ds) && (!aux || q.matches_dims(ds));
+    let mut anchored = BTreeSet::new();
+    if aux && estimate && !q.dim_filters.is_empty() {
+        for row in super::audit::sets(c,&format!("SELECT DISTINCT code,p/100 FROM entries WHERE k='B' AND {cond} AND cover>=0 AND coalesce(opening,closing) IS NOT NULL"))? {
+            anchored.insert((row[0].clone(),row[1].parse::<i64>()?));
+        }
+    }
     let mut index = AuxIndex::default();
     let skip = if aux {
         format!(" AND NOT {}", aux_subtotal("entries"))
@@ -659,7 +759,8 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
     while let Some(r) = rows.next()? {
         let key: (String, String) = (r.get(0)?, r.get(1)?);
         let p: i64 = r.get(2)?;
-        if aux && selected(&key.1) {
+        if aux && r.get::<_, i64>(9)? >= 0 {
+            anchored.insert((key.0.clone(), p / 100));
             index.insert(p / 100, &key.0, &key.1);
         }
         let rawp: String = r.get(15)?;
@@ -690,7 +791,11 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         x.unit = r.get(13)?;
         x.price = r.get(14)?;
     }
+    if aux {
+        index.remove_subtotals(&mut accounts);
+    }
     let sql = if aux {
+        let dim = super::audit::effective("entries");
         format!("SELECT code,{dim},p,name,sum(dr),sum(cr),min(src),min(line),sum(CAST(qty AS REAL)),min(unit),max(unit),rawp FROM entries WHERE {types} AND {cond} GROUP BY code,{dim},rawp")
     } else {
         format!(
@@ -708,7 +813,18 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
                 .is_some_and(|a| a.points.iter().any(|((m, _), x)| x.b && m / 100 == p / 100))
         {
             if let Some(parent) = index.resolve(p / 100, &key.0, &key.1) {
-                key.1 = parent.to_owned();
+                if selected(parent) || !selected(&key.1) {
+                    key.1 = parent.to_owned();
+                } else if q.page == "辅助展开" {
+                    let a = accounts
+                        .get_mut(&(key.0.clone(), parent.to_owned()))
+                        .unwrap();
+                    for ((m, _), x) in &mut a.points {
+                        if x.first <= p && p <= *m {
+                            x.assigned = true;
+                        }
+                    }
+                }
             }
         }
         let period = (p, r.get::<_, String>(11)?);
@@ -737,10 +853,19 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         }
         x.j = true;
     }
+    if q.page == "辅助展开" {
+        // 已逐笔分到目标维度的部分只在分项列示，未挂部分仍按凭证单列。
+        for a in accounts.values_mut() {
+            for x in a.points.values_mut().filter(|x| x.assigned) {
+                x.has_flow = false;
+                x.j = true;
+            }
+        }
+    }
     if aux && !index.0.is_empty() {
         let mut covered = Vec::new();
         for ((code, dims), a) in &accounts {
-            if a.points.values().any(|x| x.b) {
+            if !a.points.values().any(|x| x.j && !x.b) {
                 continue;
             }
             let keys = index.covered(&accounts, code, dims, a, (from, to));
@@ -750,8 +875,8 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         }
         for (key, keys) in covered {
             if let Some(a) = accounts.get_mut(&key) {
-                a.points.retain(|p, _| keys.get(p) != Some(&true));
-                a.flow_only = keys.values().any(|hide| !hide);
+                a.points.retain(|p, x| x.b || keys.get(p) != Some(&true));
+                a.flow_only = !a.points.values().any(|x| x.b) && keys.values().any(|hide| !hide);
             }
         }
         accounts.retain(|_, a| !a.points.is_empty());
@@ -915,10 +1040,32 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
             || !visible
             || estimate && !code.starts_with(&q.code)
             || !(code.contains(&q.search) || full.contains(&q.search))
-            || !selected(ds)
+            || !selected(ds) && q.page != "辅助展开"
         {
             continue;
         }
+        // 分户以覆盖年度内的有效原表为准。较粗分户、其他对象及科目期初均不能分给新增标签。
+        if aux
+            && !q.dim_filters.is_empty()
+            && !a.points.iter().any(|((p, _), x)| {
+                month(*p) <= to
+                    && (month(*p) >= from
+                        || x.b && x.cover >= 0 && *p / 100 == from / 100 && x.close.is_some())
+            })
+        {
+            continue;
+        }
+        let unsupported = |year: i64| {
+            aux && !q.dim_filters.is_empty()
+                && (anchored.contains(&(code.clone(), year))
+                    || !a.points.keys().any(|(p, _)| p / 100 == year))
+                && !a.points.iter().any(|((p, _), x)| {
+                    p / 100 == year
+                        && x.b
+                        && x.cover >= 0
+                        && (x.open.is_some() || x.close.is_some())
+                })
+        };
         let (mut open, mut close, mut label) = if a.flow_only {
             (None, None, String::from("余额见辅助分项，发生额按凭证列示"))
         } else {
@@ -950,6 +1097,27 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
                 }
             }
         }
+        if unsupported(from / 100)
+            || aux
+                && !q.dim_filters.is_empty()
+                && a.points
+                    .values()
+                    .any(|x| x.b && x.first == from && x.open.is_none() && x.cover >= 0)
+        {
+            open = None;
+        }
+        if unsupported(to / 100)
+            || aux
+                && !q.dim_filters.is_empty()
+                && a.points
+                    .get(&normal(to))
+                    .is_some_and(|x| x.b && x.close.is_none() && x.cover >= 0)
+        {
+            close = None;
+        }
+        if aux && (open.is_none() || close.is_none()) {
+            label.push_str(" · 原账缺少对应分户余额依据");
+        }
         let adjusted = end > to
             && periods
                 .range(normal(to + 1)..normal(end + 1))
@@ -960,18 +1128,47 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
         }
         let (mut dr, mut cr) = (0i64, 0i64);
         let mut available = estimate
+            && (!aux || q.dim_filters.is_empty())
             && !a
                 .points
                 .iter()
                 .any(|((p, _), x)| x.b && x.first <= to && month(*p) >= from);
         let mut qty = 0.;
         let mut units = BTreeSet::new();
+        // 跨年查询可直接采用完全落入范围的各年累计表，已覆盖月份不能再加凭证。
+        let mut cumulative = BTreeMap::new();
+        if aux && from / 100 != to / 100 {
+            for ((p, _), x) in &a.points {
+                if x.has_flow
+                    && x.first >= from
+                    && x.first < *p
+                    && x.first / 100 == p / 100
+                    && *p <= to
+                    && p % 100 <= 12
+                    && x.cover > 0
+                {
+                    cumulative.insert(p / 100, (*p, x));
+                }
+            }
+        }
         let mut price = String::new();
         let (mut src, mut line) = (0, 0);
         for ((p, key), x) in &a.points {
             let p = *p;
             if month(p) < from || month(p) > to {
                 continue;
+            }
+            if let Some(&(last, b)) = cumulative.get(&(p / 100)) {
+                if p >= b.first && (p <= last || p % 100 > 12 && b.covers(p, key)) {
+                    if p == last {
+                        dr = dr.checked_add(b.d).context("科目汇总金额超限")?;
+                        cr = cr.checked_add(b.t).context("科目汇总金额超限")?;
+                        available = true;
+                        src = b.src;
+                        line = b.line;
+                    }
+                    continue;
+                }
             }
             if p % 100 > 12
                 && a.points.get(&normal(p / 100 * 100 + 12)).is_some_and(|b| {
@@ -1051,6 +1248,43 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
                 .is_some_and(|x| x.b && x.cover <= 0 && !x.j)
         {
             available = false;
+        }
+        if aux && !q.dim_filters.is_empty() {
+            if !available
+                && open.is_none()
+                && close.is_none()
+                && !a
+                    .points
+                    .iter()
+                    .any(|((p, _), _)| month(*p) >= from && month(*p) <= to)
+            {
+                continue;
+            }
+            // 只加有依据的发生额。跨期缺口不把其他期间的已知数抹掉。
+            let mut covered = BTreeSet::new();
+            for ((p, _), x) in &a.points {
+                if x.j {
+                    covered.insert(month(*p));
+                }
+                if x.has_flow
+                    && x.cover >= 0
+                    && x.first >= from
+                    && *p <= to
+                    && x.first / 100 == p / 100
+                    && (x.first == *p
+                        || (x.first == from && *p == to)
+                        || cumulative
+                            .get(&(p / 100))
+                            .is_some_and(|(last, _)| last == p))
+                {
+                    covered.extend(x.first..=month(*p));
+                }
+            }
+            let expected = (to / 100 - from / 100) * 12 + to % 100 - from % 100 + 1;
+            if !available || from > to || (covered.range(from..=to).count() as i64) < expected {
+                label.push_str(" · 发生额资料不全");
+                table.incomplete_flows.insert((code.clone(), ds.clone()));
+            }
         }
         // 余额只取决于时点。不能因单查当月看不到以前的红冲，就把其他客户全部挂起。
         // 只跳过有分户原表时的纯发生额行；原表缺值、科目差额仍由重分类核对。
@@ -1154,11 +1388,17 @@ fn totals(rows: &[Vec<String>]) -> Result<Value> {
         json!({"openingDr":a,"openingCr":b,"dr":d,"cr":h,"closingDr":e,"closingCr":f,"complete":complete,"balanced":complete.then_some(balanced),"parentChildDiff":diffs,"balanceReason":reason}),
     )
 }
-fn catalog(c: &Connection) -> Result<BTreeMap<String, Value>> {
+fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
     let mut map = BTreeMap::<String, (String, BTreeSet<String>)>::new();
     let mut unknown = BTreeSet::new();
-    let mut st =
-        c.prepare("SELECT DISTINCT code,name,dims,main='待核' FROM entries WHERE dims!=''")?;
+    let mut st = c.prepare(&format!(
+        "SELECT DISTINCT code,name,dims,main='待核' FROM entries WHERE dims!='' {}",
+        if code.is_empty() {
+            String::new()
+        } else {
+            format!("AND code={}", quote(code))
+        }
+    ))?;
     let mut rs = st.query([])?;
     while let Some(r) = rs.next()? {
         let code: String = r.get(0)?;
@@ -1206,7 +1446,7 @@ fn catalog(c: &Connection) -> Result<BTreeMap<String, Value>> {
 }
 pub fn multi_dim_accounts(c: &Connection) -> Result<Value> {
     Ok(Value::Array(
-        catalog(c)?
+        catalog(c, "")?
             .into_values()
             .filter(|v| {
                 v["dims"].as_array().unwrap().len() > 1 || v["status"] == "待核" || v["rule"] != ""
@@ -1218,6 +1458,12 @@ pub fn multi_dim_accounts(c: &Connection) -> Result<Value> {
 pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     if q.page == "辅助余额" {
         let mut t = build(c, q, true)?;
+        if t.rows.iter().any(|r| r[5].is_empty() || r[9].is_empty()) {
+            t.note = "部分分户缺少原账余额依据，对应余额留空".into();
+        }
+        if !t.incomplete_flows.is_empty() {
+            t.note.push_str(" 发生额资料不全，仅列已知数");
+        }
         for r in &mut t.rows {
             t.row_ids.push(json!([r[0], r[3]]).to_string());
             r[3] = super::query::clean_dims_display(&r[3]);
@@ -1233,7 +1479,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     };
     let mut t = build(c, &all, false)?;
     let full = totals(&t.rows)?;
-    let catalog = catalog(c)?;
+    let catalog = catalog(c, "")?;
     let mut parents = Vec::<String>::new();
     let mut visible = BTreeSet::new();
     let mut names = Vec::new();
@@ -1373,7 +1619,7 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
         level: usize::MAX,
         ..Default::default()
     };
-    let cat = catalog(c)?.remove(code).unwrap_or(json!({"dims":[]}));
+    let cat = catalog(c, code)?.remove(code).unwrap_or(json!({"dims":[]}));
     let key = if !dim_by.is_empty() {
         dim_by
     } else {
@@ -1388,10 +1634,15 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
             .unwrap_or("原始组合")
     };
     let parent = build(c, &q, false)?.rows;
+    let mut detail = q.clone();
+    if key != "原始组合" {
+        detail.page = "辅助展开".into();
+        detail.dim_filters.push((key.to_owned(), String::new()));
+    }
     let mut groups = BTreeMap::<String, Amounts>::new();
     let mut unassigned = Amounts::default();
     let mut missing = false;
-    for r in build(c, &q, true)?.rows {
+    for r in build(c, &detail, true)?.rows {
         let x = Amounts::read(&r)?;
         if let Some(obj) = dim_value(&r[3], key) {
             missing |= x.0[0].is_none() || x.0[3].is_none();
@@ -1408,17 +1659,7 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
         .transpose()?
         .unwrap_or(Amounts([None; 4]));
     let mut rows = vec![];
-    // 余额只列客户、凭证更细时，按原去重范围重新取项目发生额。
-    let ledger=super::audit::sets(c,&format!("SELECT DISTINCT dims FROM entries h WHERE k='H' AND code={} AND p BETWEEN {} AND {end} AND NOT {}",quote(code),lo/100*100,aux_subtotal("entries")))?;
-    if !ledger.is_empty() && !ledger.iter().any(|r| dim_value(&r[0], key).is_some()) {
-        groups.clear();
-        missing = true;
-        unassigned = Amounts([None, Some(0), Some(0), None]);
-        for r in super::audit::sets(c,&format!("SELECT dims,sum(dr),sum(cr) FROM entries WHERE {} AND code={} AND p BETWEEN {lo} AND {end} GROUP BY dims",aux_flows(c)?,quote(code)))?{
-            let x=Amounts([None,Some(r[1].parse().unwrap_or(0)),Some(r[2].parse().unwrap_or(0)),None]);
-            if let Some(obj)=dim_value(&r[0],key){groups.entry(obj.into()).or_default().add(x,false)?;}else{unassigned.add(x,false)?;}
-        }
-    }
+    let empty_account:bool=c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM entries h WHERE k='H' AND code=? AND p BETWEEN ? AND ? AND dims='' AND NOT {})",aux_subtotal("entries")),rusqlite::params![code,lo/100*100,end],|r|r.get(0))?;
     for (name, x) in groups {
         diff.add(x, true)?;
         rows.push(x.data(&name));
@@ -1429,7 +1670,7 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
         AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.link=j.id)
         AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.v=j.v AND a.k='A' AND a.code=j.code AND a.link IS NULL)",
         rusqlite::params![code,lo,end],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    if !ledger.iter().any(|r| r[0].is_empty()) {
+    if !empty_account {
         let net = dr.checked_sub(cr).context("未指定金额超限")?;
         unassigned.add(Amounts([Some(0), Some(dr), Some(cr), Some(net)]), false)?;
     }
@@ -1449,41 +1690,139 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
         json!({"rows":rows,"dimBy":key,"unassigned":unspecified,"diff":diff.data("待核差额"),"missingBalanceReason":if missing{"无余额依据"}else{""},"dims":cat["dims"]}),
     )
 }
-pub fn party_cross_summary(c: &Connection, from: i64, to: i64, party: &str) -> Result<Value> {
-    anyhow::ensure!(!party.is_empty(), "请选择客商");
-    let mut rows = vec![];
-    let (mut dr, mut cr) = (0i64, 0i64);
-    let mut complete = true;
-    for r in build(
-        c,
-        &Query {
-            from,
-            to,
-            level: usize::MAX,
-            ..Default::default()
-        },
-        true,
-    )?
-    .rows
-    {
-        if crate::importer::parse::primary(&r[0], &r[1], &r[3], "", dimensions(&r[3]).count()).1
-            != party
+
+#[derive(Default)]
+struct CrossAmounts {
+    sums: [Option<i64>; 6],
+    missing: [bool; 3],
+}
+impl CrossAmounts {
+    fn add(&mut self, Amounts([open, dr, cr, close]): Amounts) -> Result<()> {
+        for (i, known) in [
+            open.is_some(),
+            dr.is_some() && cr.is_some(),
+            close.is_some(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.missing[i] |= !known;
+        }
+        let debit = |n: i64| n.max(0);
+        let credit = |n: i64| n.min(0);
+        for (i, v) in [
+            open.map(debit),
+            open.map(credit),
+            dr,
+            cr,
+            close.map(debit),
+            close.map(credit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(n) = v {
+                let sum = self.sums[i].unwrap_or(0);
+                self.sums[i] = Some(
+                    if i == 1 || i == 5 {
+                        sum.checked_sub(n)
+                    } else {
+                        sum.checked_add(n)
+                    }
+                    .context("跨科目金额超限")?,
+                );
+            }
+        }
+        Ok(())
+    }
+    fn data(&self) -> Value {
+        let [od, oc, d, c, ed, ec] = self.sums.map(|v| v.map(money));
+        let [o, f, e] = self.missing;
+        json!({"openingDr":od,"openingCr":oc,"dr":d,"cr":c,"closingDr":ed,"closingCr":ec,"openingComplete":!o,"flowComplete":!f,"closingComplete":!e})
+    }
+}
+pub fn party_cross_summary(c: &Connection, a: &Value) -> Result<Value> {
+    let mut q: Query = serde_json::from_value(a.get("q").unwrap_or(a).clone())?;
+    q.page = "跨科目汇总".into();
+    q.code.clear();
+    q.exact_code = false;
+    q.level = usize::MAX;
+    let key = if q.cross_dim.is_empty() {
+        "@party"
+    } else {
+        q.cross_dim.as_str()
+    };
+    let party = a["party"].as_str().unwrap_or_default();
+    if !q.dim_filters.iter().any(|(k, _)| k == key) {
+        q.dim_filters.push((key.to_owned(), party.to_owned()));
+    }
+    let label = q
+        .dim_filters
+        .iter()
+        .map(|(k, v)| {
+            let name = if k == "@party" { "客商" } else { k };
+            if v.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}:{v}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    anyhow::ensure!(
+        q.from == 0 || q.to == 0 || q.from <= q.to,
+        "起始月份不能晚于截止月份"
+    );
+    let table = build(c, &q, true)?;
+    let codes = table
+        .rows
+        .iter()
+        .map(|r| r[0].as_str())
+        .collect::<BTreeSet<_>>();
+    let mut groups = BTreeMap::<&str, (&str, CrossAmounts)>::new();
+    let mut total = CrossAmounts::default();
+    for r in &table.rows {
+        let code = r[0].as_str();
+        if codes
+            .range(code..)
+            .nth(1)
+            .is_some_and(|child| child.starts_with(code))
         {
             continue;
         }
-        let x = Amounts::read(&r)?;
-        if let Some(n) = x.0[3] {
-            dr = dr.checked_add(n.max(0)).context("借方超限")?;
-            cr = cr.checked_sub(n.min(0)).context("贷方超限")?;
-        } else {
-            complete = false;
+        let amounts = Amounts::read(r)?;
+        let group = &mut groups
+            .entry(code)
+            .or_insert_with(|| (&r[1], Default::default()))
+            .1;
+        group.add(amounts)?;
+        if table
+            .incomplete_flows
+            .contains(&(r[0].clone(), r[3].clone()))
+        {
+            group.missing[1] = true;
+            total.missing[1] = true;
         }
-        let mut v = x.data(&r[1]);
-        v["code"] = json!(r[0]);
-        v["dims"] = json!(r[3]);
-        rows.push(v);
+        total.add(amounts)?;
     }
-    Ok(
-        json!({"rows":rows,"totalDr":money(dr),"totalCr":money(cr),"net":money(dr-cr),"complete":complete}),
-    )
+    let rows = groups
+        .into_iter()
+        .map(|(code, (name, x))| {
+            let mut row = x.data();
+            row["name"] = json!(name);
+            row["code"] = json!(code);
+            row["dims"] = json!(label);
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut v = total.data();
+    v["totals"] = v.clone();
+    v["rows"] = json!(rows);
+    v["totalDr"] = v["closingDr"].clone();
+    v["totalCr"] = v["closingCr"].clone();
+    v["net"] = json!(total.sums[4]
+        .zip(total.sums[5])
+        .map(|(dr, cr)| money(dr - cr)));
+    v["complete"] = json!(!total.missing[0] && !total.missing[2]);
+    Ok(v)
 }

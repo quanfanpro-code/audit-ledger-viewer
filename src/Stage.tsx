@@ -96,6 +96,7 @@ type Drill = {
   code?: string
   aux?: string
   exactAux?: boolean
+  dimFilters?: [string, string][]
   from?: number
   to?: number
   side?: string

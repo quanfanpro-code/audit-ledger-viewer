@@ -240,3 +240,106 @@ fn 七版_跨制度不可比与主分母不逐期回退() {
     assert_eq!(g.0[r[10]].value, Some(0.1));
     assert_eq!(g.0[r[11]].state, State::缺依据);
 }
+
+#[test]
+fn 首波_预警方向和有符号原值() {
+    let hit = |dir: &str, op: &str, current: f64, prior: Option<f64>| {
+        let a = json!({"alerts":true,"rules":[{"on":true,"groups":[{"items":[
+            {"key":"变动率","dir":dir,"op":op,"value":20}
+        ]}]}]});
+        !rules::alerts(&a, Some(current), prior, None).is_empty()
+    };
+    let prev = Some(1_000_000.);
+    assert!(hit("下降", ">", 700_000., prev));
+    assert!(!hit("下降", ">", 800_000., prev));
+    assert!(hit("下降", "≥", 800_000., prev));
+    assert!(!hit("上升", ">", 700_000., prev));
+    assert!(hit("上升", ">", 1_300_000., prev));
+    assert!(hit("原值", "<", 700_000., prev));
+    assert!(!hit("下降", ">", -1., Some(0.)));
+    assert!(!hit("下降", ">", -1., None));
+}
+
+#[test]
+fn 首波_跨年覆盖隐藏年度且区分同比环比() {
+    let ms = (2023..=2026)
+        .flat_map(|y| (1..=12).map(move |m| y * 100 + m))
+        .collect();
+    for (f, t, n, end) in [
+        (202501, 202612, 2, 202512),
+        (202403, 202603, 3, 202403),
+        (202503, 202606, 16, 202503),
+        (202507, 202606, 12, 202507),
+    ] {
+        let a = json!({"mode":"同比分析","from":f,"to":t,"first":2026,"last":2026,"quarter":true});
+        let ps = periods(&a, &ms, &ms).unwrap();
+        assert_eq!(
+            (ps.len(), ps[0].from, ps[0].to, ps[n - 1].to),
+            (n, f, end, t)
+        );
+        assert_eq!(ps[n - 1].prior, Some(n - 2));
+    }
+}
+#[test]
+fn 首波_只校验当前期间() {
+    let ms = Set::from([202501, 202601]);
+    for mode in ["自定义期间", "多年度比较", "分月分季度"] {
+        let a =
+            json!({"mode":mode,"from":202610,"to":202601,"same":true,"ranges":[[202501,202501]]});
+        assert_eq!(periods(&a, &ms, &ms).unwrap()[0].from, 202501);
+    }
+    assert!(periods(
+        &json!({"mode":"自定义期间","ranges":[[202502,202501]]}),
+        &ms,
+        &ms
+    )
+    .is_err());
+}
+#[test]
+fn 首波_年化限制和日常表头() {
+    let ms = (202501..=202512).collect();
+    for kind in [1, 2, 4, 6, 7, 8, 0, 3, 5, 9] {
+        let a = json!({"kind":kind,"from":202501,"to":202506,"annual":true});
+        let p = &periods(&a, &ms, &ms).unwrap()[0];
+        assert_eq!(p.factor, if matches!(kind, 3 | 5 | 9) { 2. } else { 1. });
+        assert!(p.label.starts_with("2025年1–6月"));
+    }
+    assert_eq!(
+        Period::new(202501, 202512, &ms, true).unwrap().label,
+        "2025年"
+    );
+    assert_eq!(
+        Period::new(202503, 202503, &ms, false).unwrap().label,
+        "2025年3月"
+    );
+}
+
+#[test]
+fn 首波_复合增长率按年度间隔只列一次() {
+    let mut g = Graph::default();
+    g.input("空", "");
+    let mut fs = vec![];
+    let mut ps = vec![];
+    for (p, x) in [(202201, "100"), (202301, "110"), (202501, "133.1")] {
+        let mut f = Frame::default();
+        f.ids.insert("营业收入".into(), g.input("营业收入", x));
+        fs.push(f);
+        ps.push(Period::new(p, p, &Set::from([p]), false).unwrap());
+        let t = sheets::project(&mut g, &fs, &ps, 6, &json!({})).unwrap();
+        assert_eq!(
+            t.headers
+                .iter()
+                .filter(|s| s.contains("复合增长率"))
+                .count(),
+            usize::from(ps.len() == 3)
+        );
+        assert_eq!(t.headers.len(), t.rows[0].len());
+        if ps.len() == 3 {
+            let id = *t.rows[0].last().unwrap();
+            assert!((g.0[id].value.unwrap() - 0.1).abs() < 1e-9);
+        }
+    }
+    ps[1].ok = false;
+    let t = sheets::project(&mut g, &fs, &ps, 6, &json!({})).unwrap();
+    assert!(!t.headers.iter().any(|h| h.contains("复合增长率")));
+}

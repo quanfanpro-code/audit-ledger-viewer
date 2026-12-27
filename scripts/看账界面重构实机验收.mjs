@@ -680,11 +680,36 @@ finally:app.Quit()`,
             await btn('展开 2026 年').click()
             assert.equal(await page.locator('[data-month]').count(), 12)
             assert.match(await page.innerText(), /毛利率变动（百分点）/)
+            const january = page
+              .locator('tr[data-month="202601"] td.num')
+              .first()
+            await january.dblclick()
+            await page.locator('.trace').filter({ hasText: '202601' }).waitFor()
+            assert.equal(await page.locator('[data-month]').count(), 12)
+            await btn('关闭取数').click()
             await shots('收入成本展月')
           }
           if (title === '往来及集中度分析') {
+            await page
+              .locator('.concentration')
+              .filter({ hasText: /CR5.*CR10/ })
+              .waitFor()
             await label('排名口径').selectOption('per_year')
             await page.locator('.ranking').waitFor()
+            assert.deepEqual(
+              await page.locator('.ranking th').allTextContents(),
+              [
+                '各年独立排名',
+                '往来对象',
+                '余额',
+                '占比',
+                '累计占比',
+                '借方发生额',
+                '贷方发生额',
+                '增减额',
+                '变动率',
+              ],
+            )
             if (!real) {
               await btn('复制值').click()
               await p.waitForFunction(async () =>
@@ -694,7 +719,7 @@ finally:app.Quit()`,
               )
               await exportAndCheck(
                 '各年独立排名',
-                "assert s['B2'].value=='往来对象' and s['C3'].data_type=='n' and s['D3'].data_type=='n'",
+                "assert s['B2'].value=='往来对象' and s['C3'].data_type=='n' and s['D3'].data_type=='n' and s.max_column==9 and s['I2'].value=='变动率'",
               )
             }
             await shots('独立排名')
@@ -968,9 +993,9 @@ finally:app.Quit()`,
       if (!real) {
         await nav('辅助账')
         await ready()
-        await btn('按客商跨科目汇总').click()
-        await label('往来单位').fill('远航机电')
-        await label('往来单位').press('Enter')
+        await btn('跨科目汇总').click()
+        await label('搜索辅助项').fill('远航机电')
+        await label('辅助具体项').selectOption('远航机电')
         await grid.getByRole('columnheader', { name: '期末借方余额' }).waitFor()
         await ready()
         for (const code of ['11220101', '2202', '1221'])
@@ -990,7 +1015,8 @@ finally:app.Quit()`,
         console.log('现场 1、2、3、4、6 通过')
         await nav('财务分析')
         await nav('期间费用分析')
-        await btn('查看增量最大项目的月份').click()
+        await btn('查看增加最多项目的月份').click()
+        await btn('返回原比较').waitFor()
         await btn('联查 202608').click()
         assert.equal(
           await page.locator('.chart [data-series="0"] rect').count(),

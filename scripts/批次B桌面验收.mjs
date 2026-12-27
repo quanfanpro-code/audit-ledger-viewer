@@ -203,33 +203,30 @@ try {
   console.log('Y06 R08 通过')
   await nav('财务分析')
   await nav('期间费用分析')
-  await page.locator('summary').filter({ hasText: '选择分母' }).click()
-  for (const k of ['营业收入', '资产合计'])
-    await page.getByLabel(k, { exact: true }).check()
+  await page.locator('summary').filter({ hasText: '高级分母' }).click()
+  await page.getByLabel('资产合计', { exact: true }).check()
   const row = page.locator('tbody tr').filter({ hasText: '管理费用' }).first()
   await row.waitFor()
   await page.locator('th').filter({ hasText: '占资产总额' }).first().waitFor()
   const cells = await row.locator('td').allTextContents()
-  assert.doesNotMatch(cells[1] + cells[3], /\d/)
-  assert.equal(cells[2], '4.00%')
-  assert.equal(
-    cells[2],
-    cells[
-      await page
-        .locator('thead tr')
-        .last()
-        .locator('th')
-        .evaluateAll((xs) =>
-          xs
-            .map((x) => x.textContent.trim())
-            .findLastIndex((x) => x.endsWith('占营业收入')),
-        )
-    ],
-  )
+  const headers = await page
+    .locator('thead tr')
+    .last()
+    .locator('th')
+    .allTextContents()
+  const index = (suffix) => {
+    const j = headers.findLastIndex((h) => h.endsWith(suffix))
+    assert.ok(j > 0, suffix)
+    return j
+  }
+  assert.doesNotMatch(cells[index('增减额')] + cells[index('变动率')], /\d/)
+  assert.equal(cells[index('占营业收入')], '4.00%')
+  assert.equal(cells[index('内部结构占比')], '100.00%')
+  assert.doesNotMatch(headers.join(' '), /贡献占比|费用增减额/)
   console.log('Y08 Y09 通过')
   await nav('收入成本分析')
   await page.getByLabel('比较方式').selectOption({ label: '多年度比较' })
-  const annual = page.locator('tr.summary').last()
+  const annual = page.locator('table').first().locator('tr.summary').last()
   await annual.waitFor()
   assert.equal(await annual.locator('td').last().textContent(), '—')
   console.log('Y10 通过')

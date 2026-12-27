@@ -439,9 +439,9 @@ try {
     await clean()
     await shots('辅助明细')
     if (!real) {
-      await btn('按客商跨科目汇总').click()
-      await label('往来单位').fill('远航机电')
-      await label('往来单位').press('Enter')
+      await btn('跨科目汇总').click()
+      await label('搜索辅助项').fill('远航机电')
+      await label('辅助具体项').selectOption('远航机电')
       await grid.getByRole('columnheader', { name: '期末借方余额' }).waitFor()
       assert.equal(
         await grid.locator('.totals [data-field=closingDr]').innerText(),

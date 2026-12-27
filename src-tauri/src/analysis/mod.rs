@@ -51,6 +51,7 @@ pub struct Frame {
     pub business: Set<String>,
     incomplete_dims: Set<String>,
     pub plain: bool,
+    pub dupont_mismatch: bool,
     pub parties: Map<String, [Id; 4]>,
     pub labels: Map<String, String>,
 }
@@ -191,14 +192,10 @@ impl Frame {
         let id = self.id("杜邦乘积");
         g.0[id].percent = true;
         if let Some((a, b)) = g.0[id].value.zip(g.0[self.id("净资产收益率")].value) {
-            self.info.insert(
-                if (a - b).abs() < 1e-10 * a.abs().max(1.) {
-                    "杜邦勾稽一致"
-                } else {
-                    "杜邦勾稽差异，请复核"
-                }
-                .into(),
-            );
+            self.dupont_mismatch = (a - b).abs() >= 1e-10 * a.abs().max(1.);
+            if self.dupont_mismatch {
+                self.info.insert("杜邦勾稽差异，请复核".into());
+            }
         } else {
             self.info
                 .insert("杜邦因子缺数或分母为零，跳过乘积核对".into());
@@ -370,6 +367,7 @@ fn frame(
                     } else {
                         n
                     };
+                    let n = format!("科目：{n}");
                     f.business.insert(n.clone());
                     format!(
                         "{n}·{}",
@@ -400,7 +398,7 @@ fn frame(
                     from,
                     if to % 100 == 12 { to + 87 } else { to }
                 ])?;
-                let mut groups = Map::<String, i128>::new();
+                let mut groups = Map::<(String, Vec<(String, String)>), i128>::new();
                 let mut current = None;
                 let mut split = vec![];
                 let mut flush =
@@ -418,7 +416,7 @@ fn frame(
                                     .filter_map(|x| x.split_once(':'))
                                     .filter(|(k, v)| k.contains(dim) && !v.is_empty())
                                     .collect::<Vec<_>>();
-                                if let [(k, v)] = values.as_slice() {
+                                let name = if let [(k, v)] = values.as_slice() {
                                     Some(if *k == dim {
                                         format!("{dim}：{v}")
                                     } else {
@@ -435,7 +433,14 @@ fn frame(
                                             .collect::<Vec<_>>()
                                             .join("；")
                                     ))
-                                }
+                                }?;
+                                Some((
+                                    name,
+                                    values
+                                        .into_iter()
+                                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                                        .collect::<Vec<_>>(),
+                                ))
                             };
                             if let Some(key) = label(dims) {
                                 *groups.entry(key).or_default() += *net as i128 - *removed as i128;
@@ -472,7 +477,7 @@ fn frame(
                     }
                 }
                 flush(&current, &mut split);
-                for (key, n) in groups {
+                for ((key, filters), n) in groups {
                     let prefix = key.split_once('：').unwrap().0;
                     *allocations
                         .entry((prefix.to_owned(), item.to_owned()))
@@ -488,7 +493,7 @@ fn frame(
                     );
                     let amount = money((n * sign as i128).try_into()?);
                     let id = g.input(&label, &amount);
-                    g.0[id].sources.push(json!({"code":code,"item":item,"from":from,"to":to,"aux":key.replace('：',":"),"amount":amount,"why":"按辅助维度细分，已扣除确认结转"}));
+                    g.0[id].sources.push(json!({"code":code,"item":item,"from":from,"to":to,"dimFilters":filters,"aux":filters.iter().map(|(k,v)|format!("{k}:{v}")).collect::<Vec<_>>().join("；"),"amount":amount,"why":"按辅助维度细分，已扣除确认结转"}));
                     f.business.insert(key);
                     local.entry(label).or_default().push(id)
                 }

@@ -2,10 +2,10 @@ import { Chart, Dupont, Ranking, type Node } from './components/Charts'
 import { Money, exportSheet } from './components/报表归属'
 import { percent, amount, twoDecimals as f } from './format'
 import { useDisplay } from './偏好'
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { call } from './Import'
-import { writeTable } from './ledger'
+import { bounds, type Rect, writeTable } from './ledger'
 import type { Props } from './Stage'
 
 export const types =
@@ -31,12 +31,18 @@ type Source = {
   amount: string
   why: string
   aux?: string
+  dimFilters?: [string, string][]
   src: string
   line: string
 }
 type Data = {
   ticket: number
   columns: number[]
+  roles: (
+    'value' | 'delta' | 'rate' | 'ratio' | 'pp' | 'rank' | 'stat' | 'cagr'
+  )[]
+  baseStart: number | null
+  categories: string[]
   ratioCols: number[]
   changeCols: (number | null)[]
   detailRows: number[]
@@ -45,15 +51,24 @@ type Data = {
   rows: Cell[][]
   hits: Record<string, string>
   note: string
-  periods: { label: string; from: number; to: number; prior: number | null }[]
+  periods: {
+    ok: boolean
+    label: string
+    from: number
+    to: number
+    prior: number | null
+  }[]
   options: {
+    dupontWarnings?: string[]
     dupont?: Node[]
     annual?: Metric[]
     rankings?: Rank[]
+    concentration?: (number | null)[][]
     expenseBases: string[]
     structure?: {
       category: string
       base: string
+      value?: number | null
       categories: Record<string, string[]>
       basis: string
     }
@@ -92,15 +107,29 @@ const fmt = (cell: Cell, copy = false) => {
       : String(+v.toPrecision(15))
   return p ? percent(v) : f(v)
 }
+// 勾行与点列取交集，相邻的行列合成一块，避免全选生成逐格坐标。
+function spans(list: number[], size: number) {
+  const parts: [number, number][] = []
+  if (!list.length) return [[0, size - 1]] as [number, number][]
+  for (const n of [...list].sort((a, b) => a - b)) {
+    const prev = parts.at(-1)
+    if (prev && prev[1] + 1 === n) prev[1] = n
+    else parts.push([n, n])
+  }
+  return parts
+}
 const choices = (
   list: string[],
   value: string,
   fn: (v: string) => void,
   label?: string,
+  titles?: Record<string, string>,
 ) => (
   <select aria-label={label} value={value} onChange={(e) => fn(e.target.value)}>
     {list.map((k) => (
-      <option key={k}>{k}</option>
+      <option key={k} value={k}>
+        {titles?.[k] ?? k}
+      </option>
     ))}
   </select>
 )
@@ -233,10 +262,13 @@ type Metric = {
   margin: number | null
   marginPp: number | null
   adjustments?: number[]
+  nodes?: number[]
   months?: Metric[]
   coverage?: { ok: boolean; label: string }
 }
 type Rank = {
+  headers: string[]
+  concentration: (number | null)[]
   period: Data['periods'][number]
   names: string[]
   rows: [number, number | null][][]
@@ -252,31 +284,25 @@ const natural = (name: string) =>
 function values(d: Data, i: number) {
   return d.periods.map((_, p) => d.rows[i]?.[d.columns.indexOf(p)]?.[1] ?? null)
 }
+function chartUnit(d: Data, i: number) {
+  return d.periods.some((_, j) => d.rows[i]?.[d.columns.indexOf(j)]?.[2])
+    ? '%'
+    : natural(d.names[i]) || '元'
+}
+const feeParent = (name: string) => name.split(' · ')[0]
+const feeGroup = (name: string) =>
+  name !== '期间费用合计' && name !== '营业收入' && !name.includes(' · ')
 function increments(d: Data) {
   const delta = d.changeCols.at(-1)
-  const revenue = d.ratioCols.at(-1)
-  const change = (i: number) =>
-    delta == null ? null : (d.rows[i]?.[delta]?.[1] ?? null)
-  const total = change(d.names.findIndex((n) => n.startsWith('期间费用合计')))
-  return d.names
-    .map((label, i) => ({
-      i,
-      label,
-      v: change(i),
-      rate: revenue == null ? undefined : d.rows[i][revenue],
-    }))
-    .map((x) => ({ ...x, share: total && x.v != null ? x.v / total : null }))
+  return d.names.map((label, i) => ({
+    i,
+    label,
+    v: delta == null ? null : d.rows[i][delta][1],
+  }))
 }
-const rankHeaders = [
-  '各年独立排名',
-  '往来对象',
-  '金额',
-  '占比',
-  '累计占比',
-  '借方发生',
-  '贷方发生',
-  '余额',
-]
+const overview = ['营业收入', '营业成本', '毛利', '毛利率']
+const rankPercent = (name: string) =>
+  ['占比', '累计占比', '变动率'].includes(name)
 function StructureChart({
   d,
   ids,
@@ -372,26 +398,31 @@ function Plot({
   kind,
   period,
   row,
+  ids,
   pick,
   rank,
   limit,
   metrics,
   monthPick,
+  deltaPlot,
   explain,
 }: {
   d: Data
   kind: number
   period: number
   row: number
+  ids: number[]
   pick: (i: number, j: number) => void
   rank?: Rank
   limit: number
-  monthPick: (month: number, row: number) => void
+  deltaPlot: boolean
+  monthPick: (month: Metric, row: number) => void
   metrics: Metric[]
   explain: (id: number, title: string) => void
 }) {
   const latest = d.columns.indexOf(period)
-  if (kind === 9)
+  if (!ids.length) return null
+  if (kind === 9 && ids.length === d.names.length)
     return (
       <Dupont
         key={period}
@@ -402,7 +433,15 @@ function Plot({
         }}
       />
     )
-  if (kind === 1)
+  if (kind === 1 && ids.some((i) => overview.includes(d.names[i]))) {
+    const series = (['revenue', 'cost', 'gross', 'margin'] as const)
+      .map((key, i) => ({
+        name: overview[i],
+        values: metrics.map((m) => m[key]),
+        line: i === 3,
+        right: i === 3,
+      }))
+      .filter((s) => ids.includes(d.names.indexOf(s.name)))
     return (
       <Chart
         labels={metrics.map(
@@ -412,42 +451,63 @@ function Plot({
               ? String(m.period)
               : Math.floor(m.period / 100) + '年'),
         )}
-        series={(['revenue', 'cost', 'gross', 'margin'] as const).map(
-          (k, i) => ({
-            name: ['营业收入', '营业成本', '毛利', '毛利率'][i],
-            values: metrics.map((x) => x[k]),
-            line: i === 3,
-            right: i === 3,
-          }),
-        )}
+        series={series}
         open={(i, j) => {
           const m = metrics[i]
-          const row = d.names.indexOf(
-            ['营业收入', '营业成本', '毛利', '毛利率'][j],
-          )
-          if (m.index == null && m.period % 100) return monthPick(m.period, row)
-          const period =
-            m.index ??
-            d.periods.findIndex(
-              (p) => Math.floor(p.from / 100) === m.period / 100,
-            )
-          pick(row, d.columns.indexOf(period))
+          const row = d.names.indexOf(series[j].name)
+          if (m.index == null)
+            return monthPick(m, overview.indexOf(series[j].name))
+          pick(row, d.columns.indexOf(m.index))
         }}
       />
     )
+  }
+  if (kind === 2 && !deltaPlot) {
+    const total = d.names.indexOf('期间费用合计')
+    const parents = ids.filter((i) => feeGroup(d.names[i]))
+    const bars = parents.length ? parents : ids.filter((i) => i !== total)
+    const series = bars.map((i) => ({ name: d.names[i], values: values(d, i) }))
+    const rate = ids.includes(total) && d.ratioCols.length === d.periods.length
+    return (
+      <Chart
+        labels={d.periods.map((p) => String(p.to))}
+        series={
+          rate
+            ? [
+                ...series,
+                {
+                  name: '综合费用率',
+                  right: true,
+                  line: true,
+                  values: d.ratioCols.map((j) => d.rows[total][j][1]),
+                },
+              ]
+            : series
+        }
+        open={(p, j) =>
+          j === bars.length
+            ? pick(total, d.ratioCols[p])
+            : pick(bars[j], d.columns.indexOf(p))
+        }
+      />
+    )
+  }
   if (kind === 7 || kind === 2) {
     const fee = kind === 2,
       single = fee && d.periods.length === 1
     const list = fee
       ? increments(d)
+          .filter((x) => ids.includes(x.i))
           .map((x) => (single ? { ...x, v: values(d, x.i)[0] } : x))
           .filter((x) => !/^期间费用合计|^营业收入/.test(x.label))
           .sort((a, b) => Math.abs(b.v ?? 0) - Math.abs(a.v ?? 0))
-      : (rank?.names ?? d.names).map((label, i) => ({
-          label,
-          i,
-          v: rank ? rank.rows[i][0][1] : d.rows[i][latest]?.[1],
-        }))
+      : (rank?.names ?? d.names)
+          .map((label, i) => ({
+            label,
+            i,
+            v: rank ? rank.rows[i][0][1] : d.rows[i][latest]?.[1],
+          }))
+          .filter((x) => ids.includes(x.i))
     const items = list
       .filter(
         (x) =>
@@ -465,47 +525,42 @@ function Plot({
           single
             ? '本期费用 · 元（仅一期，无法计算增量）'
             : fee
-              ? '费用增量贡献 · 元'
+              ? '费用变动额 · 元'
               : '往来集中度 · 元'
         }
         rows={items}
         open={(i) => {
           const x = items[i]
           if (rank) explain(rank.rows[x.i][0][0], x.label)
-          else pick(x.i, latest)
+          else pick(x.i, fee && !single ? (d.changeCols.at(-1) ?? -1) : latest)
         }}
       />
     )
   }
-  const index = values(d, row).some((v) => v != null)
-    ? row
-    : Math.max(
-        0,
-        d.rows.findIndex((_, i) => values(d, i).some((v) => v != null)),
-      )
+  const index = row
   const v = values(d, index),
-    name = d.names[index] ?? '指标'
-  const isPct =
-    d.rows[index]?.some((c) => c[2]) &&
-    d.periods.some((_, i) => d.rows[index][d.columns.indexOf(i)][2])
+    name = d.names[index]
+  const unit = chartUnit(d, index)
+  const rate = (period: number) =>
+    d.roles.findIndex((role, j) => role === 'rate' && d.columns[j] === period)
   const growth = kind === 6
   return (
     <Chart
       labels={d.periods.map((p) => String(p.to))}
-      unit={isPct ? '%' : natural(name) || '元'}
+      unit={unit}
       series={[
         {
           name,
           values: v,
-          line: kind === 8 || isPct,
+          line: kind === 8 || unit === '%',
           hits: d.periods.map((_, j) => !!d.hits[index + ':' + j]),
         },
         ...(growth
           ? [
               {
                 name: '增长率',
-                values: d.periods.map((_, j) =>
-                  j ? d.rows[index][d.columns.indexOf(j) + 2][1] : null,
+                values: d.periods.map(
+                  (_, j) => d.rows[index][rate(j)]?.[1] ?? null,
                 ),
                 line: true,
                 right: true,
@@ -513,7 +568,9 @@ function Plot({
             ]
           : []),
       ]}
-      open={(i) => pick(index, d.columns.indexOf(i))}
+      open={(i, series) =>
+        pick(index, growth && series === 1 ? rate(i) : d.columns.indexOf(i))
+      }
     />
   )
 }
@@ -541,11 +598,7 @@ export function Finance({
     end,
   ]
   const kind = Math.max(0, types.indexOf(initialTab ?? ''))
-  const [mode, setMode] = useState(
-      Math.floor(from / 100) !== Math.floor(to / 100)
-        ? '分月分季度'
-        : '同比分析',
-    ),
+  const [mode, setMode] = useState('同比分析'),
     [annual, setAnnual] = useState(false),
     [same, setSame] = useState(false),
     [quarter, setQuarter] = useState(false),
@@ -561,7 +614,7 @@ export function Finance({
   const [bases, setBases] = useState<string[]>([]),
     [search, setSearch] = useState(''),
     [filter, setFilter] = useState(''),
-    [row, setRow] = useState(0),
+    [row, setRow] = useState(-1),
     [period, setPeriod] = useState(-1)
   const [d, setData] = useState<Data>(),
     [error, err] = useState(''),
@@ -576,7 +629,6 @@ export function Finance({
       [],
     ),
     [checked, check] = useState<string[]>([]),
-    [uid, setId] = useState(''),
     [label, setLabel] = useState('')
   const [rules, setRules] = useState([initial]),
     [alerts, enable] = useState(false),
@@ -584,23 +636,30 @@ export function Finance({
     [rank, setRank] = useState('余额'),
     [rankMode, rankBy] = useState('latest'),
     [limit, setLimit] = useState(0)
+  const priorRects = useRef<Rect[]>([])
   const anchor = useRef<[number, number]>([0, 0])
   const [ex, explain] = useState<{
       forms: string[]
       sources: Source[]
       title: string
     }>(),
-    [selected, select] = useState<number[]>([]),
-    [cols, columns] = useState<number[]>([]),
+    [selection, select] = useState<Rect[] | { rows: number[]; cols: number[] }>(
+      [],
+    ),
     [page, skip] = useState(0)
   const [job, task] = useState('')
+  const annualKind = [3, 5, 9].includes(kind)
+  const length = (a: number, b: number) =>
+    (Math.floor(b / 100) - Math.floor(a / 100)) * 12 + (b % 100) - (a % 100) + 1
+  const canAnnual =
+    annualKind && d?.periods.some((p) => p.ok && length(p.from, p.to) < 12)
   const request = {
     tabId,
     from,
     to,
     kind,
     mode,
-    annual,
+    annual: annual && annualKind,
     same,
     quarter,
     ranges,
@@ -620,9 +679,9 @@ export function Finance({
   const tag = useRef(0)
   const reset = () => {
     anchor.current = [0, 0]
+    priorRects.current = []
     skip(0)
     select([])
-    columns([])
     explain(undefined)
   }
   useEffect(() => {
@@ -653,7 +712,7 @@ export function Finance({
       if (n === tag.current) {
         setData(x)
         setPeriod(x.periods.length - 1)
-        setRow(0)
+        setRow(-1)
       }
     } catch (e) {
       if (n === tag.current) {
@@ -696,6 +755,16 @@ export function Finance({
         'explain',
         { tabId, ticket: d.ticket, index },
       )
+      const p = d.columns[j]
+      const prior = d.periods[p].prior
+      const source = (k: number) =>
+        d.periods[k].label + ' ' + fmt(d.rows[i][d.columns.indexOf(k)])
+      if (
+        prior != null &&
+        ['delta', 'rate'].includes(d.roles[j]) &&
+        d.rows[i][j][1] != null
+      )
+        detail.forms.unshift('本期 ' + source(p) + ' · 上期 ' + source(prior))
       explain({
         ...detail,
         title:
@@ -713,21 +782,86 @@ export function Finance({
       err(String(e))
     }
   }
+  const [feeOpen, expandFees] = useState<string[]>([])
+  const [deltaPlot, showDelta] = useState(false)
+  const feeParents = kind === 2 && d ? d.names.filter(feeGroup) : []
+  const [basis, showBasis] = useState(false)
+  const [category, trendCategory] = useState('全部')
+  const [inactive, showEmpty] = useState(false)
+  const expandedBasis = basis || !!filter
   const ids =
     d?.names
       .map((_, i) => i)
       .filter(
         (i) =>
           d.names[i].includes(filter) &&
+          (kind !== 2 ||
+            (d.names[i] !== '营业收入' &&
+              (filter ||
+                !d.names[i].includes(' · ') ||
+                feeOpen.includes(feeParent(d.names[i]))))) &&
+          (d.baseStart == null || expandedBasis || i < d.baseStart) &&
+          (kind !== 8 ||
+            ((category === '全部' || d.categories[i] === category) &&
+              (inactive ||
+                !d.periods.every(
+                  (_, p) => d.rows[i][d.columns.indexOf(p)][5] === '无业务',
+                )))) &&
           (!(kind === 8 && only && alerts) ||
             d.periods.some((_, p) => d.hits[i + ':' + p])) &&
           (!(kind === 7 && limit) || i < limit),
       ) ?? []
-  const chosen = selected.length ? ids.filter((i) => selected.includes(i)) : ids
+  const singlePlot = [3, 4, 5, 6, 8].includes(kind)
+  const graphRow = ids.includes(row)
+    ? row
+    : (ids.find((i) => d && values(d, i).some((v) => v != null)) ??
+      ids[0] ??
+      -1)
+  const axes = Array.isArray(selection) ? undefined : selection
+  const rects: Rect[] = Array.isArray(selection)
+    ? selection
+    : d && (selection.rows.length || selection.cols.length)
+      ? spans(selection.rows, d.names.length).flatMap(([a, b]) =>
+          spans(selection.cols, d.headers.length).map(([c, e]): Rect => [
+            a,
+            c,
+            b,
+            e,
+          ]),
+        )
+      : []
+  const selected = (i: number, j: number) =>
+    rects.some(([a, b, c, e]) => i >= a && i <= c && j >= b && j <= e)
+  const chosen = rects.length
+    ? ids.filter((i) => rects.some(([a, , c]) => a <= i && i <= c))
+    : ids
   const fields =
     d?.headers
       .map((_, i) => i)
-      .filter((i) => !cols.length || cols.includes(i)) ?? []
+      .filter(
+        (j) => !rects.length || rects.some(([, b, , e]) => b <= j && j <= e),
+      ) ?? []
+  // 折叠只改变展示，未筛选、未选区时仍导出完整的公式表。
+  const exportRows =
+    d &&
+    ((d.baseStart != null && !expandedBasis && !rects.length) ||
+      (kind === 2 &&
+        !filter &&
+        (!rects.length ||
+          (ids.length === d.names.length - 1 &&
+            ids.every((i) => d.headers.every((_, j) => selected(i, j)))))))
+      ? d.names.map((_, i) => i)
+      : chosen
+  const whole =
+    d &&
+    exportRows.length === d.names.length &&
+    fields.length === d.headers.length &&
+    (!rects.length || chosen.every((i) => fields.every((j) => selected(i, j))))
+  const rankHeaders = [
+    '各年独立排名',
+    '往来对象',
+    ...(d?.options.rankings?.[0]?.headers ?? []),
+  ]
   const ranked = d?.options.rankings?.flatMap((r, k) =>
     r.names
       .slice(0, limit || undefined)
@@ -744,7 +878,7 @@ export function Finance({
           ...r.rows[i].map(([, v], j) =>
             v == null
               ? ''
-              : j === 1 || j === 2
+              : rankPercent(r.headers[j])
                 ? Number((v * 100).toPrecision(14)) + '%'
                 : String(v),
           ),
@@ -770,7 +904,9 @@ export function Finance({
           ['项目', ...fields.map((j) => d.headers[j])],
           ...chosen.map((i) => [
             d.names[i],
-            ...fields.map((j) => fmt(d.rows[i][j], true)),
+            ...fields.map((j) =>
+              !rects.length || selected(i, j) ? fmt(d.rows[i][j], true) : '',
+            ),
           ]),
         ])
         say('已复制 ' + chosen.length + ' 行值')
@@ -787,15 +923,8 @@ export function Finance({
           jobId: tabId,
           ticket: d.ticket,
           batch,
-          exportScope: batch
-            ? '整表'
-            : selected.length || cols.length
-              ? '选区'
-              : filter ||
-                  (kind === 7 && limit) ||
-                  (kind === 8 && only && alerts)
-                ? '搜索筛选'
-                : '整表',
+          exportScope:
+            batch || whole ? '整表' : rects.length ? '选区' : '搜索筛选',
           ...(batch
             ? {
                 structureCategory,
@@ -803,7 +932,11 @@ export function Finance({
                 showInactive,
                 expenseBases: bases,
               }
-            : { rowsSelected: chosen, colsSelected: fields }),
+            : {
+                rowsSelected: exportRows,
+                colsSelected: fields,
+                rects: whole ? [] : rects,
+              }),
         },
         progress,
       })
@@ -828,84 +961,124 @@ export function Finance({
       }
       if (e.key === 'a') {
         e.preventDefault()
-        select(ids)
-        columns([])
+        if (d && ids.length) {
+          if (d.baseStart != null) showBasis(true)
+          if (kind === 2) expandFees(feeParents)
+          select({
+            rows: d.names.map((_, i) => i),
+            cols: d.headers.map((_, j) => j),
+          })
+        }
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
   })
   const rectangle = (i: number, j: number, extend: boolean, add: boolean) => {
-    if (!extend) anchor.current = [i, j]
-    const [a, b] = anchor.current
-    const rs = ids.filter((n) => n >= Math.min(a, i) && n <= Math.max(a, i))
-    const cs = Array.from(
-      { length: Math.abs(b - j) + 1 },
-      (_, k) => Math.min(b, j) + k,
-    )
-    select([...new Set([...(add ? selected : []), ...rs])])
-    columns([...new Set([...(add ? cols : []), ...cs])])
+    if (!extend) {
+      anchor.current = [i, j]
+      priorRects.current = add ? rects : []
+    }
+    select([...priorRects.current, bounds(...anchor.current, i, j)])
   }
   const changeAliases = async (next: Alias[]) => {
     if (await prefs({ aliases: next })) {
       rename(next)
       check([])
+      setLabel('')
     }
   }
   const toggle = <T,>(xs: T[], x: T) =>
     xs.includes(x) ? xs.filter((y) => y !== x) : [...xs, x]
-  const time = mode === '环比分析' || mode === '分月分季度'
+  const time = mode === '分月分季度'
+  const cross =
+    mode === '同比分析' &&
+    Math.floor(from / 100) !== Math.floor(to / 100) &&
+    from < to
+  const trend =
+    cross && from % 100 !== to % 100 && !(from % 100 === 1 && to % 100 === 12)
   const [expanded, expand] = useState<number[]>([])
-  const annualRows = d?.options.annual ?? []
   const yearView =
     mode === '多年度比较' ||
     (mode === '同比分析' && from % 100 === 1 && to % 100 === 12)
-  const metrics: Metric[] =
-    !yearView && kind === 1 && d
+  const annualRows: Metric[] =
+    kind === 1 && d
       ? d.periods.map((p, index) => {
-          const value = (name: string) =>
-            d.rows[d.names.indexOf(name)]?.[d.columns.indexOf(index)]?.[1] ??
-            null
-          const revenue = value('营业收入'),
-            cost = value('营业成本')
-          const gross =
-            value('毛利') ??
-            (revenue == null || cost == null ? null : revenue - cost)
-          const margin =
-            value('毛利率') ??
-            (gross != null && revenue ? gross / revenue : null)
-          const month = annualRows
-            .flatMap((x) => x.months ?? [])
-            .find((x) => x.period === p.from && p.from === p.to)
+          const col = d.columns.indexOf(index)
+          const value = (name: string, offset = 0) =>
+            d.rows[d.names.indexOf(name)]?.[col + offset]?.[1] ?? null
+          const year = Math.floor(p.from / 100) * 100
+          const annual = yearView
+            ? d.options.annual?.find((m) => m.period === year)
+            : undefined
+          const grossCell = d.rows[d.names.indexOf('毛利')]?.[col]
+          const applicable = grossCell && grossCell[5] !== '不适用'
           return {
-            period: p.to,
-            label: p.from === p.to ? String(p.from) : p.from + '–' + p.to,
+            ...annual,
+            period: annual ? year : p.to,
+            months: applicable
+              ? annual?.months
+              : annual?.months?.map((m) => ({
+                  ...m,
+                  gross: null,
+                  margin: null,
+                  marginPp: null,
+                })),
+            label: annual
+              ? undefined
+              : p.from === p.to
+                ? String(p.from)
+                : p.from + '–' + p.to,
             index,
-            revenue,
-            cost,
-            gross,
-            margin,
-            marginPp: month?.marginPp ?? null,
+            revenue: value('营业收入'),
+            cost: value('营业成本'),
+            gross: value('毛利'),
+            margin: value('毛利率'),
+            marginPp: p.prior == null ? null : value('毛利率', 1),
           }
         })
-      : annualRows.flatMap((m) =>
-          expanded.includes(m.period) ? [m, ...(m.months ?? [])] : [m],
-        )
+      : []
+  const metrics = annualRows.flatMap((m) =>
+    expanded.includes(m.period) ? [m, ...(m.months ?? [])] : [m],
+  )
   const ranking = d?.options.rankings?.[period]
+  const graphIds = ranked
+    ? ranked.filter((x) => x.k === period).map((x) => x.i)
+    : ids
   const changes = kind === 2 && d ? increments(d) : []
-  const [feeName, focusFee] = useState('')
+  const [comparison, returnTo] = useState<{
+    name: string
+    mode: string
+    range: [number, number]
+    same: boolean
+    quarter: boolean
+    filter: string
+  }>()
+  const feeName = comparison?.name ?? ''
   const feeIndex = d?.names.indexOf(feeName) ?? -1
   const peak =
-    kind === 2 && time && feeIndex >= 0 && d
+    kind === 2 && time && ids.includes(feeIndex) && d
       ? values(d, feeIndex)
           .map((v, i) => ({ v, i }))
           .filter((x) => x.v != null)
-          .sort((a, b) => Math.abs(b.v!) - Math.abs(a.v!))[0]
+          .sort((a, b) => b.v! - a.v!)[0]
       : undefined
-  const detailFees = changes.filter((x) => x.label.includes('·'))
-  const lead = (detailFees.length ? detailFees : changes)
-    .filter((x) => !/^期间费用合计|^营业收入/.test(x.label) && x.v != null)
-    .sort((a, b) => (b.v ?? 0) - (a.v ?? 0))[0]
+  const feeChanges = changes.filter((x) => feeGroup(x.label) && x.v != null)
+  const up = feeChanges.filter((x) => x.v! > 0).sort((a, b) => b.v! - a.v!)[0]
+  const down = feeChanges.filter((x) => x.v! < 0).sort((a, b) => a.v! - b.v!)[0]
+  const net = changes.find((x) => x.label === '期间费用合计')?.v
+  const income = kind === 2 ? (d?.names.indexOf('营业收入') ?? -1) : -1
+  const feeSummary = [
+    net == null
+      ? '期间费用'
+      : net === 0
+        ? '期间费用持平'
+        : '期间费用' + (net > 0 ? '增加' : '减少') + f(Math.abs(net)) + ' 元',
+    up && '增加最多 ' + up.label + ' ' + f(up.v!) + ' 元',
+    down && '减少最多 ' + down.label + ' ' + f(-down.v!) + ' 元',
+  ]
+    .filter(Boolean)
+    .join('，')
   const metric = (yearView ? annualRows : metrics).at(-1)
   const reveal = async (index: number, title: string) => {
     try {
@@ -923,54 +1096,93 @@ export function Finance({
     }
   }
   const pick = (i: number, j: number) => {
-    if (i < 0 || j < 0) return
+    const pos = kind === 1 ? Math.max(0, detailIds.indexOf(i)) : ids.indexOf(i)
+    if (pos < 0 || j < 0) return
     setRow(i)
-    skip(Math.floor(ids.indexOf(i) / 80) * 80)
-    select([i])
-    columns([])
-    if (kind !== 9) void open(i, j)
+    skip(Math.floor(pos / 80) * 80)
+    if (d) select({ rows: [i], cols: [] })
+    if (kind !== 9 || filter) void open(i, j)
     requestAnimationFrame(() =>
       document
         .querySelector('main.front .finance tr.picked')
         ?.scrollIntoView({ block: 'nearest' }),
     )
   }
-  const monthTarget = useRef<number | undefined>(undefined)
-  useEffect(() => {
-    if (
-      d &&
-      monthTarget.current != null &&
-      d.periods.length === 1 &&
-      d.periods[0].from === from &&
-      mode === '分月分季度'
-    ) {
-      pick(monthTarget.current, d.columns.indexOf(0))
-      monthTarget.current = undefined
+  const metricPick = (m: Metric, i: number) => {
+    if (!d) return
+    const name = overview[Math.min(i, 3)]
+    if (m.index != null) {
+      const r = d.names.indexOf(name)
+      const col = d.columns.indexOf(m.index)
+      if (r >= 0 && col >= 0 && (i !== 4 || d.periods[m.index].prior != null))
+        void open(r, col + (i === 4 ? 1 : 0))
+    } else {
+      const id = m.nodes?.[i]
+      if (id)
+        void reveal(
+          id,
+          m.period + ' · ' + (i === 4 ? '毛利率变动（百分点）' : name),
+        )
     }
-  }, [d])
-  const summary = lead
-    ? '增量最大 · ' +
-      lead.label +
-      '　' +
-      f(lead.v!) +
-      ' 元　贡献 ' +
-      (lead.share == null ? '无法计算' : percent(lead.share))
-    : metric
-      ? '毛利率 ' +
-        (metric.margin == null ? '无法计算' : percent(metric.margin))
-      : kind === 8
-        ? '异常命中 ' + Object.keys(d?.hits ?? {}).length + ' 项次'
-        : (d?.names[row] ?? '') +
-          ' · ' +
-          (d?.rows[row]?.[d.columns.indexOf(period)]
-            ? fmt(d.rows[row][d.columns.indexOf(period)])
-            : '')
+  }
+  const detailIds =
+    kind === 1 && d ? ids.filter((i) => !overview.includes(d.names[i])) : ids
+  const structure = d?.options.structure
+  const baseName =
+    structure?.base === '权益合计' && structure.category === '净资产结构'
+      ? '净资产合计'
+      : structure?.base
+  const baseAmount =
+    d &&
+    structure &&
+    (structure.value === undefined
+      ? d.rows[d.names.indexOf(baseName!)]?.[d.columns.indexOf(period)]?.[1]
+      : structure.value)
+  const summary = structure
+    ? baseName +
+      ' · ' +
+      (baseAmount == null ? '缺依据' : amount(baseAmount, display).text)
+    : kind === 2
+      ? feeSummary
+      : metric
+        ? '毛利率 ' +
+          (metric.margin == null ? '无法计算' : percent(metric.margin))
+        : kind === 8
+          ? '异常命中 ' + Object.keys(d?.hits ?? {}).length + ' 项次'
+          : (d?.names[graphRow] ?? '') +
+            ' · ' +
+            (d?.rows[graphRow]?.[d.columns.indexOf(period)]
+              ? fmt(d.rows[graphRow][d.columns.indexOf(period)])
+              : '')
   const candidates =
     d?.options.objects?.filter(
       (o) =>
         d.options.candidates?.includes(o.key) &&
         !aliases.some((a) => a.key === o.key),
     ) ?? []
+  const checkedObjects = candidates.filter((o) => checked.includes(o.key))
+  const chooseObject = (key: string) => {
+    const next = toggle(checked, key)
+    check(next)
+    const latest = candidates
+      .filter((o) => next.includes(o.key))
+      .sort((a, b) => b.year - a.year)[0]
+    setLabel(latest?.name || latest?.raw || '')
+  }
+  const merge = () => {
+    if (checkedObjects.length < 2 || !label.trim()) return
+    const used = new Set([
+      ...(d?.options.objects ?? []).map((o) => o.code),
+      ...aliases.map((a) => a.id),
+    ])
+    let n = 1
+    while (used.has('合并' + n)) n++
+    const id = '合并' + n
+    void changeAliases([
+      ...aliases,
+      ...checkedObjects.map((o) => ({ ...o, id, label: label.trim() })),
+    ])
+  }
   return (
     <section className="stage finance">
       <div className="line">
@@ -980,34 +1192,51 @@ export function Finance({
           types,
           types[kind],
           (s) => {
+            if (s === types[kind]) return
             setData(undefined)
             showPlot(true)
             changeCategory?.(s)
             setFilter('')
             setSearch('')
             setOnly(false)
+            expandFees([])
+            showDelta(false)
+            check([])
+            setLabel('')
             reset()
             say('')
           },
           '分析类别',
         )}
         {choices(
-          ['同比分析', '多年度比较', '环比分析', '分月分季度', '自定义期间'],
+          ['同比分析', '多年度比较', '分月分季度', '自定义期间'],
           mode,
-          (s) => {
-            if (
-              s === '同比分析' &&
-              Math.floor(from / 100) !== Math.floor(to / 100)
-            )
-              setRange([Math.floor(to / 100) * 100 + 1, to])
-            setMode(s)
-          },
+          setMode,
           '比较方式',
+          trend ? { 同比分析: '连续月度趋势（自动）' } : undefined,
         )}
         {mode !== '自定义期间' && mode !== '多年度比较' && (
           <>
-            {month(from, (n) => setRange([n, to]), '起始月份')}至
+            {!(time && same) && (
+              <>{month(from, (n) => setRange([n, to]), '起始月份')}至</>
+            )}
             {month(to, (n) => setRange([from, n]), '截止月份')}
+            {trend ? (
+              <>
+                已按连续 {length(from, to)} 个月展示
+                <button
+                  onClick={() => {
+                    setRanges([[from, to]])
+                    setMode('自定义期间')
+                  }}
+                >
+                  切换为区间合计
+                </button>
+              </>
+            ) : (
+              cross &&
+              (from % 100 === to % 100 ? '历年同月同比' : '指定年份全年同比')
+            )}
           </>
         )}
         {time && (
@@ -1033,7 +1262,7 @@ export function Finance({
             <button onClick={() => setRange([start, end])}>全部年月</button>
           </>
         )}
-        {!time && mode !== '自定义期间' && (
+        {!cross && (!time || same) && mode !== '自定义期间' && (
           <details>
             <summary>年度范围</summary>
             <input
@@ -1050,10 +1279,17 @@ export function Finance({
             />
           </details>
         )}
-        <label>
+        <label
+          title={
+            !annualKind
+              ? '仅盈利、营运和杜邦分析使用年化系数'
+              : '仅覆盖完整且不足12个月的期间可年化'
+          }
+        >
           <input
             type="checkbox"
-            checked={annual}
+            disabled={!canAnnual}
+            checked={!!canAnnual && annual}
             onChange={() => setAnnual(!annual)}
           />
           开启年化
@@ -1138,6 +1374,10 @@ export function Finance({
             主分母
             <select
               aria-label="主分母"
+              disabled={
+                d.options.structure.categories[d.options.structure.category]
+                  .length === 1
+              }
               value={d.options.structure.base}
               onChange={(e) => setBase(e.target.value)}
             >
@@ -1164,7 +1404,7 @@ export function Finance({
         {kind === 2 && (
           <>
             <details>
-              <summary>选择分母</summary>
+              <summary>高级分母</summary>
               <div className="rulebox">
                 <input
                   placeholder="搜索科目或报表项目"
@@ -1175,7 +1415,7 @@ export function Finance({
                 {d?.options.expenseBases
                   .filter(
                     (k) =>
-                      k.includes(search) ||
+                      (k !== '营业收入' && k.includes(search)) ||
                       (k === '资产合计' && '资产总额'.includes(search)),
                   )
                   .map((k) => (
@@ -1199,6 +1439,26 @@ export function Finance({
         )}
         {kind === 8 && (
           <>
+            {choices(
+              ['全部', '资产', '负债', '权益', '损益'],
+              category,
+              (v) => {
+                trendCategory(v)
+                reset()
+              },
+              '趋势大类',
+            )}
+            <label>
+              <input
+                type="checkbox"
+                checked={inactive}
+                onChange={() => {
+                  showEmpty(!inactive)
+                  reset()
+                }}
+              />
+              显示无业务项目
+            </label>
             <label>
               <input
                 type="checkbox"
@@ -1259,7 +1519,7 @@ export function Finance({
               value={rankMode}
               onChange={(e) => rankBy(e.target.value)}
             >
-              <option value="latest">最新年口径</option>
+              <option value="latest">末期固定排名</option>
               <option value="per_year">各年独立排名</option>
             </select>
             <select
@@ -1273,93 +1533,71 @@ export function Finance({
               <option value="10">前十名</option>
               <option value="0">全部排名</option>
             </select>
-            <button
-              onClick={async () => {
-                try {
-                  const rows = await call<Alias[] | null>('partyImport')
-                  if (rows) await changeAliases([...aliases, ...rows])
-                } catch (e) {
-                  err(String(e))
-                }
-              }}
-            >
-              导入名称对照表
-            </button>
-            {!!candidates.length && (
-              <details>
-                <summary>疑似更名 {candidates.length}</summary>
-                <div className="rulebox">
-                  <p>
-                    先勾选同一客商的不同名称，再填统一编号和名称。归并只影响分析展示。
-                  </p>
-                  {!!checked.length && (!uid.trim() || !label.trim()) && (
-                    <p className="warn" role="alert">
-                      请填写统一对象编号和统一名称，核对后再确认归并。
-                    </p>
-                  )}
-                  {candidates.map((o) => (
-                    <label key={o.key}>
-                      <input
-                        type="checkbox"
-                        checked={checked.includes(o.key)}
-                        onChange={() => check(toggle(checked, o.key))}
-                      />
-                      {o.year} {o.raw}
-                    </label>
-                  ))}
-                  <label>
-                    对象编号
-                    <input
-                      aria-invalid={!!checked.length && !uid.trim()}
-                      placeholder="统一对象编号"
-                      value={uid}
-                      onChange={(e) => setId(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    显示名称
-                    <input
-                      aria-invalid={!!checked.length && !label.trim()}
-                      placeholder="统一名称"
-                      value={label}
-                      onChange={(e) => setLabel(e.target.value)}
-                    />
-                  </label>
-                  <button
-                    disabled={!checked.length || !uid.trim() || !label.trim()}
-                    onClick={() =>
-                      void changeAliases([
-                        ...aliases,
-                        ...candidates
-                          .filter((o) => checked.includes(o.key))
-                          .map((o) => ({ ...o, id: uid, label })),
-                      ])
+            <details>
+              <summary>客商名称归并</summary>
+              <div className="rulebox">
+                <p>
+                  归并不会改原始凭证，但会同步影响往来重分类与辅助账跨年衔接核对。
+                </p>
+                <button
+                  onClick={async () => {
+                    try {
+                      const rows = await call<Alias[] | null>('partyImport')
+                      if (rows) await changeAliases([...aliases, ...rows])
+                    } catch (e) {
+                      err(String(e))
                     }
-                  >
-                    确认归并
-                  </button>
-                </div>
-              </details>
-            )}
-            {!!aliases.length && (
-              <details>
-                <summary>归并记录</summary>
-                <div className="rulebox">
-                  {aliases.map((o, i) => (
-                    <div key={i}>
-                      {o.year} {o.code} {o.name} → {o.label}{' '}
-                      <button
-                        onClick={() =>
-                          void changeAliases(aliases.filter((_, j) => i !== j))
-                        }
-                      >
-                        撤销归并
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
+                  }}
+                >
+                  导入名称对照表
+                </button>
+                <p>
+                  疑似更名 {candidates.length} ·
+                  勾选同一客商的两个或更多名称，统一编号自动生成。
+                </p>
+                {candidates.map((o) => (
+                  <label key={o.key}>
+                    <input
+                      type="checkbox"
+                      checked={checked.includes(o.key)}
+                      onChange={() => chooseObject(o.key)}
+                    />
+                    {o.year} {o.raw}
+                  </label>
+                ))}
+                {!!candidates.length && (
+                  <>
+                    <label>
+                      显示名称
+                      <input
+                        placeholder="统一名称"
+                        value={label}
+                        onChange={(e) => setLabel(e.target.value)}
+                      />
+                    </label>
+                    <button
+                      disabled={checkedObjects.length < 2 || !label.trim()}
+                      onClick={merge}
+                    >
+                      确认归并
+                    </button>
+                  </>
+                )}
+                <p>归并记录 {aliases.length}</p>
+                {aliases.map((o, i) => (
+                  <div key={i}>
+                    {o.year} {o.code} {o.name} → {o.label}{' '}
+                    <button
+                      onClick={() =>
+                        void changeAliases(aliases.filter((_, j) => i !== j))
+                      }
+                    >
+                      撤销归并
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </details>
           </>
         )}
         <div className="spacer" />
@@ -1398,20 +1636,122 @@ export function Finance({
         <>
           <div className="band">
             <b className="num">
-              {peak ? feeName + ' · 单月最大 ' + f(peak.v!) + ' 元' : summary}
+              {peak
+                ? feeName + ' · 单月金额最高 ' + f(peak.v!) + ' 元'
+                : summary}
             </b>
-            {lead && !time && (
-              <button
-                onClick={() => {
-                  focusFee(lead.label)
-                  setMode('分月分季度')
-                  setQuarter(false)
-                  setSame(false)
-                  setRange([d.periods.at(-1)!.from, d.periods.at(-1)!.to])
-                }}
-              >
-                查看增量最大项目的月份
-              </button>
+            {kind === 7 && (
+              <div className="concentration">
+                {ranking
+                  ? '各期独立排名，按各期前五、前十名计算'
+                  : '末期固定排名，历史列为末期前五、前十名在历史期间的占比'}
+                {d.periods.map((p, i) => {
+                  const cr =
+                    d.options.rankings?.[i]?.concentration ??
+                    d.options.concentration?.[i]
+                  return (
+                    <strong key={i}>
+                      {p.from}–{p.to}{' '}
+                      {['CR5', 'CR10']
+                        .map(
+                          (k, j) =>
+                            k +
+                            ' ' +
+                            (cr?.[j] == null ? '无法计算' : percent(cr[j])),
+                        )
+                        .join(' · ')}
+                    </strong>
+                  )
+                })}
+                {rank === '销售收入' &&
+                  '仅以可靠归属的销售收入为分母，未归属收入不计入。'}
+              </div>
+            )}
+            {kind === 2 && (
+              <>
+                {income >= 0 && (
+                  <span className="fee-base">
+                    营业收入（费用率基准，元）
+                    {d.periods.map((p, i) => (
+                      <button
+                        key={i}
+                        title={p.label}
+                        onClick={() => void open(income, d.columns.indexOf(i))}
+                      >
+                        {p.from === p.to ? p.to : p.from + '–' + p.to}{' '}
+                        {fmt(d.rows[income][d.columns.indexOf(i)])}
+                      </button>
+                    ))}
+                  </span>
+                )}
+                <button
+                  disabled={!!filter}
+                  onClick={() => {
+                    expandFees(feeParents)
+                    reset()
+                  }}
+                >
+                  全部展开
+                </button>
+                <button
+                  disabled={!!filter}
+                  onClick={() => {
+                    expandFees([])
+                    reset()
+                  }}
+                >
+                  全部收起
+                </button>
+                {!comparison && d.changeCols.at(-1) != null && (
+                  <button onClick={() => showDelta(!deltaPlot)}>
+                    {deltaPlot ? '金额与费用率图' : '变动额图'}
+                  </button>
+                )}
+                {comparison ? (
+                  <button
+                    className="primary"
+                    onClick={() => {
+                      setMode(comparison.mode)
+                      setRange(comparison.range)
+                      setSame(comparison.same)
+                      setQuarter(comparison.quarter)
+                      setFilter(comparison.filter)
+                      returnTo(undefined)
+                    }}
+                  >
+                    返回原比较
+                  </button>
+                ) : (
+                  [up, down].map(
+                    (lead, j) =>
+                      lead && (
+                        <button
+                          key={j}
+                          onClick={() => {
+                            returnTo({
+                              name: lead.label,
+                              mode,
+                              range: [from, to],
+                              same,
+                              quarter,
+                              filter,
+                            })
+                            setFilter('')
+                            setMode('分月分季度')
+                            setQuarter(false)
+                            setSame(false)
+                            setRange([
+                              d.periods.at(-1)!.from,
+                              d.periods.at(-1)!.to,
+                            ])
+                          }}
+                        >
+                          查看{j ? '减少' : '增加'}最多项目的月份
+                        </button>
+                      ),
+                  )
+                )}
+              </>
             )}
             {peak && (
               <button onClick={() => pick(feeIndex, d.columns.indexOf(peak.i))}>
@@ -1429,8 +1769,27 @@ export function Finance({
             </details>
             {d.periods.some((p) => p.label.includes('含调整期数据')) &&
               '含调整期数据'}{' '}
-            · 表内{display.金额单位} ·{' '}
-            {kind === 0 ? '图表按占比或百分点显示' : '图表元'}
+            · 表内{display.金额单位} · 复制及导出金额按元
+            {plot && (
+              <>
+                {' '}
+                · 图表
+                {kind === 0
+                  ? '占比或百分点'
+                  : kind === 9 && !filter
+                    ? '%、次、倍及' + display.金额单位
+                    : kind === 1 ||
+                        kind === 6 ||
+                        (kind === 2 && !deltaPlot && !peak)
+                      ? '元及%'
+                      : singlePlot || kind === 9
+                        ? chartUnit(d, graphRow)
+                        : '元'}
+                <small>
+                  {singlePlot ? '单击行切图 · ' : ''}双击数字查公式 · 单击图联查
+                </small>
+              </>
+            )}
             <div className="spacer" />
             {kind === 1 && yearView && (
               <button
@@ -1441,19 +1800,35 @@ export function Finance({
                 {expanded.length ? '收起至年度' : '全部展开月度'}
               </button>
             )}
-            {[7, 9].includes(kind) && (
-              <select
-                aria-label={kind === 9 ? '杜邦期间' : '分析期间'}
-                value={period}
-                onChange={(e) => setPeriod(+e.target.value)}
-              >
-                {d.periods.map((x, i) => (
-                  <option key={i} value={i}>
-                    {x.from}–{x.to}
-                  </option>
-                ))}
-              </select>
+            {kind === 9 && d.options.dupontWarnings?.[period] && (
+              <strong className="warn" role="alert">
+                {d.options.dupontWarnings[period]}
+              </strong>
             )}
+            {kind === 9 && [2, 3].includes(d.periods.length)
+              ? d.periods.map((p, i) => (
+                  <button
+                    key={i}
+                    className={i === period ? 'active' : ''}
+                    aria-pressed={i === period}
+                    onClick={() => setPeriod(i)}
+                  >
+                    {p.label}
+                  </button>
+                ))
+              : [7, 9].includes(kind) && (
+                  <select
+                    aria-label={kind === 9 ? '杜邦期间' : '分析期间'}
+                    value={period}
+                    onChange={(e) => setPeriod(+e.target.value)}
+                  >
+                    {d.periods.map((x, i) => (
+                      <option key={i} value={i}>
+                        {x.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
             <button onClick={() => showPlot(!plot)}>
               {plot ? '仅看明细表' : '显示图表'}
             </button>
@@ -1474,16 +1849,14 @@ export function Finance({
                 d={d}
                 kind={kind}
                 period={period}
-                row={row}
+                row={graphRow}
+                ids={graphIds}
                 pick={pick}
                 rank={ranking}
                 limit={limit}
                 metrics={metrics}
-                monthPick={(n, i) => {
-                  setRange([n, n])
-                  setMode('分月分季度')
-                  monthTarget.current = i
-                }}
+                deltaPlot={deltaPlot && d.changeCols.at(-1) != null}
+                monthPick={metricPick}
                 explain={reveal}
               />
             )
@@ -1502,7 +1875,8 @@ export function Finance({
                         from: s.from,
                         to: s.to,
                         code: s.code,
-                        aux: s.aux ?? '',
+                        aux: s.dimFilters?.length ? '' : (s.aux ?? ''),
+                        dimFilters: s.dimFilters,
                       })
                     }
                   >
@@ -1541,11 +1915,10 @@ export function Finance({
                       key={m.index ?? m.period}
                       data-month={m.months ? undefined : m.period}
                       className={m.months ? 'summary' : ''}
-                      onDoubleClick={() => {
-                        if (!m.months && !m.label) {
-                          setRange([m.period, m.period])
-                          setMode('分月分季度')
-                        }
+                      onClick={(e) => {
+                        const td = (e.target as HTMLElement).closest('td')
+                        if (td && td.cellIndex > 0 && e.detail <= 1)
+                          metricPick(m, td.cellIndex - 1)
                       }}
                     >
                       <td title={m.coverage?.label}>
@@ -1595,42 +1968,6 @@ export function Finance({
                 </tbody>
               </table>
             )}
-            {kind === 8 && !!Object.keys(d.hits).length && (
-              <table>
-                <thead>
-                  <tr>
-                    <th>异常项目</th>
-                    <th>期间</th>
-                    <th>金额</th>
-                    <th>变动额</th>
-                    <th>触发原因</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {Object.entries(d.hits).map(([key, reason]) => {
-                    const [i, k] = key.split(':').map(Number),
-                      j = d.columns.indexOf(k)
-                    return (
-                      <tr key={key} onDoubleClick={() => pick(i, j)}>
-                        <td>
-                          <button onClick={() => pick(i, j)}>
-                            {d.names[i]}
-                          </button>
-                        </td>
-                        <td>{d.periods[k].label}</td>
-                        <td className="num">
-                          <Money v={d.rows[i][j][1]} />
-                        </td>
-                        <td className="num">
-                          <Money v={k ? d.rows[i][j + 1][1] : null} />
-                        </td>
-                        <td title={reason}>{reason}</td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            )}
             {ranking ? (
               <table className="ranking">
                 <thead>
@@ -1653,7 +1990,7 @@ export function Finance({
                           key={j}
                           onDoubleClick={() => reveal(id, name)}
                         >
-                          {j === 1 || j === 2 ? (
+                          {rankPercent(r.headers[j]) ? (
                             v == null ? (
                               '无法计算'
                             ) : (
@@ -1668,148 +2005,227 @@ export function Finance({
                   ))}
                 </tbody>
               </table>
-            ) : (
+            ) : kind !== 1 || detailIds.length > 0 ? (
               <table>
                 <thead>
                   <tr>
                     <th>项目 / 取数</th>
-                    {kind === 2 && (
-                      <>
-                        <th>贡献占比</th>
-                        <th>费用率</th>
-                        <th>费用增减额</th>
-                      </>
-                    )}
                     {d.headers.map((h, j) => (
                       <th
                         key={j}
                         title={h}
-                        onClick={() => columns(toggle(cols, j))}
-                        className={cols.includes(j) ? 'pick' : ''}
+                        onClick={() =>
+                          select({
+                            rows: axes?.rows ?? [],
+                            cols: toggle(axes?.cols ?? [], j),
+                          })
+                        }
+                        className={axes?.cols.includes(j) ? 'pick' : ''}
                       >
-                        {h.replace(
-                          d.periods[d.columns[j]].label,
-                          d.periods[d.columns[j]].from +
-                            '–' +
-                            d.periods[d.columns[j]].to,
-                        )}
+                        {h}
                       </th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {ids.slice(page, page + 80).map((i) => (
-                    <tr
-                      key={i}
-                      className={
-                        !cols.length && selected.includes(i) ? 'picked' : ''
-                      }
-                    >
-                      <td onClick={() => setRow(i)}>
-                        <input
-                          type="checkbox"
-                          checked={selected.includes(i)}
-                          onChange={() => {
-                            columns([])
-                            select(toggle(selected, i))
-                          }}
-                        />{' '}
-                        {d.names[i]}
-                      </td>
-                      {kind === 2 && (
-                        <>
-                          <td className="num">
-                            {changes[i].share == null
-                              ? '无法计算'
-                              : percent(changes[i].share!)}
-                          </td>
-                          <td className="num">
-                            {changes[i].rate ? fmt(changes[i].rate) : '—'}
-                          </td>
-                          <td className="num">
-                            <Money v={changes[i].v} />
-                          </td>
-                        </>
-                      )}
-                      {d.rows[i].map((cell, j) => {
-                        const hit = d.hits[i + ':' + d.columns[j]]
-                        const pp =
-                          d.headers[j].includes('变化(百分点)') ||
-                          (d.headers[j].includes('增减') &&
-                            d.rows[i][j - 1]?.[2])
-                        const unit = natural(d.names[i])
-                        const value =
-                          !pp &&
-                          !unit &&
-                          cell[1] != null &&
-                          !cell[2] &&
-                          !cell[4] &&
-                          !/率|倍数|乘数|天数|排名|周转次数|比例|占比|比重|每股|系数/.test(
-                            d.names[i],
-                          ) &&
-                          !/率|占比|排名|比重/.test(d.headers[j])
-                            ? amount(
-                                cell[1],
-                                kind === 0 && cell[1] === 0
-                                  ? { ...display, 零值: '数字' }
-                                  : display,
-                              )
-                            : undefined
-                        return (
-                          <td
-                            key={j}
-                            data-state={cell[5]}
-                            onMouseDown={(e) => {
-                              if (e.button === 0) {
-                                e.preventDefault()
-                                rectangle(i, j, e.shiftKey, e.ctrlKey)
-                              }
-                            }}
-                            onMouseEnter={(e) => {
-                              if (e.buttons === 1)
-                                rectangle(i, j, true, e.ctrlKey)
-                            }}
-                            title={
-                              hit ||
-                              cell[3] ||
-                              value?.title ||
-                              (display.操作提示 === '开启'
-                                ? '双击查看计算式与来源'
-                                : '')
-                            }
-                            className={
-                              (value?.red ||
-                              ((cell[1] ?? 0) < 0 &&
-                                display.负数红字 !== '关闭')
-                                ? 'num neg '
-                                : 'num ') +
-                              (hit
-                                ? 'hit'
-                                : cols.includes(j) &&
-                                    (!selected.length || selected.includes(i))
-                                  ? 'pick'
-                                  : '')
-                            }
-                            onClick={() => {
-                              setRow(i)
-                              if (hit) say(hit)
-                            }}
-                            onDoubleClick={() => void open(i, j)}
-                          >
-                            {cell[1] == null && !cell[4]
-                              ? fmt(cell)
-                              : pp
-                                ? f(cell[1]!) + ' 个百分点'
-                                : (value?.text ??
-                                  fmt(cell) + (cell[2] ? '' : unit))}
-                          </td>
-                        )
-                      })}
+                  {d.baseStart != null && (
+                    <tr className="summary">
+                      <td colSpan={d.headers.length + 1}>核心分析指标</td>
                     </tr>
+                  )}
+                  {detailIds.slice(page, page + 80).map((i, offset) => (
+                    <Fragment key={i}>
+                      {kind === 1 &&
+                        (!offset ||
+                          d.categories[i] !==
+                            d.categories[detailIds[page + offset - 1]]) && (
+                          <tr className="summary">
+                            <td colSpan={d.headers.length + 1}>
+                              {d.categories[i]}细分（各维度分别列示）
+                            </td>
+                          </tr>
+                        )}
+                      {d.baseStart != null &&
+                        i === ids.find((n) => n >= d.baseStart!) && (
+                          <tr className="summary">
+                            <td colSpan={d.headers.length + 1}>
+                              <button
+                                aria-expanded="true"
+                                disabled={!!filter}
+                                onClick={() => {
+                                  showBasis(false)
+                                  reset()
+                                }}
+                              >
+                                − 计算基础数据
+                              </button>
+                            </td>
+                          </tr>
+                        )}
+                      <tr
+                        aria-current={
+                          plot && singlePlot && graphRow === i
+                            ? 'true'
+                            : undefined
+                        }
+                        className={
+                          rects.some(
+                            ([a, b, c, e]) =>
+                              a <= i &&
+                              i <= c &&
+                              b === 0 &&
+                              e === d.headers.length - 1,
+                          )
+                            ? 'picked'
+                            : ''
+                        }
+                      >
+                        <td onClick={() => setRow(i)}>
+                          <input
+                            type="checkbox"
+                            checked={axes?.rows.includes(i) ?? false}
+                            onChange={() =>
+                              select({
+                                rows: toggle(axes?.rows ?? [], i),
+                                cols: axes?.cols ?? [],
+                              })
+                            }
+                          />{' '}
+                          {kind === 2 &&
+                            feeGroup(d.names[i]) &&
+                            d.names.some((n) =>
+                              n.startsWith(d.names[i] + ' · '),
+                            ) && (
+                              <button
+                                disabled={!!filter}
+                                aria-expanded={
+                                  !!filter || feeOpen.includes(d.names[i])
+                                }
+                                aria-label={
+                                  (feeOpen.includes(d.names[i])
+                                    ? '收起'
+                                    : '展开') + d.names[i]
+                                }
+                                onClick={() => {
+                                  expandFees(toggle(feeOpen, d.names[i]))
+                                  reset()
+                                }}
+                              >
+                                {feeOpen.includes(d.names[i]) ? '−' : '+'}
+                              </button>
+                            )}
+                          {kind === 2 && d.names[i].includes(' · ')
+                            ? '　　' +
+                              d.names[i].slice(feeParent(d.names[i]).length + 3)
+                            : d.names[i]}
+                          {kind === 8 &&
+                            d.periods.map((p, k) => {
+                              const reason = d.hits[i + ':' + k]
+                              return (
+                                reason && (
+                                  <button
+                                    key={k}
+                                    className="warn"
+                                    title={p.label + ' ' + reason}
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      pick(i, d.columns.indexOf(k))
+                                    }}
+                                  >
+                                    查看{p.to}触发原因
+                                  </button>
+                                )
+                              )
+                            })}
+                        </td>
+                        {d.rows[i].map((cell, j) => {
+                          const hit = d.hits[i + ':' + d.columns[j]]
+                          const pp =
+                            d.roles[j] === 'pp' ||
+                            (d.roles[j] === 'delta' && d.rows[i][j - 1]?.[2])
+                          const unit = natural(d.names[i])
+                          const value =
+                            !pp &&
+                            !unit &&
+                            cell[1] != null &&
+                            !cell[2] &&
+                            !cell[4] &&
+                            !/率|倍数|乘数|天数|排名|周转次数|比例|占比|比重|每股|系数/.test(
+                              d.names[i],
+                            ) &&
+                            ['value', 'delta', 'stat'].includes(d.roles[j])
+                              ? amount(
+                                  cell[1],
+                                  kind === 0 && cell[1] === 0
+                                    ? { ...display, 零值: '数字' }
+                                    : display,
+                                )
+                              : undefined
+                          return (
+                            <td
+                              key={j}
+                              data-state={cell[5]}
+                              onMouseDown={(e) => {
+                                if (e.button === 0) {
+                                  e.preventDefault()
+                                  rectangle(i, j, e.shiftKey, e.ctrlKey)
+                                }
+                              }}
+                              onMouseEnter={(e) => {
+                                if (e.buttons === 1)
+                                  rectangle(i, j, true, e.ctrlKey)
+                              }}
+                              title={
+                                hit ||
+                                cell[3] ||
+                                value?.title ||
+                                (display.操作提示 === '开启'
+                                  ? '双击查看计算式与来源'
+                                  : '')
+                              }
+                              className={
+                                (value?.red ||
+                                ((cell[1] ?? 0) < 0 &&
+                                  display.负数红字 !== '关闭')
+                                  ? 'num neg '
+                                  : 'num ') +
+                                (hit ? 'hit' : selected(i, j) ? 'pick' : '')
+                              }
+                              onClick={() => {
+                                setRow(i)
+                              }}
+                              onDoubleClick={() => void open(i, j)}
+                            >
+                              {cell[1] == null && !cell[4]
+                                ? fmt(cell)
+                                : pp
+                                  ? f(cell[1]!) + ' 个百分点'
+                                  : (value?.text ??
+                                    fmt(cell) + (cell[2] ? '' : unit))}
+                            </td>
+                          )
+                        })}
+                      </tr>
+                    </Fragment>
                   ))}
+                  {d.baseStart != null && !expandedBasis && (
+                    <tr className="summary">
+                      <td colSpan={d.headers.length + 1}>
+                        <button
+                          aria-expanded="false"
+                          onClick={() => {
+                            showBasis(true)
+                            reset()
+                          }}
+                        >
+                          + 计算基础数据
+                        </button>
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
-            )}
+            ) : null}
             {!(ranked ?? ids).length && (
               <p>当前条件下无适用数据，请查看覆盖与取数说明。</p>
             )}
@@ -1821,15 +2237,17 @@ export function Finance({
             </div>
           ) : (
             <div className="line secondary">
-              {ids.length} 行 · {d.periods.length} 期 ·
+              {kind === 1 && '细分 '}
+              {detailIds.length} 行 · {d.periods.length} 期 ·
               框选、勾行或点列表头限定范围，双击数字联查。
               <div className="spacer" />
               <button disabled={!page} onClick={() => skip(page - 80)}>
                 上一页
               </button>
-              {ids.length ? page + 1 : 0}–{Math.min(page + 80, ids.length)}
+              {detailIds.length ? page + 1 : 0}–
+              {Math.min(page + 80, detailIds.length)}
               <button
-                disabled={page + 80 >= ids.length}
+                disabled={page + 80 >= detailIds.length}
                 onClick={() => skip(page + 80)}
               >
                 下一页

@@ -1,14 +1,15 @@
-import { useId } from 'react'
+import { useEffect, useState } from 'react'
 import type { Filter, Info } from '../Workspace'
 import type { Account, Change } from './序时账与明细'
 import { call } from '../Import'
-import { displayDims, type Amounts } from './科目余额表'
+
 import type { RecordRow } from '../Grid'
 export const crossFields = [
   'code',
   'name',
   'dims',
-  'opening',
+  'openingDr',
+  'openingCr',
   'dr',
   'cr',
   'closingDr',
@@ -18,7 +19,8 @@ export const crossNames = [
   '科目编码',
   '科目名称',
   '辅助项目',
-  '期初净余额',
+  '期初借方余额',
+  '期初贷方余额',
   '借方发生',
   '贷方发生',
   '期末借方余额',
@@ -35,105 +37,163 @@ export const auxWidths = {
   cr: 124,
   closing: 124,
 }
-export async function crossSummary(q: Filter, info: Info) {
-  const party = q.party?.trim()
-  const result = party
-    ? await call<{
-        rows: (Amounts & { code: string; dims: string })[]
-        totalDr: string
-        totalCr: string
-        complete: boolean
-      }>('partyCrossSummary', { party, from: q.from, to: q.to })
-    : undefined
-  const rows = (result?.rows ?? []).map(
-    ({ code, name, dims, opening, dr, cr, closing }, i) => {
-      const row: RecordRow = [
-        code,
-        name,
-        displayDims(dims),
-        opening ?? '',
-        dr ?? '',
-        cr ?? '',
-        closing == null ? '' : +closing > 0 ? closing : '0',
-        closing == null ? '' : +closing < 0 ? closing.slice(1) : '0',
-      ]
-      row.auxiliary = dims
-      row.rowKind = 'cross'
-      row.rowId = JSON.stringify([code, dims, i])
-      return row
-    },
-  )
-  Object.assign(info, {
+
+type Pair = [string, string]
+export function auxLink(raw: string, existing: Pair[] = []) {
+  const parts = raw.split(' 【辅助信息不一致')[0].split('；')
+  const pairs = parts.flatMap<Pair>((s) => {
+    const pos = s.indexOf(':')
+    return pos > 0 && pos < s.length - 1 && !/^(原文)?未拆分:/.test(s)
+      ? [[s.slice(0, pos), s.slice(pos + 1)]]
+      : []
+  })
+  if (!pairs.length || new Set(pairs.map((p) => p[0])).size !== pairs.length)
+    return { aux: raw, exactAux: !!raw, dimFilters: existing }
+  return {
+    aux: '',
+    exactAux: false,
+    dimFilters: Array.from(
+      new Map([...existing.filter(([key]) => key !== '@party'), ...pairs]),
+    ),
+  }
+}
+export function normalizeAux(q: Filter) {
+  return q.page.startsWith('辅助') && q.aux && q.exactAux && q.aux.includes(':')
+    ? { ...q, ...auxLink(q.aux, q.dimFilters) }
+    : q
+}
+export async function crossSummary(q: Filter, epoch: number): Promise<Info> {
+  const result = await call<{
+    rows: Record<string, string>[]
+    totals: Record<string, string>
+    complete: boolean
+    flowComplete: boolean
+  }>('partyCrossSummary', { q })
+  const rows = result.rows.map((x) => {
+    const row: RecordRow = crossFields.map((k) => x[k] ?? '')
+    row.rowKind = 'cross'
+    row.rowId = x.code
+    return row
+  })
+  return {
     rows,
     count: rows.length,
     colKeys: crossFields,
     cols: crossNames,
-    cross: result && { closingDr: result.totalDr, closingCr: result.totalCr },
-    note: result?.complete ? '借贷分列' : '部分余额无依据',
-  })
+    cross: result.totals,
+    epoch,
+    lines: false,
+    open: null,
+    debit: 0,
+    credit: 0,
+    note:
+      (result.complete ? '余额合计' : '已知余额合计') +
+      (result.flowComplete === false ? ' · 发生额资料不全' : ''),
+  }
 }
+type Directory = { items: string[]; total: number; dims: string[] }
 export function AuxTools({
   q,
   update,
   accounts,
-  parties,
+  revision,
 }: {
   q: Filter
   update: Change
   accounts: Account[]
-  parties: string[]
+  revision: number
 }) {
-  const list = useId()
+  const cross = q.page === '跨科目汇总'
+  const [active, select] = useState('')
+  const dim = cross ? q.crossDim || '@party' : active
+  const [keyword, search] = useState('')
+  const [cursor, move] = useState({ scope: '', offset: 0 })
+  const [data, show] = useState<Directory>({ dims: [], items: [], total: 0 })
+  const [error, warn] = useState('')
+  const filters = q.dimFilters ?? []
+  const others = filters.filter(([k]) => k !== dim)
+  const current = filters.find(([k]) => k === dim)?.[1] ?? ''
+  const scope = JSON.stringify([
+    revision,
+    q.page,
+    q.from,
+    q.to,
+    q.rawPeriod,
+    q.adjustments,
+    q.code,
+    q.exactCode,
+    q.aux,
+    q.exactAux,
+    others,
+    dim,
+    keyword,
+  ])
+  const offset = cursor.scope === scope ? cursor.offset : 0
+  const more = (offset: number) => move({ scope, offset })
+  useEffect(() => {
+    if (cursor.scope !== scope) more(0)
+    let live = true
+    warn('')
+    if (!offset) show((old) => ({ ...old, items: [], total: 0 }))
+    void call<Directory>('auxDirectory', {
+      q: { ...q, dimFilters: others },
+      dim,
+      keyword,
+      offset,
+    })
+      .then((result) => {
+        if (live)
+          show((old) =>
+            offset
+              ? { ...result, items: [...old.items, ...result.items] }
+              : result,
+          )
+      })
+      .catch((e) => {
+        if (live) warn(String(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [scope, offset])
+  function reset() {
+    search('')
+    more(0)
+  }
+  function label(k: string) {
+    if (k === '@party') return '客商'
+    if (/#\d+$/.test(k)) return k.replace(/#(\d+)$/, '（第$1列）')
+    return data.dims.some((x) => x.startsWith(k + '#')) ? k + '（第1列）' : k
+  }
+  function choose(key: string, value: string) {
+    const pairs = new Map(filters)
+    if (key) pairs.set(key, value)
+    update({ dimFilters: [...pairs], ...(cross ? { crossDim: key } : {}) })
+  }
   return (
     <>
-      {['辅助余额', '辅助明细', '按客商跨科目汇总'].map((label, i) => (
+      {['辅助余额', '辅助明细', '跨科目汇总'].map((page) => (
         <button
-          key={label}
-          aria-pressed={q.page === label}
-          onClick={() =>
-            update({
-              page: label,
-              sort: [],
-              monthly: false,
-              level: 99,
-              party: q.party || parties[0] || '',
-              code: i === 2 ? '' : q.code,
-            })
-          }
+          key={page}
+          aria-pressed={q.page === page}
+          onClick={() => {
+            reset()
+            select('')
+            update({ page, sort: [], sortKeys: [], monthly: false, level: 99 })
+          }}
         >
-          {label}
+          {page}
         </button>
       ))}
-      {q.page === '按客商跨科目汇总' ? (
-        <>
-          <input
-            aria-label="往来单位"
-            list={list}
-            placeholder="搜索客商并回车"
-            defaultValue={q.party}
-            onChange={(e) => {
-              if (parties.includes(e.target.value))
-                update({ party: e.target.value })
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing)
-                update({ party: e.currentTarget.value })
-            }}
-          />
-          <datalist id={list}>
-            {parties.map((x) => (
-              <option key={x}>{x}</option>
-            ))}
-          </datalist>
-        </>
-      ) : (
+      {!cross && (
         <select
           aria-label="辅助科目"
           className="aux-code"
           value={q.code}
-          onChange={(e) =>
-            update({ code: e.target.value, aux: '', exactAux: false })
-          }
+          onChange={(e) => {
+            reset()
+            update({ code: e.target.value, exactCode: false })
+          }}
         >
           <option value="">全部科目</option>
           {accounts.map((a) => (
@@ -143,6 +203,99 @@ export function AuxTools({
           ))}
         </select>
       )}
+      <select
+        aria-label="辅助维度"
+        value={dim}
+        onChange={(e) => {
+          const key = e.target.value
+          select(key)
+          reset()
+          if (key) choose(key, filters.find(([k]) => k === key)?.[1] ?? '')
+        }}
+      >
+        {cross ? (
+          <option value="@party">客商</option>
+        ) : (
+          <option value="">添加维度</option>
+        )}
+        {[...new Set([...data.dims, ...filters.map(([k]) => k), dim])]
+          .filter((k) => k && k !== '@party')
+          .map((k) => (
+            <option value={k} key={k}>
+              {label(k)}
+            </option>
+          ))}
+      </select>
+      {dim && (
+        <>
+          <input
+            aria-label="搜索辅助项"
+            placeholder="搜索辅助项"
+            value={keyword}
+            onChange={(e) => {
+              more(0)
+              search(e.target.value)
+            }}
+          />
+          <select
+            aria-label="辅助具体项"
+            value={current}
+            onChange={(e) => choose(dim, e.target.value)}
+          >
+            <option value="">
+              全部{label(dim)}（{data.total}）
+            </option>
+            {[...new Set([current, ...data.items])].filter(Boolean).map((x) => (
+              <option key={x} value={x}>
+                {x}
+              </option>
+            ))}
+          </select>
+          {data.total > data.items.length && (
+            <button onClick={() => more(data.items.length)}>继续加载</button>
+          )}
+        </>
+      )}
+      {filters.map(([k, v]) => (
+        <button
+          key={k}
+          onClick={() => {
+            if (k === dim) {
+              select('')
+              reset()
+            }
+            update({
+              dimFilters: filters.filter(([x]) => k !== x),
+              ...(cross && k === dim ? { crossDim: '@party' } : {}),
+            })
+          }}
+        >
+          {label(k)}
+          {v ? '：' + v : ''} ×
+        </button>
+      ))}
+      {q.aux && (
+        <button onClick={() => update({ aux: '', exactAux: false })}>
+          {q.exactAux ? '精确' : '搜索'} {q.aux} ×
+        </button>
+      )}
+      {!!(filters.length || q.aux) && (
+        <button
+          onClick={() => {
+            select('')
+            reset()
+            update({
+              dimFilters: [],
+              aux: '',
+              exactAux: false,
+              crossDim: undefined,
+            })
+          }}
+        >
+          重置辅助条件
+        </button>
+      )}
+      {error && <span role="alert">{error}</span>}
     </>
   )
 }
