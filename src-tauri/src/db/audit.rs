@@ -34,12 +34,25 @@ pub fn signature(c: &Connection, kind: &str, key: &str) -> Result<Option<String>
     Ok(c.query_row(&sql, [key], |r| r.get(0)).optional()?)
 }
 pub fn mark(c: &mut Connection, kind: &str, key: &str) -> Result<()> {
+    mark_details(c, kind, key, None, None)
+}
+pub fn mark_details(
+    c: &mut Connection,
+    kind: &str,
+    key: &str,
+    tag: Option<&str>,
+    note: Option<&str>,
+) -> Result<()> {
     ensure!(matches!(kind, "分录" | "凭证"), "未知标记");
     let tx = c.transaction()?;
-    if tx.execute("DELETE FROM marks WHERE kind=? AND key=?", [kind, key])? == 0 {
+    if tag.is_some()
+        || note.is_some()
+        || tx.execute("DELETE FROM marks WHERE kind=? AND key=?", [kind, key])? == 0
+    {
         let summary =
             signature(&tx, kind, key)?.ok_or_else(|| anyhow::anyhow!("无主账匹配记录"))?;
-        tx.execute("INSERT INTO marks VALUES(?,?,?)", [kind, key, &summary])?;
+        tx.execute("INSERT INTO marks(kind,key,summary,tag,note) VALUES(?1,?2,?3,coalesce(?4,''),coalesce(?5,''))
+ ON CONFLICT(kind,key) DO UPDATE SET tag=coalesce(?4,tag),note=coalesce(?5,note)",params![kind,key,summary,tag,note])?;
     }
     tx.commit()?;
     Ok(())

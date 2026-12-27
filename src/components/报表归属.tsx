@@ -1,0 +1,224 @@
+import { useState, useEffect } from 'react'
+import { Channel, invoke } from '@tauri-apps/api/core'
+import { allowedItems, call } from '../Import'
+import { amount } from '../format'
+import { useDisplay } from '../偏好'
+import type { Report } from '../Stage'
+export async function exportSheet(tabId: string, snapshot: object) {
+  const r = await invoke<{ path: string } | null>('save_table', {
+    a: { tabId, jobId: tabId, snapshot },
+    progress: new Channel<number>(),
+  })
+  return r ? '已导出 ' + r.path : '已取消导出'
+}
+export function Money({ v }: { v?: string | number | null }) {
+  const a = amount(v, useDisplay())
+  return (
+    <span title={a.title} className={'num ' + (a.red ? 'neg' : '')}>
+      {a.text}
+    </span>
+  )
+}
+export function optionsFor(r: Report, codes: string[]) {
+  const items = Object.keys(r.catalog)
+  return allowedItems(
+    items,
+    codes.map((code) =>
+      items.filter((item) => {
+        const name = r.names[code]
+        if (/^合同履约成本(?:减值准备)?(?:$|[ /_\\-])/.test(name))
+          return ['存货', '其他非流动资产'].includes(item)
+        if (
+          !/^(信用减值损失|资产减值损失|管理费用|营业外支出|营业外收入)/.test(
+            name,
+          ) &&
+          /坏[账帐]准备|坏[账帐]$|合同资产减值准备/.test(name)
+        )
+          return r.catalog[item].kind === '资产'
+        return true
+      }),
+    ),
+  )
+}
+type Preview = {
+  baseRev: string
+  changes: {
+    item: string
+    before: string | null
+    after: string | null
+    formula: boolean
+  }[]
+  profitDelta: string | null
+}
+type Change = {
+  year: number
+  version: string
+  baseRev: string
+  patch: { code: string; item: string | null }[]
+}
+export function useMapping() {
+  const [undo, set] = useState<Change>(),
+    [busy, wait] = useState(false),
+    [error, warn] = useState('')
+  async function save(req: Change, inverse?: Change['patch']) {
+    wait(true)
+    warn('')
+    try {
+      const r = await call<Preview>('patchMapping', req)
+      set(inverse ? { ...req, baseRev: r.baseRev, patch: inverse } : undefined)
+      return true
+    } catch (e) {
+      warn(String(e))
+      return false
+    } finally {
+      wait(false)
+    }
+  }
+  return {
+    save,
+    busy,
+    error,
+    button: (
+      <>
+        {undo && (
+          <button disabled={busy} onClick={() => save(undo)}>
+            撤销修改
+          </button>
+        )}
+        {error && <span className="bad">{error}</span>}
+      </>
+    ),
+  }
+}
+export function Mapping({
+  r,
+  codes,
+  actions,
+  done,
+}: {
+  r: Report
+  codes: string[]
+  actions: ReturnType<typeof useMapping>
+  done: () => void
+}) {
+  const year = Math.floor(r.coverage.to / 100),
+    version = r.version
+  const [item, choose] = useState(''),
+    [preview, set] = useState<Preview>(),
+    [error, warn] = useState('')
+  const choices = optionsFor(r, codes)
+  const key = codes.join(',')
+  const patch = codes.map((code) => ({ code, item }))
+  useEffect(() => {
+    let live = true
+    set(undefined)
+    warn('')
+    if (item)
+      call<Preview>('previewMapping', { year, version, patch })
+        .then((v) => {
+          if (live) {
+            if (v.baseRev !== r.baseRev) warn('映射已变化，请刷新后重新预览')
+            else set(v)
+          }
+        })
+        .catch((e) => live && warn(String(e)))
+    return () => {
+      live = false
+    }
+  }, [item, key, r])
+  async function prior() {
+    try {
+      const x = await call<Report>('reports', {
+        from: (year - 1) * 100 + 1,
+        to: (year - 1) * 100 + 12,
+        readOnly: true,
+      })
+      const old = x.accounts[codes[0]]?.item
+      if (
+        !old ||
+        !choices.includes(old) ||
+        codes.some(
+          (c) => x.names[c] !== r.names[c] || x.accounts[c]?.item !== old,
+        )
+      )
+        throw Error('上年没有同名同码且可共同沿用的归属')
+      choose(old)
+    } catch (e) {
+      warn(String(e))
+    }
+  }
+  return (
+    <section>
+      <h3>修改归属 · 仅影响 {year} 年</h3>
+      {codes.map((c) => (
+        <div key={c} className="pair">
+          <span>
+            {c} {r.names[c]}
+          </span>
+          {r.accounts[c]?.item || '待映射'}
+        </div>
+      ))}
+      <div className="pair">
+        归入项目
+        <select
+          aria-label="归入项目"
+          value={item}
+          onChange={(e) => choose(e.target.value)}
+        >
+          {['', '恢复默认', '取消映射', ...choices].map((k) => (
+            <option value={k} key={k}>
+              {k || '请选择报表项目'}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="bar">
+        <button onClick={prior}>沿用上年</button>
+        <button onClick={() => choose('恢复默认')}>恢复默认</button>
+        <button onClick={() => choose('取消映射')}>取消映射</button>
+      </div>
+      {error && <div className="fault">{error}</div>}
+      {preview && (
+        <>
+          <div className="band">
+            改前 → 改后 ·{' '}
+            {preview.changes.some((x) => x.formula)
+              ? '影响自定义公式'
+              : '自定义公式金额无变化'}
+          </div>
+          {preview.changes.map((x, i) => (
+            <div key={i} className="pair">
+              <span>{x.item}</span>
+              <span>
+                <Money v={x.before} /> → <Money v={x.after} />
+              </span>
+            </div>
+          ))}
+          <div className="pair">
+            <b>净利润影响</b>
+            <Money v={preview.profitDelta} />
+          </div>
+          <button
+            className="primary"
+            disabled={actions.busy}
+            onClick={async () => {
+              if (
+                await actions.save(
+                  { year, version, patch, baseRev: preview.baseRev },
+                  codes.map((code) => ({
+                    code,
+                    item: r.settings.maps[code]?.item ?? null,
+                  })),
+                )
+              )
+                done()
+            }}
+          >
+            确认修改
+          </button>
+        </>
+      )}
+      {actions.error && <div className="fault">{actions.error}</div>}
+    </section>
+  )
+}

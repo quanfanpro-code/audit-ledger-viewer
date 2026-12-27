@@ -60,6 +60,39 @@ impl Frame {
         let id = g.op(name, op, &deps);
         self.ids.insert(name.into(), id);
     }
+    fn dupont(&self, g: &Graph) -> Value {
+        let node = |k: &str| {
+            let id = self.id(k);
+            let n = &g.0[id];
+            let mut v = json!({"name":k,"id":id,"value":n.value,"reason":n.reason});
+            if let Some(key) = match k {
+                "平均总资产" => Some("资产合计"),
+                "平均所有者权益" => Some("权益合计"),
+                _ => None,
+            } {
+                v["opening"] = json!(g.0[self.id(&format!("期初{key}"))].value);
+                v["closing"] = json!(g.0[self.id(key)].value);
+                v["average"] = v["value"].clone();
+            }
+            v
+        };
+        let mut root = node("净资产收益率");
+        root["children"] = Value::Array(
+            [
+                ("销售净利率", "净利润", "营业收入"),
+                ("总资产周转率", "营业收入", "平均总资产"),
+                ("权益乘数", "平均总资产", "平均所有者权益"),
+            ]
+            .into_iter()
+            .map(|(k, x, y)| {
+                let mut v = node(k);
+                v["children"] = json!([node(x), node(y)]);
+                v
+            })
+            .collect(),
+        );
+        root
+    }
     fn derive(&mut self, g: &mut Graph, p: &Period) {
         let factor = if p.factor == 1. {
             g.input("不年化", "1")

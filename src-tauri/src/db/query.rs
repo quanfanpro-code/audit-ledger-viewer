@@ -8,6 +8,22 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Query {
+    #[serde(alias = "tabId")]
+    pub tab_id: String,
+    #[serde(alias = "exactCode")]
+    pub exact_code: bool,
+    #[serde(alias = "exactAux")]
+    pub exact_aux: bool,
+    #[serde(alias = "redOnly")]
+    pub red_only: bool,
+    #[serde(alias = "amountMode")]
+    pub amount_mode: String,
+    #[serde(alias = "amountTol", deserialize_with = "amount_text")]
+    pub amount_tol: String,
+    #[serde(alias = "sortKeys")]
+    pub sort_keys: Vec<(String, bool)>,
+    #[serde(alias = "dimKeys")]
+    pub dim_keys: Vec<String>,
     pub page: String,
     pub from: i64,
     pub to: i64,
@@ -20,16 +36,40 @@ pub struct Query {
     pub include: String,
     pub exclude: String,
     pub side: String,
+    #[serde(deserialize_with = "amount_text")]
     pub low: String,
+    #[serde(deserialize_with = "amount_text")]
     pub high: String,
     pub voucher: String,
     pub direct: bool,
     pub full: bool,
+    #[serde(alias = "levelMode")]
+    pub level_mode: String,
     pub level: usize,
     pub expand: Vec<String>,
     pub zero: bool,
     pub idle: bool,
+    #[serde(alias = "hideAllZero")]
+    pub hide_all_zero: bool,
     pub sort: Vec<(usize, bool)>,
+}
+fn amount_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Null => Ok(String::new()),
+        _ => Err(serde::de::Error::custom("金额格式无效")),
+    }
+}
+pub fn clean_dims_display(s: &str) -> String {
+    s.split('；')
+        .map(|v| {
+            v.strip_prefix("原文未拆分:")
+                .or_else(|| v.strip_prefix("未拆分:"))
+                .unwrap_or(v)
+        })
+        .collect::<Vec<_>>()
+        .join("；")
 }
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''").replace('\0', ""))
@@ -65,8 +105,21 @@ pub fn numeric(s: &str) -> bool {
     ]
     .contains(&s)
 }
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum TableKind {
+    #[default]
+    Other,
+    Balance,
+    AuxBalance,
+}
 #[derive(Default)]
 pub struct Table {
+    pub dim_keys: Vec<String>,
+    pub kind: TableKind,
+    pub col_keys: Vec<String>,
+    pub meta: Value,
+    pub row_ids: Vec<String>,
+    pub row_meta: HashMap<String, Value>,
     pub cols: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub ids: Vec<(i64, Option<i64>)>,
@@ -94,11 +147,89 @@ impl Table {
             self.rows.len()
         }
     }
+    pub fn keys(&self) -> &[String] {
+        if self.col_keys.is_empty() {
+            &self.cols
+        } else {
+            &self.col_keys
+        }
+    }
+    fn order(&self, q: &Query) -> Vec<(usize, bool)> {
+        if q.sort_keys.is_empty() {
+            return q.sort.clone();
+        }
+        q.sort_keys
+            .iter()
+            .filter_map(|(k, d)| self.keys().iter().position(|x| x == k).map(|i| (i, *d)))
+            .collect()
+    }
+    pub fn page(&self, c: &Connection, start: usize) -> Result<Value> {
+        let mut out = Vec::new();
+        for (i, cells) in self.read(c, start, 512)?.into_iter().enumerate() {
+            let field = |key: &str| {
+                self.keys()
+                    .iter()
+                    .position(|k| k == key)
+                    .and_then(|j| cells.get(j))
+                    .map(String::as_str)
+                    .unwrap_or("")
+            };
+            let (kind, id) = if self.lines {
+                ("entry", self.ids[start + i].0.to_string())
+            } else if self.keys().iter().any(|k| k == "markSource") {
+                ("voucher", field("voucherKey").to_owned())
+            } else if self.keys().iter().any(|x| x == "opening") {
+                (
+                    "balance",
+                    self.row_ids
+                        .get(start + i)
+                        .cloned()
+                        .unwrap_or_else(|| json!([field("code"), field("dims")]).to_string()),
+                )
+            } else {
+                ("issue", json!(cells).to_string())
+            };
+            let mut row = json!({"rowKind":kind,"rowId":id,"cells":cells});
+            if let Some(extra) = self.row_meta.get(&id) {
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+            }
+            if self.lines || kind == "voucher" {
+                let (key, mark) = if self.lines {
+                    let link = &cells[self.cols.len()..];
+                    let key = link[0].clone();
+                    row["voucherKey"] = json!(link[1]);
+                    row["sourceId"] = json!(link[2]);
+                    row["cells"]
+                        .as_array_mut()
+                        .unwrap()
+                        .truncate(self.cols.len());
+                    (key, "分录")
+                } else {
+                    (id, "凭证")
+                };
+                row["markKey"] = json!(key);
+                let mut st =
+                    c.prepare_cached("SELECT tag,note FROM marks WHERE kind=? AND key=?")?;
+                if let Some(r) = st.query([mark, &key])?.next()? {
+                    row["tag"] = json!(r.get::<_, String>(0)?);
+                    row["note"] = json!(r.get::<_, String>(1)?);
+                };
+            }
+            out.push(row);
+        }
+        Ok(json!({"rows":out,"colKeys":self.keys()}))
+    }
     pub fn info(&self) -> Value {
-        json!({"count":self.len(),"cols":self.cols,"debit":self.dr as f64/10000.,"credit":self.cr as f64/10000.,"open":self.opening.map(|v|v as f64/10000.),"note":self.note,"lines":self.lines})
+        let mut v = json!({"colKeys":self.keys(),"count":self.len(),"cols":self.cols,"debit":self.dr as f64/10000.,"credit":self.cr as f64/10000.,"open":self.opening.map(|v|v as f64/10000.),"note":self.note,"lines":self.lines});
+        if let Some(meta) = self.meta.as_object() {
+            v.as_object_mut().unwrap().extend(meta.clone());
+        }
+        v
     }
     pub fn sort(&mut self, q: &Query) {
-        for &(i, desc) in q.sort.iter().rev() {
+        for &(i, desc) in self.order(q).iter().rev() {
             if i >= self.cols.len() {
                 continue;
             }
@@ -134,31 +265,37 @@ impl Table {
         if !self.lines {
             return Ok(self.rows[start..end].to_vec());
         }
+        let org = if self.col_keys.iter().any(|k| k == "org") {
+            Some([super::setting(c, "单位")?, super::setting(c, "账簿")?])
+        } else {
+            None
+        };
         let ids = &self.ids[start..end];
         let mut st=c.prepare_cached("SELECT e.day,e.word,e.no,e.code,e.name,e.memo,e.dims,e.dr,e.cr,e.p,e.main,e.party,e.qty,e.unit,e.price,e.fx,s.file,s.sheet,e.line,e.id,e.v,e.src,e.extra,e.link,
  EXISTS(SELECT 1 FROM marks WHERE kind='分录' AND key=CAST(coalesce(e.link,e.id) AS TEXT)),EXISTS(SELECT 1 FROM marks WHERE kind='凭证' AND key=e.v),e.rawp FROM entries e JOIN sources s ON s.id=e.src WHERE e.id=?")?;
         let mut out = Vec::with_capacity(ids.len());
         for (id, run) in ids {
-            let mut row = st.query_row([id], |r| {
+            let row = st.query_row([id], |r| {
                 let t = |i: usize| r.get::<_, String>(i);
                 let n = |i: usize| r.get::<_, i64>(i);
                 let amount = |i: usize| {
                     r.get::<_, Option<i64>>(i)
                         .map(|a| a.map(money).unwrap_or_default())
                 };
-                let mut dims = t(6)?;
+                let raw = t(6)?;
+                let mut dims = clean_dims_display(&raw);
                 let extra = t(22)?;
-                if !extra.is_empty() && extra != dims {
+                if !extra.is_empty() && extra != raw {
                     let from = if r.get::<_, Option<i64>>(23)?.is_some() {
                         "主账"
                     } else {
                         "辅助账"
                     };
-                    dims.push_str(&format!(" 【{from} {extra}】"))
+                    dims.push_str(&format!(" 【辅助信息不一致，{from} {extra}】"))
                 }
                 let word = t(1)?;
                 let p = n(9)?;
-                Ok(vec![
+                let mut values = vec![
                     t(0)?,
                     if word.is_empty() {
                         t(2)?
@@ -191,15 +328,26 @@ impl Table {
                         ""
                     }
                     .into(),
+                ];
+                if let Some(org) = &org {
+                    values.extend_from_slice(org);
+                }
+                for key in &self.dim_keys {
+                    let value = raw
+                        .split('；')
+                        .filter_map(|x| x.split_once(':'))
+                        .find(|(k, _)| k == key)
+                        .map_or("", |(_, v)| v);
+                    values.push(value.into());
+                }
+                // 保持旧前端的行尾定位信息，结构化分页将其拆成独立字段。
+                values.extend([
                     r.get::<_, Option<i64>>(23)?.unwrap_or(*id).to_string(),
                     t(20)?,
                     n(21)?.to_string(),
-                ])
+                ]);
+                Ok(values)
             })?;
-            if self.cols.len() > 23 {
-                row.insert(23, super::setting(c, "单位")?);
-                row.insert(24, super::setting(c, "账簿")?);
-            }
             out.push(row);
         }
         Ok(out)
@@ -239,6 +387,10 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         let mut t = Table::small(
             "原始期间|检查项目|结果与差异|科目编码|凭证标识|源表号|行号|来源文件|工作表",
         );
+        t.col_keys = "rawp|item|result|code|voucherKey|src|line|file|sheet"
+            .split('|')
+            .map(String::from)
+            .collect();
         t.rows=sets(c,&format!("SELECT rawp,item,result,code,v,src,line,s.file,s.sheet FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY result='相符',p,item",if period.is_empty(){"1"}else{&period}))?;
         if balance::enabled(c)? && super::audit::journal_only(c)? {
             t.rows.insert(
@@ -269,7 +421,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         return Ok(t);
     }
     if q.page == "余额" || q.page == "辅助余额" {
-        return balance::build(c, q, q.page == "辅助余额");
+        return balance::view(c, q);
     }
     let is_aux = q.page == "辅助明细";
     let detail = is_aux || q.page == "明细";
@@ -280,12 +432,13 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     });
     if !q.code.is_empty() {
         let prefix = format!("code>{0} AND code<{0}||char(1114111)", quote(&q.code));
-        if !is_aux
-            && !c.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM flows WHERE {prefix})"),
-                [],
-                |r| r.get::<_, bool>(0),
-            )?
+        if q.exact_code
+            || !is_aux
+                && !c.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM flows WHERE {prefix})"),
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
         {
             rules.push(format!("code={}", quote(&q.code)))
         } else {
@@ -295,14 +448,33 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             ))
         }
     }
-    for s in q.aux.split_whitespace() {
-        rules.push(format!(
+    if q.exact_aux && !q.aux.is_empty() {
+        let key = quote(&q.aux);
+        rules.push(format!("(main={key} OR party={key} OR dims={key} OR instr(dims||'；',':'||{key}||'；')>0 OR instr('；'||dims||'；','；'||{key}||'；')>0)"))
+    } else {
+        for s in q.aux.split_whitespace() {
+            rules.push(format!(
             "instr(dims||' '||CASE WHEN k='A' AND extra LIKE '冲突 %' THEN '' ELSE extra END,{})>0",
             quote(s)
         ))
+        }
     }
     let scope = rules.join(" AND ");
     let mut t=Table::small("记账日期|凭证字号|科目编码|科目名称|摘要|辅助项目|借方金额|贷方金额|方向|逐笔余额|原始期间|主维度|往来对象|数量|单位|单价|原币及汇率|来源文件|工作表|行号|分录|整张|说明");
+    t.col_keys="day|no|code|name|memo|dims|dr|cr|dir|running|rawp|main|party|qty|unit|price|fx|file|sheet|line|entryMark|voucherMark|note".split('|').map(String::from).collect();
+    if q.page == "分录清单" {
+        t.col_keys.extend(["org".into(), "book".into()]);
+        t.cols.extend(["核算单位".to_string(), "账簿".to_string()])
+    }
+    ensure!(
+        q.dim_keys.len() + t.cols.len() <= 16384
+            && q.dim_keys.iter().collect::<HashSet<_>>().len() == q.dim_keys.len(),
+        "维度列过多或重复"
+    );
+    t.dim_keys = q.dim_keys.clone();
+    t.cols.extend(q.dim_keys.iter().cloned());
+    t.col_keys
+        .extend(q.dim_keys.iter().map(|k| format!("dim:{k}")));
     t.lines = true;
     let mut running = HashMap::new();
     if detail {
@@ -311,7 +483,9 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         base.level = usize::MAX;
         base.zero = false;
         base.idle = false;
+        base.hide_all_zero = false;
         base.sort.clear();
+        base.sort_keys.clear();
         let (from, to) = balance::bounds(c, &base)?;
         let has_balance = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE k=? LIMIT 1)",
@@ -333,11 +507,12 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
                 }
                 let mut begin = (!balances.rows.is_empty()).then_some(0i64);
                 for (i, row) in balances.rows.iter().enumerate() {
-                    if !is_aux
-                        && balances
-                            .rows
-                            .get(i + 1)
-                            .is_some_and(|b| b[0].starts_with(&row[0]))
+                    if q.exact_code
+                        || !is_aux
+                            && balances
+                                .rows
+                                .get(i + 1)
+                                .is_some_and(|b| b[0].starts_with(&row[0]))
                     {
                         continue;
                     }
@@ -392,9 +567,33 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     if q.side == "贷" {
         rules.push("cr!=0".into())
     }
-    for (op, v) in [(">=", &q.low), ("<=", &q.high)] {
-        if let Some(n) = crate::importer::parse::amount(v)? {
-            rules.push(format!("coalesce(nullif(dr,0),cr,0){op}{n}"))
+    use crate::importer::parse::amount;
+    if q.red_only {
+        rules.push("(dr<0 OR cr<0)".into());
+    }
+    let val = "coalesce(nullif(dr,0),cr,0)";
+    let absolute = matches!(q.amount_mode.as_str(), "abs" | "signed_pair");
+    let expr = if absolute {
+        format!("abs({val})")
+    } else {
+        val.to_owned()
+    };
+    let tol = amount(&q.amount_tol)?.unwrap_or(0);
+    ensure!(tol >= 0, "金额误差不能为负数");
+    let low = amount(&q.low)?;
+    let high = if matches!(q.amount_mode.as_str(), "exact" | "signed_pair") {
+        low
+    } else {
+        amount(&q.high)?
+    };
+    for (op, v, delta) in [(">=", low, -tol), ("<=", high, tol)] {
+        if let Some(n) = v {
+            let n = if absolute {
+                n.checked_abs().ok_or_else(|| anyhow::anyhow!("金额超限"))?
+            } else {
+                n
+            };
+            rules.push(format!("{expr}{op}{}", n.saturating_add(delta)));
         }
     }
     if q.page == "凭证" {
@@ -407,6 +606,10 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         let mut list = Table::small(
             "记账日期|凭证字号|原始期间|勾选来源|摘要|分录数|借方合计|贷方合计|凭证标识|单位|账簿",
         );
+        list.col_keys = "day|no|rawp|markSource|memo|count|dr|cr|voucherKey|org|book"
+            .split('|')
+            .map(String::from)
+            .collect();
         let marked = if q.direct {
             "SELECT key FROM marks WHERE kind='凭证'"
         } else {
@@ -428,36 +631,38 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         list.sort(q);
         return Ok(list);
     }
-    let cols = [
-        "day",
-        "word||no",
-        "code",
-        "name",
-        "memo",
-        "dims",
-        "dr",
-        "cr",
-        "",
-        "",
-        "p",
-        "main",
-        "party",
-        "CAST(qty AS REAL)",
-        "unit",
-        "CAST(price AS REAL)",
-        "fx",
-        "src",
-        "src",
-        "line",
-    ];
+    let sort = if q.sort_keys.is_empty() {
+        q.sort
+            .iter()
+            .filter_map(|(i, d)| t.keys().get(*i).map(|key| (key.clone(), *d)))
+            .collect()
+    } else {
+        q.sort_keys.clone()
+    };
     let mut order = vec![];
-    for &(j, desc) in &q.sort {
-        if let Some(s) = cols.get(j).filter(|s| !s.is_empty()) {
-            let direction = if desc { "DESC" } else { "ASC" };
-            order.push(format!("{s} {direction}"));
-            if *s == "p" {
-                order.push(format!("rawp {direction}"))
-            }
+    for (k, d) in &sort {
+        if let Some(key) = k.strip_prefix("dim:") {
+            let prefix = quote(&format!("；{key}:"));
+            let tail =
+                format!("substr('；'||dims||'；',instr('；'||dims,{prefix})+length({prefix}))");
+            order.push(format!("CASE WHEN instr('；'||dims,{prefix})>0 THEN substr({tail},1,instr({tail},'；')-1) END {}",if *d{"DESC"}else{"ASC"}));
+        } else {
+            let direction = if *d { "DESC" } else { "ASC" };
+            let expr = match k.as_str() {
+                "day" | "code" | "name" | "memo" | "dims" | "dr" | "cr" | "main" | "party"
+                | "unit" | "fx" | "line" => k,
+                "no" => "word||no",
+                "qty" => "CAST(qty AS REAL)",
+                "price" => "CAST(price AS REAL)",
+                "file" => "(SELECT file FROM sources WHERE id=entries.src)",
+                "sheet" => "(SELECT sheet FROM sources WHERE id=entries.src)",
+                "rawp" => {
+                    order.push(format!("p {direction}"));
+                    "rawp"
+                }
+                _ => continue,
+            };
+            order.push(format!("{expr} {direction}"));
         }
     }
     if detail && order.is_empty() {
@@ -476,9 +681,11 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     // 大范围序时账按行号分段，借贷金额和日期按原列排序，末键保持原行顺序。
     if hint != ""
         && !detail
-        && !q.sort.is_empty()
-        && q.sort.iter().all(|(j, _)| matches!(j, 0 | 6 | 7 | 10))
-        && (!q.sort.iter().any(|(j, _)| *j == 10)
+        && !sort.is_empty()
+        && sort
+            .iter()
+            .all(|(j, _)| matches!(j.as_str(), "day" | "dr" | "cr" | "rawp"))
+        && (!sort.iter().any(|(j, _)| j == "rawp")
             || !c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM flows WHERE p%100=99)",
                 [],
@@ -492,15 +699,15 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
         if max >= 100000 && n > 1 && max as usize / 4096 < super::resources::budget().free {
             type Key = (i64, Option<i64>, Option<i64>, i64, Option<String>);
             let cmp = |a: &Key, b: &Key| {
-                for &(j, desc) in &q.sort {
-                    let ord = match j {
-                        0 => a.4.cmp(&b.4),
-                        6 => a.1.cmp(&b.1),
-                        7 => a.2.cmp(&b.2),
+                for (j, desc) in &sort {
+                    let ord = match j.as_str() {
+                        "day" => a.4.cmp(&b.4),
+                        "dr" => a.1.cmp(&b.1),
+                        "cr" => a.2.cmp(&b.2),
                         _ => a.3.cmp(&b.3),
                     };
                     if !ord.is_eq() {
-                        return if desc { ord.reverse() } else { ord };
+                        return if *desc { ord.reverse() } else { ord };
                     }
                 }
                 a.0.cmp(&b.0)
@@ -567,15 +774,14 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     if q.page == "凭证" && !q.voucher.is_empty() && t.ids.is_empty() {
         t.note = "没有匹配的主账凭证，请核对辅助账来源".into()
     }
-    if q.page == "分录清单" {
-        t.cols.extend(["核算单位".to_string(), "账簿".to_string()])
-    }
     Ok(t)
 }
 pub fn whole(c: &Connection, t: &Table, indices: impl Iterator<Item = usize>) -> Result<Table> {
     let mut keys = HashSet::new();
     let mut result = Table {
         cols: t.cols.clone(),
+        col_keys: t.col_keys.clone(),
+        dim_keys: t.dim_keys.clone(),
         lines: true,
         ..Default::default()
     };
@@ -585,7 +791,12 @@ pub fn whole(c: &Connection, t: &Table, indices: impl Iterator<Item = usize>) ->
         let v: String = if t.lines {
             key.query_row([t.ids[i].0], |r| r.get(0))?
         } else {
-            t.rows[i][8].clone()
+            let j = t
+                .keys()
+                .iter()
+                .position(|k| k == "voucherKey")
+                .ok_or_else(|| anyhow::anyhow!("缺少凭证标识"))?;
+            t.rows[i][j].clone()
         };
         if keys.insert(v.clone()) {
             let mut found = false;
@@ -597,4 +808,40 @@ pub fn whole(c: &Connection, t: &Table, indices: impl Iterator<Item = usize>) ->
         }
     }
     Ok(result)
+}
+
+pub fn voucher_catalog(c: &Connection, a: &Value) -> Result<Value> {
+    let Some(year) = a["year"].as_i64() else {
+        return Ok(
+            json!({"years":sets(c,"SELECT DISTINCT p/100 FROM entries WHERE k='J' ORDER BY 1")?.into_iter().map(|r|r[0].parse::<i64>()).collect::<Result<Vec<_>,_>>()?}),
+        );
+    };
+    ensure!((1900..=9999).contains(&year), "年度无效");
+    let mut cond = format!("k='J' AND p BETWEEN {} AND {}", year * 100, year * 100 + 99);
+    let list =
+        |sql: String| -> Result<Vec<String>> { Ok(sets(c, &sql)?.into_iter().flatten().collect()) };
+    let Some(raw) = a["rawp"].as_str() else {
+        return Ok(
+            json!({"periods":list(format!("SELECT DISTINCT rawp FROM entries WHERE {cond} ORDER BY p,rawp!=CAST(p AS TEXT),rawp"))?}),
+        );
+    };
+    cond += &format!(" AND rawp={}", quote(raw));
+    let Some(word) = a["word"].as_str() else {
+        return Ok(
+            json!({"words":list(format!("SELECT DISTINCT word FROM entries WHERE {cond} ORDER BY word"))?}),
+        );
+    };
+    cond += &format!(" AND word={}", quote(word));
+    if let Some(s) = a["search"].as_str() {
+        cond += &format!(" AND instr(no,{})>0", quote(s));
+    }
+    let offset = a["offset"].as_u64().unwrap_or(0).min(i64::MAX as u64);
+    let limit = a["limit"].as_u64().unwrap_or(512).clamp(1, 8192);
+    let count: i64 = c.query_row(
+        &format!("SELECT count(distinct v) FROM entries WHERE {cond}"),
+        [],
+        |r| r.get(0),
+    )?;
+    let numbers=sets(c,&format!("SELECT no,v FROM entries WHERE {cond} GROUP BY v ORDER BY no,v LIMIT {limit} OFFSET {offset}"))?.into_iter().map(|r|json!({"no":r[0],"v":r[1]})).collect::<Vec<_>>();
+    Ok(json!({"count":count,"numbers":numbers}))
 }

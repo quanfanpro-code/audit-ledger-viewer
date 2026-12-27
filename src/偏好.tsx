@@ -1,12 +1,17 @@
 import { createContext, useContext, useLayoutEffect, useState } from 'react'
+import { amount, units } from './format'
+export { units }
 const lightThemes = ['经典蓝', '青绿', '暖白']
 const options = {
   字体: ['Microsoft YaHei UI', '宋体', '等线'],
+  数字字体: ['Microsoft YaHei UI', 'Times New Roman'],
+  行高密度: ['标准', '紧凑', '舒适'],
+  负数红字: ['开启', '关闭'],
   字号: ['13', '14', '15', '16', '18'],
   主题: [...lightThemes, '深色'],
-  金额单位: ['元', '万元', '百万元', '亿元'],
-  小数位: ['自动', '0', '1', '2', '3', '4'],
-  零值: ['数字', '横线', '空白'],
+  金额单位: units,
+  小数位: ['2', '自动', '0', '1', '3', '4'],
+  零值: ['横线', '数字', '空白'],
   负数: ['负号', '括号'],
   操作提示: ['开启', '关闭'],
 }
@@ -18,8 +23,7 @@ const defaults = Object.fromEntries(
 ) as Preferences
 export const Display = createContext(defaults)
 export const useDisplay = () => useContext(Display)
-export const units = options.金额单位
-const scales = [1, 10000, 1000000, 100000000]
+export const density: Record<string, number> = { 紧凑: 26, 标准: 30, 舒适: 34 }
 export function useSettings() {
   const [prefs, set] = useState(() => {
     const p = { ...defaults, 浅色主题: defaults.主题 }
@@ -36,11 +40,31 @@ export function useSettings() {
   useLayoutEffect(() => {
     const root = document.documentElement
     root.dataset.theme = prefs.主题
+    const roman = prefs.数字字体 === 'Times New Roman'
+    root.style.setProperty(
+      '--font-num',
+      (roman ? "'Times New Roman', " : '') +
+        "'Microsoft YaHei UI', 'Segoe UI', sans-serif",
+    )
+    root.style.setProperty('--num-extra', roman ? '2px' : '0px')
+    root.style.setProperty('--size-base', prefs.字号 + 'px')
+    root.style.setProperty('--rh', density[prefs.行高密度] + 'px')
     root.style.colorScheme = dark ? 'dark' : 'light'
-  }, [prefs.主题, dark])
+  }, [prefs, dark])
+  useLayoutEffect(() => {
+    if (!open) return
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') show(false)
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [open])
   function change(next: Preferences) {
     const light = dark ? prefs.浅色主题 : prefs.主题
-    const updated = { ...next, 浅色主题: next.主题 === '深色' ? light : next.主题 }
+    const updated = {
+      ...next,
+      浅色主题: next.主题 === '深色' ? light : next.主题,
+    }
     set(updated)
     try {
       localStorage.setItem('显示偏好', JSON.stringify(updated))
@@ -78,7 +102,11 @@ export function useSettings() {
             >
               {options[k].map((v) => (
                 <option key={v} value={v}>
-                  {v === 'Microsoft YaHei UI' ? '微软雅黑' : v}
+                  {v === 'Microsoft YaHei UI'
+                    ? '微软雅黑'
+                    : v === 'Times New Roman'
+                      ? 'Times New Roman（新罗马）'
+                      : v}
                 </option>
               ))}
             </select>
@@ -99,23 +127,7 @@ export function amountText(
   p: Preferences,
   unit = p.金额单位,
 ) {
-  if (raw === '') return ''
-  const n = typeof raw === 'number' ? raw : Number(raw.replaceAll(',', ''))
-  if (!Number.isFinite(n)) return String(raw)
-  if (!n && p.零值 !== '数字') return p.零值 === '横线' ? '—' : ''
-  const v = n / scales[units.indexOf(unit)]
-  const digits = p.小数位 === '自动' ? null : Number(p.小数位)
-  const text =
-    digits === null && unit === '元' && typeof raw === 'string'
-      ? raw
-      : Math.abs(v).toLocaleString('zh-CN', {
-          minimumFractionDigits: digits ?? 2,
-          maximumFractionDigits: digits ?? 4,
-        })
-  if (n >= 0) return text
-  return p.负数 === '括号'
-    ? '(' + text.replace(/^-/, '') + ')'
-    : '-' + text.replace(/^-/, '')
+  return amount(raw, { ...p, 金额单位: unit }).text
 }
 export const monetary =
   /金额|余额$|借方发生|贷方发生|借方合计|贷方合计|净发生额|结转净额|可转余额|增值税|^借方$|^贷方$/

@@ -49,7 +49,7 @@ pub fn open(path: &Path) -> Result<Connection, String> {
             r.get::<_, i64>(0)
         });
         // WAL 会持久改写文件头，先拒绝不支持的版本。
-        if !matches!(version, Ok(1..=4)) {
+        if !matches!(version, Ok(1..=5)) {
             return Err("无法识别账套版本，请核对文件".into());
         }
     }
@@ -79,11 +79,18 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     if version == 1 || version == 2 {
         tx.execute_batch(include_str!("flows.sql"))?;
-    } else if !matches!(version, 3 | 4) {
+    } else if !matches!(version, 3..=5) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     if version < 4 {
         tx.execute_batch(include_str!("原始期间.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(
+            "ALTER TABLE marks ADD COLUMN tag TEXT NOT NULL DEFAULT '';
+            ALTER TABLE marks ADD COLUMN note TEXT NOT NULL DEFAULT '';
+            UPDATE schema_version SET version=5;",
+        )?;
     }
     tx.execute_batch(crate::closing::SCHEMA)?;
     // 旧版账套首次打开时更新自动结转，失败则和标记一起回滚。
@@ -120,6 +127,6 @@ fn reopen_and_rollback() {
     let version: i64 = db
         .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert!(open(Path::new("错误.xlsx")).is_err());
 }

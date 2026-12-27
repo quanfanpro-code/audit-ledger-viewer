@@ -1,0 +1,284 @@
+.compact-grid .row > .num,
+.compact-grid .header > button {
+  visibility: hidden;
+  padding: 0;
+  border: 0;
+}
+.compact-grid .row:not(.totals .row) > :nth-child(2) {
+  left: 0;
+}
+.compact-grid .row[data-row-kind='root'] {
+  background: var(--raised);
+  font-weight: 600;
+}
+.compact-grid
+  .row:is(
+    [data-row-kind='aux'],
+    [data-row-kind='unassigned'],
+    [data-row-kind='gap']
+  ) {
+  background: var(--hover);
+}
+.compact-grid
+  .row:is([data-row-kind='gap'], [data-row-kind='unassigned'])
+  .branch {
+  color: var(--warning, #a95415);
+}
+.branch {
+  padding-left: 38px;
+  border-left: 1px solid var(--edge);
+}
+.branch-toggle,
+.branch-space {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-right: 6px;
+  line-height: 15px;
+  vertical-align: middle;
+  border-radius: 4px;
+  color: var(--accent);
+}
+.compact-grid [data-field='name'] :is(small, select) {
+  color: var(--accent);
+  font-size: 12px;
+}
+.compact-grid [data-field='name'] select {
+  height: 23px;
+  padding: 0 2px;
+}
+.compact-grid .total-label {
+  font:
+    12px/28px 'Microsoft YaHei UI',
+    sans-serif;
+  overflow: auto !important;
+  scrollbar-width: none;
+}
+.compact-grid .balanced {
+  color: var(--success, #137652);
+}
+.compact-grid .total-label small {
+  font-size: 12px;
+  font-family: var(--font-num);
+  margin-left: 8px;
+}
+.compact-grid .totals :is([data-field='dir'], [data-field='openDir']) {
+  text-align: center;
+  font-family: inherit;
+}
+.real .filters.core {
+  gap: 4px;
+  padding: 0 5px;
+}
+.real .core > :is(select, button) {
+  padding: 0 5px;
+}
+.real .core > input {
+  flex: 1 1 96px;
+  min-width: 65px;
+  max-width: 200px;
+}
+.core > label {
+  display: inline-flex;
+  align-items: center;
+}
+.core .export-mode {
+  width: 76px;
+}
+.core .spacer {
+  min-width: 0;
+}
+.ledger-work {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  min-width: 0;
+}
+.account-tree {
+  width: 218px;
+  overflow: auto;
+  border-right: 1px solid var(--edge);
+  flex: none;
+}
+.account-tree button {
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 0;
+}
+.core [aria-pressed='true'],
+.account-tree [aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.core .aux-code {
+  width: 114px;
+}
+.compact-grid .row[data-row-kind='subtotal'] {
+  color: var(--accent);
+  background: var(--raised);
+  font-weight: 600;
+}
+.compact-grid .total-label:has(.status) {
+  overflow: visible !important;
+}
+.compact-grid [data-field='entryMark'] {
+  text-align: center;
+  padding-inline: 3px;
+}
+.compact-grid [data-field='entryMark'] input {
+  vertical-align: middle;
+  margin: 0;
+  cursor: pointer;
+}
+.compact-grid .row [data-field='no'] {
+  color: var(--accent);
+}
+.compact-grid .header [data-field='entryMark'] button {
+  padding: 0;
+  text-align: center;
+}
+.compact-grid .row [data-field='day'],
+.compact-grid .row [data-field='code'] {
+  padding-inline: 6px;
+}
+.compact-grid .header :is([data-field='day'], [data-field='code']) button {
+  padding-inline: 0;
+}
+.voucher-list {
+  width: 204px;
+  z-index: 10;
+}
+.voucher-list input {
+  position: sticky;
+  top: 0;
+  min-height: 27px;
+  background: var(--surface);
+}
+.voucher-list button {
+  height: 28px;
+}
+.ledger-work:has(.voucher-paper) {
+  background: var(--canvas);
+  padding: 10px;
+}
+.voucher-paper {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 13px 18px;
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  box-shadow: 0 4px 16px var(--shadow);
+  font-size: var(--size-base);
+  --money-col: clamp(142px, 14vw, 184px);
+}
+.paper-actions,
+.paper-caption,
+.uppercase {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+}
+.paper-actions strong,
+.uppercase span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paper-actions button {
+  height: 26px;
+  font-size: 12px;
+}
+.paper-actions label {
+  display: inline-flex;
+  align-items: center;
+}
+.voucher-paper h2 {
+  margin: 4px auto 9px;
+  letter-spacing: 8px;
+  font:
+    bold 23px SimSun,
+    serif;
+  border-bottom: 4px double var(--text);
+  padding: 0 6px 3px 14px;
+}
+.paper-caption {
+  justify-content: space-between;
+  color: var(--muted);
+  padding: 0 0 8px;
+}
+.paper-caption b {
+  color: var(--text);
+}
+.paper-lines {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--edge);
+  scrollbar-width: thin;
+  scroll-padding-block: 42px;
+}
+.paper-lines table {
+  border-spacing: 0;
+  border-collapse: separate;
+  table-layout: fixed;
+  font-size: inherit;
+  min-width: 830px;
+}
+.paper-lines table:has(th:nth-child(8)) {
+  min-width: 1320px;
+}
+.paper-lines :is(td, th) {
+  padding: 6px 9px;
+  height: 34px;
+  border-right: 1px solid var(--edge);
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.6;
+}
+.paper-lines :is(td, th):nth-last-child(-n + 2) {
+  text-align: right;
+  white-space: nowrap;
+}
+.paper-lines .source {
+  background: color-mix(in srgb, #e6aa28 21%, var(--surface));
+}
+.paper-lines .source td:first-child {
+  box-shadow: inset 3px 0 #dea02d;
+}
+.paper-lines .voucher-dims {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: calc(100% - 30px);
+  color: var(--muted);
+  font-size: 12px;
+  border-left: 1px solid var(--edge);
+  padding-left: 9px;
+}
+.paper-lines tfoot th {
+  top: auto;
+  bottom: 0;
+  border-top: 1px solid var(--edge);
+  border-bottom: 0;
+  height: 38px;
+}
+.uppercase {
+  padding-top: 11px;
+  font-weight: 600;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.uppercase span {
+  text-align: right;
+  font-weight: 400;
+  color: var(--muted);
+}

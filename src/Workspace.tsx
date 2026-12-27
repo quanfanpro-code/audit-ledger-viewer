@@ -1,11 +1,38 @@
+import { Dimensions } from './views/映射规则中心'
+import {
+  VoucherTools,
+  VoucherPaper,
+  directory,
+  type Directory,
+  type Hit,
+} from './views/凭证查阅'
+import {
+  JournalTools,
+  AccountTree,
+  journalFields,
+  journalNames,
+  journalWidths,
+  monthlyRows,
+  type Account,
+} from './views/序时账与明细'
+import { AuxTools, auxFields, crossSummary, auxWidths } from './views/辅助账'
+
 import { Display, type useSettings, amountText } from './偏好'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
-import { Grid, type Position } from './Grid'
-import { writeTable, type Rect, type Sort } from './ledger'
+import { PeriodPicker } from './components/PeriodPicker'
+import { Drawer } from './components/Drawer'
+import {
+  SourceDialog,
+  type Source,
+  type Actions,
+} from './components/ContextMenu'
+import { Grid, type Position, type RecordRow, type Total } from './Grid'
+import { withHeaders, writeTable, type Rect, type Sort } from './ledger'
 import {
   call,
-  ImportPanel, review,
+  ImportPanel,
+  review,
   Report,
   Templates,
   type Card,
@@ -16,8 +43,12 @@ import {
 import './workspace.css'
 import { Finance } from './Finance'
 import { Stage } from './Stage'
-import { Brand } from './Brand'
+import { Sidebar, pages } from './layout/Sidebar'
+import { TabBar, type Action, type Tab } from './layout/TabBar'
+import { types } from './Finance'
+import { useDisplay } from './偏好'
 type Book = {
+  revision: number
   org: string
   book: string
   path: string
@@ -28,8 +59,31 @@ type Book = {
   journalOnly: boolean
 }
 const estimateLabel = '无余额表时按期初为0推算'
-const estimateHelp = '默认关闭。仅在客户未提供余额表、可从建账时点按零起算时开启。逐年累计序时账，已有真实余额表的科目始终优先用原表。'
-type Info = {
+const estimateHelp =
+  '默认关闭。仅在客户未提供余额表、可从建账时点按零起算时开启。逐年累计序时账，已有真实余额表的科目始终优先用原表。'
+import {
+  project,
+  displayDims,
+  BalanceTools,
+  balanceRows,
+  balanceFields,
+  balanceNames,
+  balanceWidths,
+  balanceTotals,
+  accountCell,
+  type Totals,
+  units4,
+  decimal4,
+} from './views/科目余额表'
+export type Info = {
+  directory?: Directory
+  remark?: string
+  cross?: { closingDr: string; closingCr: string }
+  rows?: RecordRow[]
+  children?: Awaited<ReturnType<typeof balanceRows>>['children']
+  fullTotals?: Totals
+  filteredTotals?: Totals
+  colKeys?: string[]
   epoch: number
   cols: string[]
   lines: boolean
@@ -39,11 +93,28 @@ type Info = {
   note: string
   count: number
 }
-type Filter = {
+export type Filter = {
+  amountMode?: string
+  amountTol?: string
+  redOnly?: boolean
+  monthly?: boolean
+  unassigned?: string
+  optional?: string[]
+  party?: string
+  tree?: boolean
+  hideAllZero: boolean
+  levelMode: 'upto' | 'exact' | 'leaf'
+  custom?: boolean
+  quantity?: boolean
+  net?: boolean
+  auxOpen: Record<string, string>
+  exactAux?: boolean
+  exactCode?: boolean
   page: string
   from: number
   to: number
   sort: Sort
+  sortKeys?: [string, boolean][]
   code: string
   search: string
   number: string
@@ -63,27 +134,16 @@ type Filter = {
   full: boolean
   voucher: string
 }
-type View = { q: Filter; rects: Rect[]; position: Position }
-type Source = {
-  labels: string[]
-  row: string[]
-  file: string
-  sheet: string
-  line: number
-}
-const pages: Record<string, string> = {
-  余额: '科目余额表',
-  序时账: '序时账',
-  明细: '科目明细账',
-  辅助余额: '辅助余额表',
-  辅助明细: '辅助明细账',
-  凭证: '凭证查阅',
-  分录清单: '分录清单',
-  凭证清单: '凭证清单',
-  体检: '账套勾稽体检',
+type View = {
+  hits?: Hit[]
+  filtered?: boolean
+  subject?: string
+  q: Filter
+  rects: Rect[]
+  position: Position
 }
 const blank: Filter = {
-  page: '序时账',
+  page: '余额',
   from: 0,
   to: 0,
   sort: [],
@@ -99,6 +159,9 @@ const blank: Filter = {
   low: '',
   high: '',
   level: 1,
+  levelMode: 'upto',
+  hideAllZero: true,
+  auxOpen: {},
   expand: [],
   zero: false,
   idle: false,
@@ -111,14 +174,6 @@ const fresh = (q: Filter): View => ({
   rects: [],
   position: { top: 0, left: 0 },
 })
-const month = (n: number) =>
-  n ? String(n).slice(0, 4) + '-' + String(n).slice(4) : ''
-const text = (s: string) => s.replace('-', '')
-const menu = [
-  ['账簿', '余额', '序时账', '明细', '辅助余额', '辅助明细', '凭证'],
-  ['已勾选清单', '分录清单', '凭证清单'],
-  ['复核', '体检'],
-]
 const help = {
   导入前强制预览:
     '第一次导账会自动弹出识别确认卡，不必点这里。同格式的表再导入时，软件会记住列规则，没发现异常就直接导入。想每次都先看一眼确认卡，就从这里选文件。',
@@ -200,7 +255,8 @@ function NewBook({
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const stem = name.trim().replace(/\.auditbook$/i, '')
-  const preview = dir && stem && dir.replace(/\\$/, '') + '\\' + stem + '.auditbook'
+  const preview =
+    dir && stem && dir.replace(/\\$/, '') + '\\' + stem + '.auditbook'
 
   async function submit() {
     if (!dir) return setError('请选择账套存储目录')
@@ -239,16 +295,33 @@ function NewBook({
         }}
       >
         <strong id="new-title">新建账套</strong>
-        <p>这一步只用来选定空白账套文件（.auditbook）存在哪里、叫什么名字；建好后再导入客户的科目余额表和序时账。</p>
-        {error && <span role="alert" className="warn">{error}</span>}
-        <label htmlFor="book-dir">1. 账套存储目录{error && !dir && ' · 这里需要选择'}</label>
+        <p>
+          这一步只用来选定空白账套文件（.auditbook）存在哪里、叫什么名字；建好后再导入客户的科目余额表和序时账。
+        </p>
+        {error && (
+          <span role="alert" className="warn">
+            {error}
+          </span>
+        )}
+        <label htmlFor="book-dir">
+          1. 账套存储目录{error && !dir && ' · 这里需要选择'}
+        </label>
         <div>
-          <input aria-invalid={!!error && !dir} id="book-dir" readOnly value={dir} title={dir} placeholder="请选择文件夹" />
+          <input
+            aria-invalid={!!error && !dir}
+            id="book-dir"
+            readOnly
+            value={dir}
+            title={dir}
+            placeholder="请选择文件夹"
+          />
           <button type="button" disabled={busy} onClick={() => run(pickDir)}>
             选择文件夹
           </button>
         </div>
-        <label htmlFor="book-name">2. 账套名称{error && dir && ' · 这里需要填写'}</label>
+        <label htmlFor="book-name">
+          2. 账套名称{error && dir && ' · 这里需要填写'}
+        </label>
         <input
           id="book-name"
           aria-invalid={!!error && !!dir}
@@ -260,16 +333,81 @@ function NewBook({
             setError('')
           }}
         />
-        <small>{preview ? '将保存到 ' + preview : '自动补上 .auditbook 后缀'}</small>
+        <small>
+          {preview ? '将保存到 ' + preview : '自动补上 .auditbook 后缀'}
+        </small>
         <div>
-          <button type="button" disabled={busy} onClick={cancel}>取消</button>
-          <button className="primary" disabled={busy}>确定新建</button>
+          <button type="button" disabled={busy} onClick={cancel}>
+            取消
+          </button>
+          <button className="primary" disabled={busy}>
+            确定新建
+          </button>
         </div>
       </form>
     </dialog>
   )
 }
 
+type Sheet = Tab & {
+  view: View
+  stack: View[]
+  initial: string
+  stage: string
+  zoom: number
+  origin?: string
+  range?: [number, number]
+}
+function makeTab(name: string, view?: View): Sheet {
+  const stage = types.includes(name)
+    ? '财务分析'
+    : [
+          '资产负债表',
+          '利润表',
+          '业务活动表',
+          '收益及收益分配表',
+          '科目映射',
+        ].includes(name)
+      ? '财务报表'
+      : [
+            '对方科目分析',
+            '分配明细',
+            '损益结转核对',
+            '体检',
+            '凭证清单',
+            '分录清单',
+            '重分类规则',
+            '跨年科目对照',
+            '月间分析',
+            '往来重分类',
+          ].includes(name)
+        ? name
+        : ''
+  return {
+    id: crypto.randomUUID(),
+    title: pages[name] ?? name,
+    pinned: false,
+    initial: name,
+    stage,
+    view: view ?? fresh({ ...blank, page: name }),
+    stack: [],
+    zoom: 1,
+  }
+}
+function caption({ q, subject }: View) {
+  if (q.voucher) {
+    try {
+      return JSON.parse(q.voucher).slice(-2).filter(Boolean).join('-')
+    } catch {
+      return q.voucher
+    }
+  }
+  return (
+    (displayDims(q.aux) || subject || q.code || q.number || q.search || '') +
+    (q.aux || q.code || q.number || q.search ? ' · ' : '') +
+    (pages[q.page] ?? q.page)
+  )
+}
 export function Workspace({
   demo,
   display,
@@ -281,45 +419,25 @@ export function Workspace({
   const [creating, setCreating] = useState(false)
   const [guide, setGuide] = useState(false)
   const { prefs, dialog, show, themeButton } = display
-  const fmt = (x?: number | null) => (x == null ? '—' : amountText(x, prefs))
-  const [override, adjust] = useState<boolean>()
-  const [range, setRange] = useState<[number, number]>()
-  const [stage, setStage] = useState(''),
-    [resume, setResume] = useState('')
-  const Panel = stage === '财务分析' ? Finance : Stage
-  const [book, setBook] = useState<Book>(),
-    [info, setInfo] = useState<Info>(),
-    [view, setView] = useState<View>(fresh(blank))
-  const { q, rects } = view,
-    page = q.page,
-    epoch = info?.epoch
-  const [stack, back] = useState<View[]>([]),
-    tabs = useRef<Record<string, View>>({})
+
+  const [book, setBook] = useState<Book>()
+  const [tabs, setTabs] = useState<Sheet[]>([]),
+    [active, activate] = useState(''),
+    [closed, remember] = useState<Sheet>()
+  const [focus, toggle] = useState(false),
+    [other, pair] = useState('')
+  const [badges, count] = useState({ checks: 0, pending: 0, profit: '利润表' })
+  const current = tabs.find((t) => t.id === active)
+  const [settings, configure] = useState(false)
   const [rules, setRules] = useState<string[][]>([])
   const [busy, setBusy] = useState(''),
     [error, err] = useState(''),
-    [message, msg] = useState(''),
-    [zoom, scale] = useState(1)
+    [message, msg] = useState('')
   const [cards, showCards] = useState<Card[]>(),
     [importError, setImportError] = useState<string>(),
     [trial, setTrial] = useState<Trial>(),
     [report, result] = useState<Trial>(),
     [history, templates] = useState<History>()
-  const [stat, stats] = useState<Record<string, number>>(),
-    [find, number] = useState(''),
-    [choices, choose] = useState<string[][]>(),
-    [source, locate] = useState<Source>()
-  const [settings, configure] = useState(false),
-    [mode, scope] = useState('全部筛选结果'),
-    [job, task] = useState(''),
-    [large, warn] = useState<number>(),
-    [markVersion, refresh] = useState(0)
-  const composing = useRef(false),
-    ticket = useRef(0),
-    cancel = useRef(false),
-    timer = useRef(0),
-    selection = useRef<Rect[]>([])
-  const isBalance = page === '余额' || page === '辅助余额'
   function run(fn: () => Promise<void>, title = '正在处理…') {
     err('')
     setBusy(title)
@@ -327,98 +445,144 @@ export function Workspace({
       .catch((e) => err(String(e)))
       .finally(() => setBusy(''))
   }
-  async function load(next: View) {
-    clearTimeout(timer.current)
-    const n = ++ticket.current
-    setView(next)
-    selection.current = next.rects
-    stats(undefined)
-    setInfo(undefined)
-    msg('')
-    const data = await call<Info>('query', { q: next.q })
-    if (n !== ticket.current) return
-    setInfo(data)
-    scope(next.rects.length ? '选区' : '全部筛选结果')
+
+  function select(id: string) {
+    if (other === id) pair(active)
+    activate(id)
   }
-  function go(next: View) {
-    run(() => load(next), '正在查询…')
+  function add(t: Sheet) {
+    setTabs((old) => [...old, t])
+    select(t.id)
   }
-  function update(patch: Partial<Filter>, delay = false) {
-    const next = fresh({ ...q, ...patch })
-    setView(next)
-    clearTimeout(timer.current)
-    if (composing.current) return
-    if (delay) timer.current = window.setTimeout(() => go(next), 400)
-    else go(next)
-  }
-  function navigate(name: string, params?: Partial<Filter>) {
-    setStage('')
-    if (!params) setResume('')
-    const origin = { ...view, rects: selection.current }
-    tabs.current[page] = origin
-    if (params) back([...stack, origin])
-    else back([])
-    const prior = tabs.current[name]
-    go(
-      !params && prior && prior.q.from === q.from && prior.q.to === q.to
-        ? prior
-        : fresh({ ...blank, from: q.from, to: q.to, page: name, ...params }),
+  function navigate(name: string, force = false) {
+    const prev = tabs.find(
+      (t) => (t.stage ? t.initial : t.view.q.page) === name,
     )
-  }
-  function previous() {
-    const last = stack.at(-1)
-    if (last) {
-      back(stack.slice(0, -1))
-      go(last)
+    if (!force && prev) return select(prev.id)
+    const t = makeTab(name)
+    if (current && !t.stage) {
+      t.view.q.from = current.view.q.from
+      t.view.q.to = current.view.q.to
     }
+    add(t)
   }
+  function act(id: string, action: Action) {
+    const tab = tabs.find((t) => t.id === id)
+    if (action === '恢复' && closed) {
+      add(closed)
+      remember(undefined)
+      return
+    }
+    if (!tab) return
+    if (action === '切换') return select(id)
+    if (action === '复制')
+      return add({
+        ...structuredClone(tab),
+        id: crypto.randomUUID(),
+        pinned: false,
+      })
+    if (action === '固定')
+      return setTabs((old) =>
+        old
+          .map((t) => (t === tab ? { ...t, pinned: !t.pinned } : t))
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
+      )
+    const keep = tabs.filter(
+      (t) => t.pinned || (action === '关闭' ? t.id !== id : t.id === id),
+    )
+    if (keep.length === tabs.length) return
+    remember(tabs.filter((t) => !keep.includes(t)).at(-1))
+    if (!keep.length) keep.push(makeTab('余额'))
+    setTabs(keep)
+    if (!keep.some((t) => t.id === active)) activate(keep.at(-1)!.id)
+    pair('')
+  }
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (document.querySelector('.veil,dialog[open]')) return
+      if (e.key === 'F11') toggle((x) => !x)
+      else if (e.ctrlKey && e.key.toLowerCase() === 'w') act(active, '关闭')
+      else if (e.ctrlKey && e.key === 'Tab' && tabs.length)
+        select(
+          tabs[
+            (tabs.findIndex((t) => t.id === active) +
+              (e.shiftKey ? -1 : 1) +
+              tabs.length) %
+              tabs.length
+          ].id,
+        )
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
+  useEffect(() => {
+    if (!book) return
+    const refreshBook = () =>
+      void call<Book>('info')
+        .then((next) => {
+          if (next?.path === book.path) setBook(next)
+        })
+        .catch((e) => err(String(e)))
+    window.addEventListener('ledger-revision', refreshBook)
+    return () => window.removeEventListener('ledger-revision', refreshBook)
+  }, [book])
+  useEffect(() => {
+    if (!book?.periods.length) return
+    let alive = true
+    const from = Math.max(book.start, Math.floor(book.end / 100) * 100 + 1)
+    void call<{ pending?: unknown[]; title: string }>('reports', {
+      from,
+      to: book.end,
+      readOnly: true,
+    })
+      .then((r) => {
+        if (alive)
+          count((x) => ({
+            ...x,
+            pending: r.pending?.length ?? 0,
+            profit: r.title || '利润表',
+          }))
+      })
+      .catch(() => {})
+    void (async () => {
+      const tabId = 'issues'
+      const result = await call<Info>('query', { tabId, q: { page: '体检' } })
+      let checks = 0
+      for (let index = 0; alive && index < result.count; index += 512) {
+        const rows = await readPage(tabId, result.epoch, index)
+        checks += rows.filter(
+          (r) => r[result.colKeys?.indexOf('result') ?? 2] !== '相符',
+        ).length
+      }
+      if (alive) count((x) => ({ ...x, checks }))
+    })().catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [book])
   async function manage(op: string, args?: object) {
     const b = await call<Book | null>(op, args)
     if (!b && op !== 'close') return
-    clearTimeout(timer.current)
-    ticket.current++
-    tabs.current = {}
-    setStage('')
-    setResume('')
-    adjust(undefined)
-    setRange(undefined)
+    if (op === 'open' && book && b?.revision === book.revision) return
+    const tab = makeTab('余额')
+    setTabs(b?.periods.length ? [tab] : [])
+    activate(tab.id)
+    remember(undefined)
+    pair('')
+    toggle(false)
     setBook(b ?? undefined)
-    setInfo(undefined)
-    back([])
     msg('')
-    number('')
-    stats(undefined)
-    setView(fresh(blank))
-    selection.current = []
-    if (b) await load(fresh(blank))
+    count({ checks: 0, pending: 0, profit: '利润表' })
     if (op === 'new') {
       setCreating(false)
       collapse(false)
     }
   }
   useEffect(() => {
-    run(() => manage('startup'))
+    if ('__TAURI_INTERNALS__' in window) run(() => manage('startup'))
   }, [])
-  useEffect(() => {
-    stats(undefined)
-    if (!epoch || !rects.length) return
-    let active = true
-    const id = setTimeout(
-      () =>
-        void call<Record<string, number>>('stats', { epoch, rects })
-          .then((x) => {
-            if (active) stats(x)
-          })
-          .catch((e) => {
-            if (active) err(String(e))
-          }),
-      130,
-    )
-    return () => {
-      active = false
-      clearTimeout(id)
-    }
-  }, [rects, epoch])
   async function finish(
     key: string,
     auto?: boolean,
@@ -430,7 +594,7 @@ export function Workspace({
     showCards(undefined)
     setTrial(undefined)
     templates(undefined)
-    setInfo(undefined)
+
     await manage('info')
     result(t)
   }
@@ -447,167 +611,9 @@ export function Workspace({
   async function getTemplates() {
     templates(await call<History>('history'))
   }
-  async function voucher(id = 0) {
-    const rows = await call<string[][]>('candidates', {
-      key: q.voucher,
-      no: find,
-      id,
-    })
-    if (!rows.length) {
-      msg('未找到对应凭证')
-      return
-    }
-    if (rows.length === 1) openVoucher(rows[0][0])
-    else choose(rows)
-  }
-  function openVoucher(key: string) {
-    choose(undefined)
-    if (page === '凭证') update({ voucher: key })
-    else navigate('凭证', { voucher: key })
-  }
-  function toggle(r: string[], j: number) {
-    const line = info?.cols[j] === '分录'
-    const key =
-      page === '凭证清单' ? r[8] : r[(info?.cols.length ?? 23) + (line ? 0 : 1)]
-    run(async () => {
-      await call('mark', { kind: line ? '分录' : '凭证', key, epoch })
-      if (page.endsWith('清单')) await load({ ...view, rects: [] })
-      else refresh((x) => x + 1)
-      msg('勾选已保存')
-    })
-  }
-  function sourceAt(id: string, line: string) {
-    if (+id > 0)
-      run(async () =>
-        locate(await call<Source>('source', { id: +id, index: +line })),
-      )
-  }
-  function open(r: string[], j: number) {
-    const col = info?.cols[j] ?? ''
-    if (page === '体检') {
-      if (j === 4 && r[4]) openVoucher(r[4])
-      else if (j === 3 && r[3]) navigate('明细', { code: r[3] })
-      else sourceAt(r[5], r[6])
-      return
-    }
-    if (isBalance) {
-      if (j >= 14) {
-        sourceAt(r[14], r[15])
-        return
-      }
-      if (j === 2 && page === '余额') {
-        expand(r[0])
-        return
-      }
-      const aux = page === '辅助余额' || j === 3
-      navigate(aux ? '辅助明细' : '明细', {
-        code: r[0],
-        aux: r[3].replaceAll('；', ' '),
-        side: j === 6 ? '借' : j === 7 ? '贷' : '',
-      })
-      return
-    }
-    if (page === '凭证清单') {
-      openVoucher(r[8])
-      return
-    }
-    if (j === 2 || j === 3) {
-      navigate(page === '凭证' ? '明细' : '余额', {
-        code: r[2],
-        level: 99,
-        ...(page === '凭证' ? { from: 0, to: 0 } : {}),
-      })
-      return
-    }
-    if (j === 5 && r[5]) {
-      navigate('辅助明细', { code: r[2] })
-      return
-    }
-    if (j >= 17 && j <= 19) {
-      sourceAt(r.at(-1)!, r[19])
-      return
-    }
-    if (!['分录', '整张'].includes(col)) openVoucher(r.at(-2)!)
-  }
-  function expand(code: string) {
-    update({
-      expand: q.expand.includes(code)
-        ? q.expand.filter((v) => v !== code)
-        : [...q.expand, code],
-    })
-  }
-  async function output(copy: boolean, format?: string) {
-    if (!info || job) return
-    cancel.current = false
-    err('')
-    msg('')
-    task(copy ? '准备复制…' : '准备导出…')
-    const a = { epoch, rects, mode, format }
-    try {
-      if (copy) {
-        const count = await call<number>('copyStart', a)
-        const parts: string[] = []
-        for (let i = 0; i < count; i += 4096) {
-          if (cancel.current) throw Error('已取消复制')
-          task('复制 ' + i.toLocaleString() + ' / ' + count.toLocaleString())
-          parts.push(await call<string>('copyChunk', { index: i, epoch }))
-        }
-        if (cancel.current) throw Error('已取消复制')
-        const values = parts.join('').slice(0, -2)
-        await writeTable(values)
-        const warning = /(?:^|[\t\n])-?\d[\d.]{15,}(?=[\t\r]|$)/.test(values)
-        msg(
-          '已复制 ' +
-            count.toLocaleString() +
-            ' 行' +
-            (warning ? '，超精度数字保留文本，请核对 Excel 格式' : ''),
-        )
-      } else {
-        const progress = new Channel<number>()
-        progress.onmessage = (n) =>
-          task('导出已处理 ' + n.toLocaleString() + ' 行')
-        const out = await invoke<{
-          path: string
-          count: number
-          large?: number
-        } | null>('save_table', { a, progress })
-        if (out?.large) {
-          warn(out.large)
-          return
-        }
-        msg(out ? '已导出 ' + out.count + ' 行至 ' + out.path : '已取消导出')
-      }
-    } catch (e) {
-      err(String(e))
-    } finally {
-      task('')
-    }
-  }
-  function filter(k: keyof Filter, label: string, type = 'text') {
-    return (
-      <input
-        aria-label={label}
-        placeholder={label}
-        type={type}
-        value={String(q[k])}
-        onCompositionStart={() => {
-          composing.current = true
-        }}
-        onCompositionEnd={(e) => {
-          composing.current = false
-          update({ [k]: e.currentTarget.value }, true)
-        }}
-        onChange={(e) => update({ [k]: e.target.value }, true)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing) update({})
-        }}
-      />
-    )
-  }
   const button = (label: string, op: string) => (
     <button onClick={() => run(() => manage(op))}>{label}</button>
   )
-  const selected = Boolean(rects.length)
   return (
     <Display.Provider value={prefs}>
       <div
@@ -616,133 +622,100 @@ export function Workspace({
         style={{ fontFamily: prefs.字体, fontSize: +prefs.字号 }}
       >
         {dialog}
-        <aside className={small ? 'small' : ''}>
-          <Brand small={small} toggle={() => collapse(!small)} />
-          <nav hidden={small}>
-            {book && (
-              <>
-                <section>
-                  <button className="import" onClick={() => setGuide(true)}>
-                    导入账簿
-                  </button>
-                  <HelpButton
-                    label="导入前强制预览"
-                    onClick={() => run(() => pick(true))}
-                  />
-                  <HelpButton
-                    label="导入结构映射"
-                    onClick={() => run(getTemplates)}
-                  />
-                </section>
-                <section>
-                  <div className="group">报表与分析</div>
-                  {[
-                    '财务分析',
-                    '财务报表',
-                    '往来重分类',
-                    '月间分析',
-                    '对方科目分析',
-                  ].map((n) => (
-                    <button
-                      className={stage === n ? 'current' : ''}
-                      disabled={!book.periods.length}
-                      key={n}
-                      onClick={() => {
-                        setResume('')
-                        setStage(n)
-                      }}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </section>
-                {menu.map(([title, ...items]) => (
-                  <section key={title}>
-                    <div className="group">{title}</div>
-                    {items.map((name) => (
-                      <button
-                        key={name}
-                        disabled={!book.periods.length}
-                        className={book.periods.length && !stage && page === name ? 'current' : ''}
-                        onClick={() => navigate(name)}
-                      >
-                        {pages[name]}
-                      </button>
-                    ))}
-                  </section>
-                ))}
-              </>
-            )}
-            <section>
-              <div className="group">设置</div>
-              <button onClick={() => show(true)}>显示偏好</button>
-              {book && (
-                <HelpButton
-                  label="单位与辅助维度"
-                  onClick={() =>
-                    run(async () => {
-                      const h = await call<History>('history')
-                      setRules(h.rules)
-                      configure(true)
-                    })
-                  }
-                />
-              )}
+        <TabBar
+          name={
+            book?.org ||
+            book?.book ||
+            book?.path.split('\\').at(-1) ||
+            '超级小账套'
+          }
+          items={tabs}
+          active={active}
+          act={act}
+          compare={!!other}
+          focus={focus}
+          toggle={() => toggle(!focus)}
+          theme={themeButton}
+          restore={!!closed}
+          split={() =>
+            pair(other ? '' : (tabs.find((t) => t.id !== active)?.id ?? ''))
+          }
+        >
+          {book && (
+            <>
+              <strong title={book.path}>
+                {book.org} {book.book}
+              </strong>
+              <button onClick={() => setGuide(true)}>导入账簿</button>
+              <HelpButton
+                label="导入前强制预览"
+                onClick={() => run(() => pick(true))}
+              />
+              <HelpButton
+                label="导入结构映射"
+                onClick={() => run(getTemplates)}
+              />
+              <HelpButton
+                label="单位与辅助维度"
+                onClick={() =>
+                  run(async () => {
+                    const h = await call<History>('history')
+                    setRules(h.rules)
+                    configure(true)
+                  })
+                }
+              />
+            </>
+          )}
+          <button onClick={() => setCreating(true)}>新建账套</button>
+          {button(book ? '切换账套' : '打开账套', 'open')}
+          {book && (
+            <>
               <button
                 onClick={() =>
                   run(async () => {
-                    await manage('close')
-                    demo()
+                    const path = await call<string>('pack')
+                    if (path) msg('已另存至 ' + path)
                   })
                 }
               >
-                性能演示
+                另存完整账套
               </button>
-            </section>
-          </nav>
-          <div className="version" hidden={small}>离线查阅 · {prefs.金额单位}</div>
-        </aside>
-        <main>
-          <header>
-            {book ? (
-              <>
-                <strong title={book.path}>
-                  {book.org || book.path.split('\\').at(-1)}　{book.book}
-                </strong>
-                <div className="spacer" />
-                <button onClick={() => setCreating(true)}>新建</button>
-                {button('切换账套', 'open')}
-                <button
-                  onClick={() =>
-                    run(async () => {
-                      const p = await call<string>('pack')
-                      if (p) msg('已另存至 ' + p)
-                    })
-                  }
-                >
-                  另存完整账套
-                </button>
-                {button('关闭', 'close')}
-              </>
-            ) : (
-              <>
-                <strong>工作台</strong>
-                <div className="spacer" />
-                <span className="badge">本机存储</span>
-              </>
-            )}
-            {themeButton}
-          </header>
-          {book?.estimate &&
-            !!book.periods.length &&
-            (stage
-              ? stage !== '对方科目分析'
-              : isBalance || ['明细', '辅助明细', '体检'].includes(page)) && (
-              <div className="estimate-notice" role="note">
-                <strong>已开启按期初为0推算</strong>
-                有余额表的科目优先用原表，其余按序时账跨年滚算。请结合建账时点核实期初。
-              </div>
-            )}
+              {button('关闭账套', 'close')}
+            </>
+          )}
+          <button
+            onClick={() =>
+              run(async () => {
+                await manage('close')
+                demo()
+              })
+            }
+          >
+            性能演示
+          </button>
+          <button onClick={() => show(true)}>显示偏好</button>
+        </TabBar>
+        <div className="desk">
+          {!focus && (
+            <Sidebar
+              small={
+                small ||
+                !!(current?.view.q.page === '明细' && current.view.q.tree)
+              }
+              fold={() => collapse(!small)}
+              current={
+                current?.stage ? current.initial : (current?.view.q.page ?? '')
+              }
+              open={navigate}
+              ready={!!book?.periods.length}
+              {...badges}
+              settings={() => show(true)}
+              importBook={
+                book && !book.periods.length ? () => setGuide(true) : undefined
+              }
+            />
+          )}
           {!book ? (
             <div className="welcome">
               <div className="eyebrow">单体账套　/　离线复核</div>
@@ -752,7 +725,8 @@ export function Workspace({
                 <br />
                 第二步：建好账套后，点“导入账簿”，选择客户的科目余额表和序时账。辅助账可稍后补导。
                 <br />
-                已有 .auditbook 账套文件可直接点击“打开账套”，接续上次的勾选记录。
+                已有 .auditbook
+                账套文件可直接点击“打开账套”，接续上次的勾选记录。
               </p>
               <button className="primary" onClick={() => setCreating(true)}>
                 新建账套
@@ -770,413 +744,49 @@ export function Workspace({
               </button>
               {message && <p role="status">{message}</p>}
             </div>
-          ) : stage ? (
-            <Panel
-              override={override}
-              adjust={adjust}
-              range={range}
-              setRange={setRange}
-              key={stage + book.estimate}
-              name={stage}
-              start={book.start}
-              end={book.end}
-              source={sourceAt}
-              close={() => setStage('')}
-              drill={(params) => {
-                setResume(stage)
-                navigate(
-                  params.voucher ? '凭证' : params.aux ? '辅助明细' : '明细',
-                  params,
-                )
-              }}
-            />
           ) : (
-            <>
-              <div className="tabs">
-                {resume && (
-                  <button onClick={() => setStage(resume)}>返回{resume}</button>
-                )}
-                <button disabled={!stack.length} onClick={previous}>
-                  返回
-                </button>
-                <button className="active">{pages[page]}</button>
-                {Object.keys(tabs.current)
-                  .filter((x) => x !== page)
-                  .slice(-4)
-                  .map((x) => (
-                    <button key={x} onClick={() => navigate(x)}>
-                      {pages[x]}
-                    </button>
-                  ))}
-                <div className="spacer" />
-                <select
-                  aria-label="缩放"
-                  value={zoom}
-                  onChange={(e) => scale(+e.target.value)}
+            tabs.map((tab) => {
+              const visible = active === tab.id || other === tab.id
+              return (
+                <main
+                  key={tab.id}
+                  hidden={!visible}
+                  className={tab.id === active ? 'front' : ''}
+                  onPointerDownCapture={() => {
+                    if (tab.id !== active) select(tab.id)
+                  }}
                 >
-                  {[0.85, 1, 1.15, 1.3, 1.5].map((x) => (
-                    <option key={x} value={x}>
-                      {Math.round(x * 100)}%
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="panel">
-                <div className="tools filters">
-                  {page !== '凭证' && (
-                    <>
-                      <input
-                        aria-label="起始月份"
-                        type="month"
-                        value={month(q.from || book.start)}
-                        onChange={(e) =>
-                          update({ from: +text(e.target.value) }, true)
-                        }
-                      />{' '}
-                      至
-                      <input
-                        aria-label="截止月份"
-                        type="month"
-                        value={month(q.to || book.end)}
-                        onChange={(e) =>
-                          update({ to: +text(e.target.value) }, true)
-                        }
-                      />
-                      {page !== '体检' && filter('code', '科目编码')}
-                      {filter(
-                        'search',
-                        page === '体检' ? '搜索检查结果' : '编码或名称',
-                      )}
-                      {page !== '体检' &&
-                        page !== '余额' &&
-                        filter('aux', '辅助项目 · 空格组合')}
-                      {!isBalance && (
-                        <>
-                          {page !== '体检' && filter('number', '凭证字号')}
-                          {filter(
-                            'include',
-                            page === '体检' ? '差异包含' : '摘要包含',
-                          )}
-                          {filter('exclude', '排除')}
-                          {page !== '体检' && (
-                            <>
-                              <label>起始日 {filter('start', '起始日', 'date')}</label>
-                              <label>截止日 {filter('end', '截止日', 'date')}</label>
-                              <select
-                                value={q.side}
-                                onChange={(e) =>
-                                  update({ side: e.target.value })
-                                }
-                              >
-                                <option value="">借贷方向</option>
-                                <option>借</option>
-                                <option>贷</option>
-                              </select>
-                              {filter('low', '最低金额')}
-                              {filter('high', '最高金额')}
-                            </>
-                          )}
-                        </>
-                      )}
-                      {isBalance && (
-                        <>
-                          {page === '余额' && (
-                            <>
-                              <button
-                                onClick={() => update({ level: 1, expand: [] })}
-                              >
-                                回到一级
-                              </button>
-                              <select
-                                value={q.level}
-                                onChange={(e) =>
-                                  update({ level: +e.target.value, expand: [] })
-                                }
-                              >
-                                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 99].map((x) => (
-                                  <option key={x} value={x}>
-                                    {x === 99
-                                      ? '全部级次'
-                                      : '展开至 ' + x + ' 级'}
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                disabled={!selected}
-                                onClick={() =>
-                                  run(async () => {
-                                    const [r] = await call<string[][]>('page', {
-                                      epoch,
-                                      index: rects[0][0],
-                                    })
-                                    expand(r[0])
-                                  })
-                                }
-                              >
-                                展开 / 收起
-                              </button>
-                              <button
-                                disabled={!selected}
-                                onClick={() =>
-                                  run(async () => {
-                                    const [r] = await call<string[][]>('page', {
-                                      epoch,
-                                      index: rects[0][0],
-                                    })
-                                    navigate('辅助余额', { code: r[0] })
-                                  })
-                                }
-                              >
-                                联查辅助账
-                              </button>
-                            </>
-                          )}
-                          {(['zero', 'idle', 'full'] as const).map((k, i) => (
-                            <label key={k}>
-                              <input
-                                type="checkbox"
-                                checked={q[k]}
-                                onChange={(e) =>
-                                  update({ [k]: e.target.checked })
-                                }
-                              />
-                              {['隐藏零余额', '隐藏无发生', '显示全称'][i]}
-                            </label>
-                          ))}
-                          <label
-                            className="estimate-switch"
-                            title={estimateHelp}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={book.estimate}
-                              disabled={!!busy}
-                              onChange={(e) => {
-                                const estimate = e.target.checked
-                                run(async () => {
-                                  setBook(
-                                    await call<Book>('config', { estimate }),
-                                  )
-                                  await load(fresh(q))
-                                })
-                              }}
-                            />
-                            {estimateLabel}
-                          </label>
-                        </>
-                      )}
-                      {page === '凭证清单' && (
-                        <label>
-                          <input
-                            type="checkbox"
-                            checked={q.direct}
-                            onChange={(e) =>
-                              update({ direct: e.target.checked })
-                            }
-                          />
-                          仅直接勾选
-                        </label>
-                      )}
-                      <button onClick={() => update({ ...blank, page })}>
-                        重置
-                      </button>
-                    </>
-                  )}
-                  {page === '凭证' && (
-                    <>
-                      <button onClick={() => run(() => voucher(-1))}>
-                        上一张
-                      </button>
-                      <button onClick={() => run(() => voucher(1))}>
-                        下一张
-                      </button>
-                      <input
-                        value={find}
-                        placeholder="凭证号或凭证字号"
-                        onChange={(e) => number(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.nativeEvent.isComposing)
-                            run(() => voucher())
-                        }}
-                      />
-                      <button onClick={() => run(() => voucher())}>
-                        按号直达
-                      </button>
-                      {q.voucher && (
-                        <>
-                          <b>{JSON.parse(q.voucher).join('　')}</b>
-                          <button
-                            onClick={() =>
-                              run(async () => {
-                                await call('mark', {
-                                  kind: '凭证',
-                                  key: q.voucher,
-                                  epoch,
-                                })
-                                refresh((x) => x + 1)
-                              })
-                            }
-                          >
-                            勾选 / 取消整张凭证
-                          </button>
-                        </>
-                      )}
-                    </>
-                  )}
-                </div>
-                <div className="tools actions">
-                  <button onClick={() => update({ sort: [] })}>恢复原序</button>
-                  {info?.lines && (
-                    <button
-                      title="勾选当前选区第一行。也可点击右侧分录列"
-                      disabled={!selected}
-                      onClick={() =>
-                        run(async () => {
-                          const [row] = await call<string[][]>('page', {
-                            epoch,
-                            index: rects[0][0],
-                          })
-                          toggle(row, 20)
-                        })
-                      }
-                    >
-                      勾选分录
-                    </button>
-                  )}
-                  {page === '凭证清单' && (
-                    <button
-                      disabled={!selected}
-                      onClick={() =>
-                        run(async () => {
-                          const [row] = await call<string[][]>('page', {
-                            epoch,
-                            index: rects[0][0],
-                          })
-                          toggle(row, 21)
-                        })
-                      }
-                    >
-                      切换整张勾选
-                    </button>
-                  )}
-                  <select value={mode} onChange={(e) => scope(e.target.value)}>
-                    {[
-                      '选区',
-                      '全部筛选结果',
-                      '整表',
-                      ...(info?.lines ? ['所选分录', '完整凭证'] : []),
-                    ].map((m) => (
-                      <option key={m}>{m}</option>
-                    ))}
-                  </select>
-                  <button
-                    disabled={!info?.count || !!job}
-                    onClick={() => void output(true)}
-                  >
-                    复制
-                  </button>
-                  <button
-                    className="primary"
-                    disabled={!info?.count || !!job}
-                    onClick={() => void output(false)}
-                  >
-                    导出 XLSX
-                  </button>
-                  <div className="spacer" />
-                  <b>{info?.count.toLocaleString() ?? 0} 行</b>
-                  {page.includes('明细') && <span>期初 {fmt(info?.open)}</span>}
-                  {(info?.lines || page === '凭证清单') && (
-                    <>
-                      <span>筛选借方 {fmt(info?.debit)}</span>
-                      <span>贷方 {fmt(info?.credit)}</span>
-                    </>
-                  )}
-                </div>
-                {info && (
-                  <Grid
-                    key={epoch + '-' + markVersion}
-                    epoch={info.epoch}
-                    count={info.count}
-                    rects={rects}
-                    setRects={(r) => {
-                      selection.current = r
-                      setView((old) => ({ ...old, rects: r }))
-                      scope(r.length ? '选区' : '全部筛选结果')
-                    }}
-                    sort={q.sort}
-                    onSort={(sort) => update({ sort })}
-                    error={err}
-                    zoom={zoom}
-                    copy={() => {
-                      if (selected) void output(true)
-                    }}
-                    live={{
-                      columns: info.cols,
-                      title: pages[page],
-                      position: view.position,
-                      load: (index) => call('page', { epoch, index }),
-                      open,
-                      toggle,
-                    }}
+                  <Pane
+                    templates={() => run(getTemplates)}
+                    focusMode={focus}
+                    compare={!!other && visible}
+                    tab={tab}
+                    active={tab.id === active}
+                    visible={visible}
+                    book={book}
+                    setBook={setBook}
+                    close={() => act(tab.id, '关闭')}
+                    add={add}
+                    updateTab={(patch) =>
+                      setTabs((old) =>
+                        old.map((t) =>
+                          t.id === tab.id ? { ...t, ...patch } : t,
+                        ),
+                      )
+                    }
+                    backTo={(id) => tabs.some((t) => t.id === id) && select(id)}
                   />
-                )}
-                <footer>
-                  <div>
-                    {job ? (
-                      <>
-                        <b>{job}</b>
-                        <button
-                          onClick={() => {
-                            cancel.current = true
-                            void invoke('stop_job')
-                          }}
-                        >
-                          取消任务
-                        </button>
-                      </>
-                    ) : (
-                      <small>
-                        {isBalance && book.journalOnly && !book.estimate
-                          ? '已导入序时账，尚无科目余额表。如需估算，可勾选“无余额表时按期初为0推算”。'
-                          : info?.note}　
-                        {message ||
-                          (prefs.操作提示 === '关闭'
-                            ? ''
-                            : page === '体检'
-                              ? '双击科目编码查明细，双击凭证标识看整张凭证，有来源行号时可双击查看原表。'
-                              : isBalance
-                                ? '双击级次展开，双击金额查对应方向明细'
-                                : '双击凭证字号查看整张凭证，双击科目反查，Shift 追加排序')}
-                      </small>
-                    )}
-                  </div>
-                  <div>
-                    {['sum', 'avg', 'count', 'numbers', 'max', 'min'].map(
-                      (k, i) => (
-                        <span key={k}>
-                          {
-                            [
-                              '求和',
-                              '平均',
-                              '计数',
-                              '数值计数',
-                              '最大',
-                              '最小',
-                            ][i]
-                          }
-                          　
-                          {k === 'count' || k === 'numbers'
-                            ? (stat?.[k] ?? '—')
-                            : fmt(stat?.[k])}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                </footer>
-              </div>
-            </>
+                </main>
+              )
+            })
           )}
-        </main>
+        </div>
+        {!!book?.periods.length && message ? (
+          <div className="busy">
+            {message}
+            <button onClick={() => msg('')}>知道了</button>
+          </div>
+        ) : null}
         {creating && (
           <NewBook
             create={(dir, name) => manage('new', { dir, name })}
@@ -1199,20 +809,24 @@ export function Workspace({
             >
               <strong id="guide-title">导入账簿</strong>
               <p>
-                请选择<b>同一家公司、同一本账</b>的表格。隐藏的工作表会自动忽略。
+                请选择<b>同一家公司、同一本账</b>
+                的表格。隐藏的工作表会自动忽略。
               </p>
               <p>
                 按住 Ctrl 可同时选中<b>科目余额表</b>和<b>序时账</b>。
                 如果客户还给了辅助余额表或辅助明细账，也可以一起选。没给就先导前两张，以后随时可以补导。
               </p>
               <small>
-                余额表缺期间时，一起选上同年序时账，软件会核对发生额并自动填写能确定的月份。支持 Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
+                余额表缺期间时，一起选上同年序时账，软件会核对发生额并自动填写能确定的月份。支持
+                Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
               </small>
               <div>
                 <button type="button" onClick={() => setGuide(false)}>
                   取消
                 </button>
-                <button className="primary" autoFocus>选择账簿文件</button>
+                <button className="primary" autoFocus>
+                  选择账簿文件
+                </button>
               </div>
             </form>
           </dialog>
@@ -1269,60 +883,13 @@ export function Workspace({
                 </button>
               </div>
               <div className="scroll">
-                <p>{report.failed ? '数据已保存。建议先查看勾稽体检，核对差异和缺项。' : '数据已保存。可直接查账，也可先查看勾稽体检。'}</p>
+                <p>
+                  {report.failed
+                    ? '数据已保存。建议先查看勾稽体检，核对差异和缺项。'
+                    : '数据已保存。可直接查账，也可先查看勾稽体检。'}
+                </p>
                 <Report t={report} />
               </div>
-            </div>
-          </div>
-        )}
-        {choices && (
-          <div className="veil">
-            <div className="pop">
-              <h3>请选择原始期间及凭证</h3>
-              {choices.map((r) => (
-                <button
-                  className="batch"
-                  key={r[0]}
-                  onClick={() => openVoucher(r[0])}
-                >
-                  原始期间 {r[1]}　{r.slice(2).join('　')}
-                </button>
-              ))}
-              <button onClick={() => choose(undefined)}>取消</button>
-            </div>
-          </div>
-        )}
-        {large && (
-          <div className="veil">
-            <div className="pop">
-              <h3>共 {large.toLocaleString()} 行，Excel 打开可能较慢</h3>
-              {['csv', 'xlsx'].map((f) => (
-                <button
-                  key={f}
-                  onClick={() => {
-                    warn(undefined)
-                    void output(false, f)
-                  }}
-                >
-                  {f === 'csv' ? '轻量 CSV' : '继续 XLSX'}
-                </button>
-              ))}
-              <button onClick={() => warn(undefined)}>取消</button>
-            </div>
-          </div>
-        )}
-        {source && (
-          <div className="veil">
-            <div className="pop">
-              <button onClick={() => locate(undefined)}>返回</button>
-              <h3>
-                {source.file} / {source.sheet}　第 {source.line} 行
-              </h3>
-              {source.labels.map((x, i) => (
-                <p key={i}>
-                  {x}　{source.row?.[i]}
-                </p>
-              ))}
             </div>
           </div>
         )}
@@ -1330,11 +897,13 @@ export function Workspace({
           <div className="veil">
             <form
               className="pop account-settings"
-              onInvalid={e=>{
-                const field=e.target as HTMLInputElement
-                field.setCustomValidity('这里需要填写'+field.name)
+              onInvalid={(e) => {
+                const field = e.target as HTMLInputElement
+                field.setCustomValidity('这里需要填写' + field.name)
               }}
-              onInput={e=>(e.target as HTMLInputElement).setCustomValidity('')}
+              onInput={(e) =>
+                (e.target as HTMLInputElement).setCustomValidity('')
+              }
               onSubmit={(e) => {
                 e.preventDefault()
                 const form = new FormData(e.currentTarget)
@@ -1345,24 +914,29 @@ export function Workspace({
                 run(async () => {
                   setBook(await call<Book>('config', data))
                   configure(false)
-                  await load(view)
                 })
               }}
             >
               <h3>账套归属与辅助主维度</h3>
               <p className="pair">
-                <label>单位（必填）<input
-                  required
-                  name="单位"
-                  placeholder="单位"
-                  defaultValue={book?.org}
-                /></label>
-                <label>账簿（必填）<input
-                  required
-                  name="账簿"
-                  placeholder="账簿"
-                  defaultValue={book?.book}
-                /></label>
+                <label>
+                  单位（必填）
+                  <input
+                    required
+                    name="单位"
+                    placeholder="单位"
+                    defaultValue={book?.org}
+                  />
+                </label>
+                <label>
+                  账簿（必填）
+                  <input
+                    required
+                    name="账簿"
+                    placeholder="账簿"
+                    defaultValue={book?.book}
+                  />
+                </label>
               </p>
               <label className="estimate-switch" title={estimateHelp}>
                 <input
@@ -1373,18 +947,7 @@ export function Workspace({
                 {estimateLabel}
               </label>
               <p>{estimateHelp}</p>
-              <p>按明细科目指定主维度，留空恢复自动选择</p>
-              {rules
-                .filter((r) => r[1])
-                .map((r) => (
-                  <small className="batch" key={r[0]}>
-                    {r.join('　')}
-                  </small>
-                ))}
-              <p className="pair">
-                <label>明细科目<input name="key" placeholder="科目编码" /></label>
-                <label>主维度<input name="rule" placeholder="如 客户、项目、贷款行" /></label>
-              </p>
+              <Dimensions inline />
               <button className="primary">保存</button>{' '}
               <button type="button" onClick={() => configure(false)}>
                 取消
@@ -1404,5 +967,1282 @@ export function Workspace({
         )}
       </div>
     </Display.Provider>
+  )
+}
+
+async function readPage(
+  tabId: string,
+  epoch: number | undefined,
+  index: number,
+) {
+  const data = await call<
+    | string[][]
+    | {
+        rows: ({ cells: string[]; rowMeta?: object } & Record<
+          string,
+          unknown
+        >)[]
+      }
+  >('page', { tabId, epoch, index })
+  if (Array.isArray(data)) return data as RecordRow[]
+  return data.rows.map(
+    ({ cells, rowMeta, ...meta }) =>
+      Object.assign(cells, rowMeta, meta) as RecordRow,
+  )
+}
+export async function readAll(tabId: string, info: Info) {
+  const rows: RecordRow[] = []
+  for (let i = 0; i < info.count; i += 512)
+    rows.push(...(await readPage(tabId, info.epoch, i)))
+  return rows
+}
+function Pane({
+  templates,
+  focusMode,
+  compare,
+  tab,
+  active,
+  visible,
+  book,
+  setBook,
+  updateTab,
+  add,
+  close,
+  backTo,
+}: {
+  templates: () => void
+  focusMode: boolean
+  compare: boolean
+  tab: Sheet
+  active: boolean
+  visible: boolean
+  book: Book
+  setBook: (b: Book) => void
+  updateTab: (patch: Partial<Sheet>) => void
+  add: (t: Sheet) => void
+  close: () => void
+  backTo: (id: string) => void
+}) {
+  const prefs = useDisplay(),
+    tabId = tab.id,
+    stage = tab.stage
+  const [info, setInfo] = useState<Info>(),
+    [view, setView] = useState(tab.view),
+    [stack, back] = useState(tab.stack)
+  const [more, showMore] = useState(false),
+    [paths, showPaths] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  const fmt = (x?: number | null) => (x == null ? '—' : amountText(x, prefs))
+  const [override, adjust] = useState<boolean>()
+  const [range, setRange] = useState<[number, number] | undefined>(tab.range)
+  const Panel = stage === '财务分析' ? Finance : Stage
+  const { q, rects } = view,
+    page = q.page,
+    epoch = info?.epoch
+  const [busy, setBusy] = useState(''),
+    [error, err] = useState(''),
+    [message, msg] = useState(''),
+    [zoom, scale] = useState(tab.zoom)
+  const [stat, stats] = useState<Record<string, number>>(),
+    [source, locate] = useState<Source>()
+  const [mode, scope] = useState('全部筛选结果'),
+    [job, task] = useState(''),
+    [large, warn] = useState<number>(),
+    [markVersion, refresh] = useState(0)
+  const composing = useRef(false),
+    ticket = useRef(0),
+    cancel = useRef(false),
+    timer = useRef(0),
+    selection = useRef<Rect[]>([])
+  const [accounts, setAccounts] = useState<Account[]>([]),
+    [parties, setParties] = useState<string[]>([])
+  const cross = page === '按客商跨科目汇总'
+  const auxiliary = page.startsWith('辅助') || cross
+  const journal = ['序时账', '明细', '辅助明细'].includes(page)
+  const isBalance = page === '余额' || page === '辅助余额'
+  function run(fn: () => Promise<void>, title = '正在处理…') {
+    err('')
+    setBusy(title)
+    void fn()
+      .catch((e) => err(String(e)))
+      .finally(() => setBusy(''))
+  }
+  async function load(next: View) {
+    clearTimeout(timer.current)
+    const n = ++ticket.current
+    setView(next)
+    selection.current = next.rects
+    stats(undefined)
+    setInfo(undefined)
+    msg('')
+    let query = next.q
+    const catalog =
+      query.page === '凭证' ? await directory(query.voucher) : undefined
+    if (n !== ticket.current) return
+    if (catalog && catalog.current.v !== query.voucher) {
+      query = { ...query, voucher: catalog.current.v }
+      setView({ ...next, q: query })
+    }
+    let accountList = accounts
+    if (
+      ['序时账', '明细', '辅助明细', '辅助余额', '按客商跨科目汇总'].includes(
+        query.page,
+      ) &&
+      (!accounts.length || (!info && query.page === '明细' && !q.code))
+    ) {
+      const id = tabId + '-accounts'
+      const catalog = await call<Info>('query', {
+        tabId: id,
+        q: { page: '余额', level: 99 },
+      })
+      const list = (await readAll(id, catalog)).map((r) => ({
+        code: r[catalog.colKeys!.indexOf('code')],
+        name: r[catalog.colKeys!.indexOf('name')],
+        level: +r[catalog.colKeys!.indexOf('level')],
+        leaf: !r.hasChildren,
+      }))
+      if (n !== ticket.current) return
+      accountList = list
+      setAccounts(list)
+    }
+    const isCross = query.page === '按客商跨科目汇总'
+    const data = await call<Info>('query', {
+      tabId,
+      q: isCross ? { page: '辅助余额', from: query.from, to: query.to } : query,
+    })
+    if (catalog) {
+      data.directory = catalog
+      data.rows = await readAll(tabId, data)
+      if (data.rows[0]?.[data.colKeys!.indexOf('voucherMark')] === '☑') {
+        const id = tabId + '-marks'
+        const marks = await call<Info>('query', {
+          tabId: id,
+          q: { page: '凭证清单', direct: true, number: catalog.current.no },
+        })
+        data.remark = (await readAll(id, marks)).find(
+          (r) => r.rowId === query.voucher,
+        )?.note
+      }
+    }
+    if (isCross) await crossSummary(query, data)
+    if (query.page === '明细' && query.unassigned) {
+      const keys = data.colKeys!,
+        dim = query.unassigned,
+        columns = journalFields(query, accountList)
+      // 主账只保留未挂指定维度的真实分录，核对差额没有对应的分录。
+      data.rows = (await readAll(tabId, data)).flatMap((r, i) => {
+        const dims = r[keys.indexOf('dims')].split(' 【辅助信息不一致')[0]
+        const assigned =
+          dim === '原始组合'
+            ? !!dims
+            : dims.split('；').some((s) => s.startsWith(dim + ':'))
+        return assigned ? [] : [project(r, keys, columns, i)]
+      })
+      const total = (key: string) =>
+        Number(
+          decimal4(
+            data.rows!.reduce(
+              (sum, r) => sum + units4(r.raw![keys.indexOf(key)]),
+              0n,
+            ),
+          ),
+        )
+      data.count = data.rows.length
+      data.debit = total('dr')
+      data.credit = total('cr')
+      data.note = '仅列未挂该维度的主账分录，逐笔余额沿用原账，待核差额不作分录'
+    } else if (query.page === '明细' && query.monthly)
+      data.rows = monthlyRows(
+        await readAll(tabId, data),
+        data,
+        journalFields(query, accountList),
+        query,
+      )
+    if (query.page === '辅助余额') {
+      const all = await readAll(tabId, data)
+      const options = new Set<string>()
+      data.rows = all.map((r, i) => {
+        const row = project(r, data.colKeys!, auxFields, i)
+        const raw = JSON.parse(r.rowId!)[1] as string
+        const keys = raw
+          .split('；')
+          .filter((x) => x && !/^(原文)?未拆分:/.test(x))
+        row.auxiliary = keys.length === 1 ? keys[0] : raw
+        for (const pair of raw.split('；')) {
+          const [key, ...value] = pair.split(':')
+          if (/客户|供应商|客商|往来|员工|职员|个人/.test(key) && value.length)
+            options.add(value.join(':'))
+        }
+        return row
+      })
+      setParties([...options])
+    }
+    if (n !== ticket.current) return
+    if (next.q.page === '余额')
+      Object.assign(
+        data,
+        await balanceRows(next.q, data.colKeys!, await readAll(tabId, data)),
+      )
+    if (n !== ticket.current) return
+    setInfo(data)
+    scope(next.rects.length ? '选区' : '全部筛选结果')
+  }
+  function go(next: View) {
+    run(() => load(next), '正在查询…')
+  }
+  function update(patch: Partial<Filter>, delay = false) {
+    if (patch.code !== undefined && patch.code !== q.code)
+      patch.unassigned = undefined
+    if (patch.sort?.length && q.monthly) patch.monthly = false
+    if (patch.aux !== undefined && patch.exactAux === undefined)
+      patch.exactAux = false
+    if (patch.optional) patch.sort = []
+    const next = fresh({ ...q, ...patch })
+    next.subject =
+      next.q.code === q.code
+        ? view.subject
+        : accounts.find((a) => a.code === next.q.code)?.name
+    if (
+      page === '余额' &&
+      (patch.expand || (patch.auxOpen && !patch.levelMode))
+    )
+      next.position = { ...view.position }
+    if (patch.sort)
+      next.q.sortKeys = info?.colKeys
+        ? patch.sort.map(([j, desc]) => [shown[j], desc])
+        : []
+    setView(next)
+    clearTimeout(timer.current)
+    if (composing.current) return
+    if (delay) timer.current = window.setTimeout(() => go(next), 400)
+    else go(next)
+  }
+
+  useLayoutEffect(() => {
+    updateTab({
+      view,
+      stack,
+      zoom,
+      range,
+      title: stage ? tab.title : caption(view),
+    })
+  }, [view, stack, zoom, range])
+  useEffect(() => {
+    if (stage) return
+    if (!visible) {
+      setInfo(undefined)
+      return
+    }
+    go(view)
+    return () => {
+      clearTimeout(timer.current)
+      ticket.current++
+    }
+  }, [visible, book.revision])
+  useEffect(() => {
+    if (!active) return
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (source) locate(undefined)
+        else if (large) warn(undefined)
+        else if (paths) showPaths(false)
+        else if (more) showMore(false)
+        else return
+      } else if (document.querySelector('.veil,dialog[open]')) return
+      else if (e.altKey && e.key === 'ArrowLeft') previous()
+      else if (e.key === 'F5' && !stage) go(view)
+      else if (e.ctrlKey && e.key.toLowerCase() === 'f')
+        root.current
+          ?.querySelector<HTMLInputElement>('input[placeholder]')
+          ?.focus()
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
+  function navigate(
+    name: string,
+    params?: Partial<Filter>,
+    subject?: string,
+    hits?: Hit[],
+  ) {
+    const next = fresh({
+      ...blank,
+      from: q.from,
+      to: q.to,
+      page: name,
+      ...params,
+    })
+    next.hits = hits
+    next.filtered = !!hits
+    next.subject = subject
+    if (tab.pinned || stage) {
+      add({ ...makeTab(name, next), origin: tabId })
+      return
+    }
+    back([...stack, { ...view, rects: selection.current }])
+    go(next)
+  }
+  function previous(index = stack.length - 1) {
+    showPaths(false)
+    if (stack[index]) {
+      back(stack.slice(0, index))
+      go(stack[index])
+    } else if (tab.origin) backTo(tab.origin)
+  }
+  const fields = info?.colKeys ?? info?.cols ?? []
+  const shown =
+    page === '余额'
+      ? balanceFields(q)
+      : journal
+        ? journalFields(q, accounts)
+        : page === '辅助余额'
+          ? auxFields
+          : fields
+  const names = shown.map(
+    (k) =>
+      (isBalance && balanceNames[k]) ||
+      (journal && journalNames[k]) ||
+      info?.cols[fields.indexOf(k)] ||
+      k,
+  )
+  function mapped() {
+    if (shown === fields) return rects
+    return rects.flatMap(([a, b, c, d]) => {
+      const rows = info?.rows
+        ?.slice(a, c + 1)
+        .flatMap((r) => (r.index == null ? [] : [r.index]))
+      if (rows && !rows.length) return []
+      const mapped: Rect[] = []
+      for (const k of shown.slice(b, d + 1)) {
+        const j = fields.indexOf(k),
+          last = mapped.at(-1)
+        if (last && last[3] + 1 === j) last[3] = j
+        else mapped.push([rows?.[0] ?? a, j, rows?.at(-1) ?? c, j])
+      }
+      return mapped
+    })
+  }
+  function localSelection() {
+    let sum = 0n,
+      count = 0,
+      numbers = 0
+    const lines: string[][] = []
+    info?.rows?.forEach((r, i) => {
+      const line: string[] = []
+      shown.forEach((k, j) => {
+        if (!rects.some(([a, b, c, d]) => a <= i && i <= c && b <= j && j <= d))
+          return
+        line.push(r[j])
+        count++
+        if (
+          ['opening', 'closing', 'dr', 'cr', 'running'].includes(k) &&
+          r[j] &&
+          r.rowKind !== 'subtotal' &&
+          r.rowKind !== 'gap'
+        ) {
+          sum += units4(r[j])
+          numbers++
+        }
+      })
+      if (line.length) lines.push(line)
+    })
+    const value = Number(decimal4(sum))
+    return {
+      lines,
+      stat: { sum: value, count, numbers, avg: numbers ? value / numbers : 0 },
+    }
+  }
+  useEffect(() => {
+    stats(undefined)
+    if (!visible || !epoch || !rects.length) return
+    if (info?.rows) {
+      stats(localSelection().stat)
+      return
+    }
+    let active = true
+    const id = setTimeout(
+      () =>
+        void call<Record<string, number>>('stats', {
+          tabId,
+          epoch,
+          rects: mapped(),
+        })
+          .then((x) => {
+            if (active) stats(x)
+          })
+          .catch((e) => {
+            if (active) err(String(e))
+          }),
+      130,
+    )
+    return () => {
+      active = false
+      clearTimeout(id)
+    }
+  }, [rects, epoch, visible])
+  function openVoucher(key: string, record: RecordRow) {
+    if (!journal || !info) {
+      if (page !== '凭证') navigate('凭证', { voucher: key })
+      return
+    }
+    const source = record.markKey ?? record.rowId
+    const current = ticket.current
+    run(async () => {
+      const hits = new Map<string, Hit>()
+      for (let i = 0; i < info.count; i += 512) {
+        if (current !== ticket.current) return
+        const batch = q.unassigned
+          ? info.rows!.slice(i, i + 512)
+          : await readPage(tabId, info.epoch, i)
+        for (const r of batch) {
+          const v = r.voucherKey
+          if (!v) continue
+          const hit = hits.get(v) ?? {
+            v,
+            source: r.markKey ?? r.rowId!,
+            count: 0,
+          }
+          hit.count++
+          if (v === key && source) hit.source = source
+          hits.set(v, hit)
+        }
+      }
+      if (current === ticket.current)
+        navigate('凭证', { voucher: key }, undefined, [...hits.values()])
+    }, '正在按筛选顺序读取凭证…')
+  }
+  function markVoucher(note?: string) {
+    run(async () => {
+      await call('mark', { tabId, epoch, kind: '凭证', key: q.voucher, note })
+      await load(view)
+    })
+  }
+
+  function context(row: RecordRow, col: number): Actions {
+    if (row.rowKind === 'gap' || row.rowKind === 'subtotal') return {}
+    const r = row.raw ?? row,
+      j = fields.indexOf(shown[col])
+    const get = (key: string, legacy: string) =>
+      r[fields.indexOf(info?.colKeys ? key : legacy)]
+    const voucher =
+      r.voucherKey ??
+      get('voucherKey', '凭证标识') ??
+      (info?.lines ? r[info.cols.length + 1] : undefined)
+    const id =
+      r.sourceId ??
+      get('src', '源表号') ??
+      (info?.lines ? r[info.cols.length + 2] : undefined)
+    const line = get('line', '行号')
+    const entry = r.rowKind === 'entry' || (!r.rowKind && info?.lines)
+    const markEntry =
+      entry && fields[j] !== 'voucherMark' && info?.cols[j] !== '整张'
+    const key = markEntry
+      ? (r.markKey ?? r[info!.cols.length] ?? r.rowId)
+      : voucher
+    const canMark = !!key && (entry || page === '凭证清单')
+    const save = (tag?: string, note?: string) =>
+      run(async () => {
+        await call('mark', {
+          tabId,
+          epoch,
+          kind: markEntry ? '分录' : '凭证',
+          key,
+          tag,
+          note,
+        })
+        if (page.endsWith('清单') || info?.rows)
+          await load({ ...view, rects: [] })
+        else refresh((x) => x + 1)
+        msg(note === undefined ? '勾选已更新' : '勾选与备注已保存')
+      })
+    const code = get('code', '科目编码')
+    return {
+      voucher:
+        voucher && page !== '凭证' ? () => openVoucher(voucher, r) : undefined,
+      source: id && +id > 0 && +line > 0 ? () => sourceAt(id, line) : undefined,
+      mark: canMark ? () => save() : undefined,
+      save: canMark && (markEntry || !entry) ? save : undefined,
+      tag: r.tag,
+      note: r.note,
+      newTab:
+        voucher || code
+          ? () =>
+              add({
+                ...makeTab(
+                  voucher ? '凭证' : '明细',
+                  fresh({
+                    ...blank,
+                    page: voucher ? '凭证' : '明细',
+                    voucher: voucher || '',
+                    code: voucher ? '' : code,
+                    from: voucher ? 0 : q.from,
+                    to: voucher ? 0 : q.to,
+                  }),
+                ),
+                origin: tabId,
+              })
+          : undefined,
+    }
+  }
+  function sourceAt(id: string, line: string) {
+    if (+id > 0)
+      run(async () =>
+        locate(await call<Source>('source', { id: +id, index: +line })),
+      )
+  }
+  function open(row: RecordRow, j: number) {
+    if (row.rowKind === 'gap' || row.rowKind === 'subtotal') return
+    const r = row.raw ?? row
+    const field = shown[j],
+      code = r[fields.indexOf(info?.colKeys ? 'code' : '科目编码')]
+    const subject = r[fields.indexOf(info?.colKeys ? 'name' : '科目名称')]
+    const aux = r[fields.indexOf(info?.colKeys ? 'dims' : '辅助项目')]
+    const action = context(row, j)
+    if (
+      [
+        'src',
+        'line',
+        'file',
+        'sheet',
+        '源表号',
+        '行号',
+        '来源文件',
+        '工作表',
+      ].includes(field)
+    ) {
+      action.source?.()
+      return
+    }
+    if (page === '体检') {
+      if (code && ['code', '科目编码'].includes(field))
+        navigate('明细', { code })
+      else (action.voucher ?? action.source)?.()
+      return
+    }
+    if (isBalance || cross) {
+      const detail = !!row.auxiliary || page === '辅助余额'
+      navigate(
+        detail ? '辅助明细' : '明细',
+        {
+          code,
+          unassigned:
+            row.rowKind === 'unassigned'
+              ? info?.children?.get(code)?.dimBy
+              : undefined,
+          aux: row.auxiliary ?? aux ?? '',
+          exactAux: detail,
+          exactCode: false,
+          side: ['dr', '借方发生'].includes(field)
+            ? '借'
+            : ['cr', '贷方发生'].includes(field)
+              ? '贷'
+              : '',
+        },
+        subject,
+      )
+    } else if (['name', 'code', '科目编码', '科目名称'].includes(field)) {
+      navigate(
+        page === '凭证' ? '明细' : '余额',
+        { code, level: 99, ...(page === '凭证' ? { from: 0, to: 0 } : {}) },
+        subject,
+      )
+    } else if (['dims', '辅助项目'].includes(field) && aux)
+      navigate('辅助明细', {
+        code,
+        aux: aux.split('；').find((x) => x.includes(':')) ?? aux,
+        exactAux: aux.includes(':'),
+      })
+    else if (!['entryMark', 'voucherMark', '分录', '整张'].includes(field))
+      action.voucher?.()
+  }
+  function locateCategory(prefix: string) {
+    const i = info?.rows?.findIndex((r) => r[0].startsWith(prefix)) ?? -1
+    if (i < 0) return err('当前范围内无该类科目')
+    go({ ...view, position: { ...view.position, top: i } })
+  }
+  async function output(
+    copy: boolean,
+    format?: string,
+    headers = false,
+    selectionOnly = false,
+  ) {
+    if (!info || job) return
+    cancel.current = false
+    err('')
+    msg('')
+    task(copy ? '准备复制…' : '准备导出…')
+    const a = {
+      tabId,
+      jobId: tabId,
+      epoch,
+      rects: mapped(),
+      mode: selectionOnly ? '选区' : mode,
+      format,
+    }
+    try {
+      if ((cross || q.unassigned) && a.mode !== '选区') {
+        await writeTable([names, ...info.rows!])
+        return
+      }
+      if (a.mode === '选区' && info.rows) {
+        if (copy) {
+          const { lines } = localSelection()
+          if (headers)
+            lines.unshift(
+              names.filter((_, j) =>
+                rects.some(([, b, , d]) => b <= j && j <= d),
+              ),
+            )
+          await writeTable(lines)
+          msg('已复制选区（元）')
+          return
+        }
+        if (
+          rects.some(([a, , c]) =>
+            info.rows!.slice(a, c + 1).some((r) => r.index == null),
+          )
+        )
+          throw Error('选区含展开行，请复制选区或在辅助账导出原始明细')
+      }
+      if (copy) {
+        const count = await call<number>('copyStart', a)
+        const parts: string[] = []
+        for (let i = 0; i < count; i += 4096) {
+          if (cancel.current) throw Error('已取消复制')
+          task('复制 ' + i.toLocaleString() + ' / ' + count.toLocaleString())
+          parts.push(
+            await call<string>('copyChunk', { tabId, index: i, epoch }),
+          )
+        }
+        if (cancel.current) throw Error('已取消复制')
+        let values = parts.join('').slice(0, -2)
+        if (a.mode === '选区' && journal) {
+          const order = shown
+            .filter((_, j) => rects.some(([, b, , d]) => b <= j && j <= d))
+            .map((k) => fields.indexOf(k))
+          const sorted = [...order].sort((a, b) => a - b)
+          values = values
+            .split('\r\n')
+            .map((line) => {
+              const cells = line.split('\t')
+              return order.map((k) => cells[sorted.indexOf(k)]).join('\t')
+            })
+            .join('\r\n')
+          if (headers) values = withHeaders(names, rects, values)
+        } else if (headers) values = withHeaders(info.cols, a.rects, values)
+        await writeTable(values)
+        const warning = /(?:^|[\t\n])-?\d[\d.]{15,}(?=[\t\r]|$)/.test(values)
+        msg(
+          '已复制原始值（元） ' +
+            count.toLocaleString() +
+            ' 行' +
+            (warning ? '，超精度数字保留文本，请核对 Excel 格式' : ''),
+        )
+      } else {
+        const progress = new Channel<number>()
+        progress.onmessage = (n) =>
+          task('导出已处理 ' + n.toLocaleString() + ' 行')
+        const out = await invoke<{
+          path: string
+          count: number
+          large?: number
+        } | null>('save_table', { a, progress })
+        if (out?.large) {
+          warn(out.large)
+          return
+        }
+        msg(out ? '已导出 ' + out.count + ' 行至 ' + out.path : '已取消导出')
+      }
+    } catch (e) {
+      err(String(e))
+    } finally {
+      task('')
+    }
+  }
+  function filter(k: keyof Filter, label: string, type = 'text') {
+    return (
+      <input
+        aria-label={label}
+        placeholder={label}
+        type={type}
+        value={k === 'aux' ? displayDims(q.aux) : String(q[k])}
+        onCompositionStart={() => {
+          composing.current = true
+        }}
+        onCompositionEnd={(e) => {
+          composing.current = false
+          update({ [k]: e.currentTarget.value }, true)
+        }}
+        onChange={(e) => update({ [k]: e.target.value }, true)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) update({})
+        }}
+      />
+    )
+  }
+  const selected = Boolean(rects.length)
+  const hint =
+    (isBalance && book.journalOnly && !book.estimate
+      ? '尚无余额表，可在更多筛选中开启期初为0推算。'
+      : info?.note || '') +
+    (prefs.操作提示 === '开启'
+      ? ' 双击钻取，右键查看来源，复制使用原始元。'
+      : '')
+  const status = (
+    <div className="status" title={hint}>
+      <b>
+        {info?.filteredTotals || info?.lines ? '筛选 ' : ''}
+        {info?.count.toLocaleString() ?? 0} 行 · {prefs.金额单位}
+      </b>
+      {page.includes('明细') && <span>期初 {fmt(info?.open)}</span>}
+      {job ? (
+        <>
+          {job}
+          <button
+            onClick={() => {
+              cancel.current = true
+              void invoke('stop_job', { jobId: tabId })
+            }}
+          >
+            取消任务
+          </button>
+        </>
+      ) : (
+        <>
+          {message && <span>{message}</span>}
+          {stat
+            ? ['sum', 'avg', 'count', 'numbers', 'max', 'min'].map((k, i) => (
+                <span key={k}>
+                  {['求和', '平均', '计数', '数值计数', '最大', '最小'][i]}{' '}
+                  {k === 'count' || k === 'numbers' ? stat[k] : fmt(stat[k])}
+                </span>
+              ))
+            : !message && <small>{hint}</small>}
+        </>
+      )}
+    </div>
+  )
+  const values: Total['values'] =
+    info?.lines || page === '凭证清单'
+      ? {
+          dr: info?.debit,
+          cr: info?.credit,
+          借方金额: info?.debit,
+          贷方金额: info?.credit,
+          借方合计: info?.debit,
+          贷方合计: info?.credit,
+        }
+      : { dr: info?.filteredTotals?.dr, cr: info?.filteredTotals?.cr }
+  const totals: Total[] = cross
+    ? [{ label: <>合计 · {info?.note}</>, values: info?.cross ?? {} }]
+    : page === '余额' && info?.fullTotals
+      ? balanceTotals(info, q, prefs, stat)
+      : [{ label: status, values }]
+  const extra = [
+    q.aux,
+    q.number,
+    q.include,
+    q.exclude,
+    q.start,
+    q.end,
+    q.side,
+    q.low,
+    q.high,
+    q.zero,
+    q.idle,
+    q.direct,
+    q.full,
+    page === '余额' && q.level !== 1,
+  ].filter(Boolean).length
+  return (
+    <div className="pane" ref={root}>
+      {stage ? (
+        <>
+          {book.estimate && stage !== '对方科目分析' && (
+            <div className="estimate-notice" title={estimateHelp}>
+              已开启按期初为0推算
+            </div>
+          )}
+          <Panel
+            templates={templates}
+            visible={visible}
+            revision={book.revision}
+            tabId={tabId}
+            periods={book.periods.flat()}
+            bookPath={book.path}
+            openPage={(n) => add(makeTab(n))}
+            initialTab={tab.initial}
+            active={active}
+            override={override}
+            adjust={adjust}
+            range={range}
+            setRange={setRange}
+            key={stage + book.estimate}
+            name={stage}
+            start={book.start}
+            end={book.end}
+            source={sourceAt}
+            close={close}
+            drill={(params) => {
+              navigate(
+                params.voucher ? '凭证' : params.aux ? '辅助明细' : '明细',
+                params,
+              )
+            }}
+          />
+        </>
+      ) : (
+        <div className="panel">
+          <div
+            className={
+              'tools filters ' +
+              (page === '余额' || journal || auxiliary || page === '凭证'
+                ? 'core'
+                : '')
+            }
+          >
+            <button
+              onClick={() => previous()}
+              disabled={!stack.length && !tab.origin}
+            >
+              ‹ 返回
+            </button>
+            <button
+              aria-label="返回路径"
+              disabled={!stack.length}
+              onClick={() => showPaths(true)}
+            >
+              ▾
+            </button>
+            {paths && (
+              <div className="dismiss" onClick={() => showPaths(false)}>
+                <div
+                  className="popup"
+                  style={{
+                    top: 68,
+                    left: root.current?.getBoundingClientRect().left,
+                  }}
+                >
+                  {stack.map((v, i) => (
+                    <button key={i} onClick={() => previous(i)}>
+                      {caption(v)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {isBalance && book.journalOnly && !book.estimate && (
+              <small title={hint}>尚无余额表</small>
+            )}
+            {book.estimate &&
+              (isBalance || page.includes('明细') || page === '体检') && (
+                <strong className="estimate-switch" title={estimateHelp}>
+                  期初为0推算
+                </strong>
+              )}
+            {auxiliary && (
+              <AuxTools
+                q={q}
+                update={update}
+                accounts={accounts}
+                parties={parties}
+              />
+            )}
+            {page.endsWith('清单') && (
+              <button
+                onClick={() =>
+                  navigate(page === '分录清单' ? '凭证清单' : '分录清单')
+                }
+              >
+                {page === '分录清单' ? '凭证清单' : '分录清单'}
+              </button>
+            )}
+            {page !== '凭证' && (
+              <>
+                <PeriodPicker
+                  start={book.start}
+                  end={book.end}
+                  from={q.from}
+                  to={q.to}
+                  change={update}
+                />
+                {journal ? (
+                  <JournalTools
+                    q={q}
+                    update={update}
+                    accounts={accounts}
+                    tree={!!q.tree}
+                    toggle={() =>
+                      setView({ ...view, q: { ...q, tree: !q.tree } })
+                    }
+                  />
+                ) : page === '余额' ? (
+                  <BalanceTools q={q} update={update} locate={locateCategory} />
+                ) : (
+                  !auxiliary && page !== '体检' && filter('code', '科目编码')
+                )}
+                {journal
+                  ? filter('include', '摘要关键词')
+                  : auxiliary
+                    ? null
+                    : filter(
+                        'search',
+                        page === '体检' ? '搜索检查结果' : '编码或名称',
+                      )}
+                {!cross && (
+                  <button onClick={() => showMore(true)}>
+                    更多筛选{extra ? ' (' + extra + ')' : ''}
+                  </button>
+                )}
+                {more && (
+                  <Drawer title="更多筛选" close={() => showMore(false)}>
+                    <div className="extra">
+                      {journal && (
+                        <>
+                          {filter('search', '科目名称或编码')}
+                          {['qty', 'unit', 'price', 'fx', 'rawp'].map(
+                            (k, i) => (
+                              <label key={k}>
+                                <input
+                                  type="checkbox"
+                                  checked={!!q.optional?.includes(k)}
+                                  onChange={(e) =>
+                                    update({
+                                      optional: e.target.checked
+                                        ? [...(q.optional ?? []), k]
+                                        : q.optional?.filter((x) => x !== k),
+                                    })
+                                  }
+                                />
+                                {
+                                  [
+                                    '数量',
+                                    '单位',
+                                    '单价',
+                                    '原币及汇率',
+                                    '原始期间',
+                                  ][i]
+                                }
+                              </label>
+                            ),
+                          )}
+                        </>
+                      )}
+                      {page !== '体检' &&
+                        page !== '余额' &&
+                        filter('aux', '辅助项目 · 空格组合')}
+                      {!isBalance && (
+                        <>
+                          {page !== '体检' && filter('number', '凭证字号')}
+                          {filter(
+                            'include',
+                            page === '体检' ? '差异包含' : '摘要包含',
+                          )}
+                          {filter('exclude', '排除')}
+                          {page !== '体检' && (
+                            <>
+                              <label>
+                                起始日 {filter('start', '起始日', 'date')}
+                              </label>
+                              <label>
+                                截止日 {filter('end', '截止日', 'date')}
+                              </label>
+                              <select
+                                value={q.side}
+                                onChange={(e) =>
+                                  update({ side: e.target.value })
+                                }
+                              >
+                                <option value="">借贷方向</option>
+                                <option>借</option>
+                                <option>贷</option>
+                              </select>
+                              {filter('low', '最低金额')}
+                              {filter('high', '最高金额')}
+                            </>
+                          )}
+                        </>
+                      )}
+                      {isBalance && (
+                        <>
+                          {page === '余额' && (
+                            <label>
+                              <input
+                                type="checkbox"
+                                checked={!!q.quantity}
+                                onChange={(e) =>
+                                  update({ quantity: e.target.checked })
+                                }
+                              />
+                              数量发生列
+                            </label>
+                          )}
+                          {(['zero', 'idle', 'full'] as const).map((k, i) => (
+                            <label key={k}>
+                              <input
+                                type="checkbox"
+                                checked={q[k]}
+                                onChange={(e) =>
+                                  update({ [k]: e.target.checked })
+                                }
+                              />
+                              {
+                                [
+                                  '仅看期末有余额',
+                                  '仅看本期有发生',
+                                  '显示全称',
+                                ][i]
+                              }
+                            </label>
+                          ))}
+                          <label
+                            className="estimate-switch"
+                            title={estimateHelp}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={book.estimate}
+                              disabled={!!busy}
+                              onChange={(e) => {
+                                const estimate = e.target.checked
+                                run(async () => {
+                                  setBook(
+                                    await call<Book>('config', { estimate }),
+                                  )
+                                })
+                              }}
+                            />
+                            {estimateLabel}
+                          </label>
+                        </>
+                      )}
+                      {page === '凭证清单' && (
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={q.direct}
+                            onChange={(e) =>
+                              update({ direct: e.target.checked })
+                            }
+                          />
+                          仅直接勾选
+                        </label>
+                      )}
+                      <button onClick={() => go(fresh({ ...blank, page }))}>
+                        重置
+                      </button>
+                      <select
+                        aria-label="缩放"
+                        value={zoom}
+                        onChange={(e) => scale(+e.target.value)}
+                      >
+                        {[0.85, 1, 1.15, 1.3, 1.5].map((x) => (
+                          <option key={x} value={x}>
+                            {Math.round(x * 100)}%
+                          </option>
+                        ))}
+                      </select>
+
+                      <button onClick={() => showMore(false)}>完成</button>
+                    </div>
+                  </Drawer>
+                )}
+              </>
+            )}
+            {page === '凭证' && info?.directory && (
+              <VoucherTools
+                d={info.directory}
+                hits={view.hits}
+                filtered={!!view.filtered}
+                active={active}
+                error={err}
+                jump={(voucher, filtered) =>
+                  go({ ...fresh({ ...q, voucher }), hits: view.hits, filtered })
+                }
+              />
+            )}
+            {q.sort.length > 0 && (
+              <button onClick={() => update({ sort: [] })}>恢复原序</button>
+            )}
+            <div className="spacer" />
+            {page !== '凭证' && (
+              <select
+                className="export-mode"
+                value={mode}
+                onChange={(e) => scope(e.target.value)}
+              >
+                {[
+                  '选区',
+                  '全部筛选结果',
+                  ...(q.unassigned || cross
+                    ? []
+                    : [
+                        '整表',
+                        ...(info?.lines ? ['所选分录', '完整凭证'] : []),
+                      ]),
+                ].map((m) => (
+                  <option key={m}>{m}</option>
+                ))}
+              </select>
+            )}
+            <button
+              disabled={!info?.count || !!job}
+              onClick={() => void output(true)}
+            >
+              复制
+            </button>
+            <button
+              className="primary"
+              disabled={cross || !!q.unassigned || !info?.count || !!job}
+              onClick={() => void output(false)}
+            >
+              导出 XLSX
+            </button>
+          </div>{' '}
+          <div className="ledger-work">
+            {page === '明细' && q.tree && !focusMode && (
+              <AccountTree accounts={accounts} q={q} update={update} />
+            )}
+            {page === '凭证' &&
+              info &&
+              visible &&
+              (info.directory && info.rows?.length ? (
+                <VoucherPaper
+                  key={q.voucher}
+                  info={info}
+                  hit={
+                    view.filtered
+                      ? view.hits?.find((h) => h.v === q.voucher)
+                      : undefined
+                  }
+                  org={book.org || book.book || book.path.split(/[\\/]/).pop()!}
+                  position={view.position}
+                  save={markVoucher}
+                  actions={context}
+                  error={err}
+                  drill={(code, name, aux) =>
+                    navigate(
+                      aux ? '辅助明细' : '明细',
+                      { code, aux: aux || '', exactAux: !!aux },
+                      name,
+                    )
+                  }
+                />
+              ) : (
+                <p className="none">当前账套没有可查阅的凭证。</p>
+              ))}
+            {page !== '凭证' && info && visible && (
+              <Grid
+                key={epoch + '-' + markVersion}
+                epoch={info.epoch}
+                count={info.rows?.length ?? info.count}
+                rects={rects}
+                setRects={(r) => {
+                  selection.current = r
+                  setView((old) => ({ ...old, rects: r }))
+                  scope(r.length ? '选区' : '全部筛选结果')
+                }}
+                sort={
+                  q.sortKeys?.map(([k, d]): [number, boolean] => [
+                    shown.indexOf(k),
+                    d,
+                  ]) ?? q.sort
+                }
+                onSort={(sort) => {
+                  if (
+                    !cross &&
+                    !['entryMark', 'running', 'dir'].includes(
+                      shown[sort.at(-1)?.[0] ?? -1],
+                    )
+                  )
+                    update({ sort })
+                }}
+                error={err}
+                zoom={zoom}
+                copy={(headers) => {
+                  if (selected) void output(true, undefined, headers, true)
+                }}
+                live={{
+                  columns: names,
+                  colKeys: shown,
+                  compact: journal || isBalance || cross,
+                  compare,
+                  widths: journal
+                    ? journalWidths(shown)
+                    : page === '余额'
+                      ? balanceWidths
+                      : auxiliary
+                        ? auxWidths
+                        : undefined,
+                  render: journal
+                    ? (r, k) =>
+                        k === 'entryMark' ? (
+                          r.rowKind === 'subtotal' ? (
+                            ''
+                          ) : (
+                            <input
+                              aria-label="勾选分录"
+                              type="checkbox"
+                              checked={r[0] === '☑'}
+                              onChange={() => context(r, 0).mark?.()}
+                            />
+                          )
+                        ) : undefined
+                    : page === '余额'
+                      ? (r, k) => accountCell(q, info, r, k, update)
+                      : undefined,
+                  totals,
+                  actions: context,
+                  title: pages[page] ?? page,
+                  position: view.position,
+                  load: async (index) =>
+                    info.rows?.slice(index, index + 512) ??
+                    (await readPage(tabId, epoch, index)).map((r, i) =>
+                      journal ? project(r, fields, shown, index + i) : r,
+                    ),
+                  open,
+                  toggle: (row, j) => context(row, j).mark?.(),
+                }}
+              />
+            )}
+          </div>
+          {!info && <footer>{status}</footer>}
+        </div>
+      )}
+      {large && (
+        <div className="veil">
+          <div className="pop">
+            <h3>共 {large.toLocaleString()} 行，Excel 打开可能较慢</h3>
+            {['csv', 'xlsx'].map((f) => (
+              <button
+                key={f}
+                onClick={() => {
+                  warn(undefined)
+                  void output(false, f)
+                }}
+              >
+                {f === 'csv' ? '轻量 CSV' : '继续 XLSX'}
+              </button>
+            ))}
+            <button onClick={() => warn(undefined)}>取消</button>
+          </div>
+        </div>
+      )}
+      {source && (
+        <SourceDialog source={source} close={() => locate(undefined)} />
+      )}
+      {busy && (
+        <div className="busy" role="status">
+          {busy}
+        </div>
+      )}
+      {error && (
+        <div className="error" role="alert">
+          {error} <button onClick={() => err('')}>知道了</button>
+        </div>
+      )}
+    </div>
   )
 }

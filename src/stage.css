@@ -235,3 +235,203 @@
   background: var(--warning-bg);
   box-shadow: inset 0 -2px var(--series-gold);
 }
+
+.stage .bar,
+.stage .band,
+.stage .pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  flex: none;
+  min-height: 34px;
+  border-bottom: 1px solid var(--line);
+  overflow: auto;
+  white-space: nowrap;
+}
+.stage .bar > * {
+  flex-shrink: 0;
+}
+.stage .bar button,
+.stage .bar select,
+.stage .band button,
+.stage .pair button {
+  height: 26px;
+  min-height: 24px;
+  padding: 2px 7px;
+}
+.stage .bar button.active,
+.stage .band button.active,
+.stage .bar button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--selected);
+  border-color: var(--accent);
+}
+.stage .band {
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 12px;
+}
+.stage .pair {
+  justify-content: space-between;
+  min-height: 38px;
+}
+.stage .pair > :first-child {
+  white-space: normal;
+}
+.stage .ok {
+  color: var(--success, #138373);
+}
+.stage .bad,
+.stage .neg {
+  color: var(--danger);
+}
+.stage .num,
+.stage svg text.num {
+  font-family: var(--font-num);
+  font-size: calc(var(--size-base) + var(--num-extra));
+  font-variant-numeric: tabular-nums;
+}
+.stage table :is(td, th) {
+  height: var(--rh);
+  padding: 3px 10px;
+}
+.stage td[aria-selected='true'],
+.stage tr.picked {
+  background: var(--selected);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.stage td.total {
+  border-bottom: 3px double var(--muted);
+  font-weight: 700;
+}
+.stage td.sub {
+  background: var(--raised);
+  font-weight: 600;
+  border-top: 1px solid var(--edge);
+}
+.stage .drawer summary {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.stage .drawer summary span {
+  float: right;
+}
+.stage .drawer .bar {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+.stage .sheet td:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+}
+.stage .sheet th:first-child {
+  left: 0;
+  z-index: 2;
+}
+.stage .sheet tr.picked td:first-child,
+.stage .sheet tbody tr:hover td:first-child {
+  background: var(--selected);
+}
+.stage .sheet td:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.stage .chart {
+  flex: none;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  padding: 4px 8px;
+}
+.stage .chart svg {
+  width: 100%;
+  height: clamp(175px, 33vh, 300px);
+  display: block;
+}
+.chart text {
+  fill: var(--text);
+  font-size: 13px;
+}
+.chart text.neg {
+  fill: var(--danger);
+}
+.chart g[role='button'],
+.chart g:has(> title) {
+  cursor: pointer;
+}
+.chart g[role='button']:hover rect {
+  stroke: var(--accent);
+}
+.finance > .line,
+.finance > .line.secondary {
+  padding: 3px 9px;
+  gap: 6px;
+  flex: none;
+}
+.finance > .line > button {
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 7px;
+}
+.finance > .line input[type='month'] {
+  min-width: 125px;
+  width: 130px;
+}
+.finance > .band {
+  overflow: visible;
+  z-index: 3;
+}
+.finance .rulebox {
+  white-space: normal;
+  color: var(--text);
+}
+.finance .sheet th:not(:first-child) {
+  text-align: right;
+}
+.finance .sheet td.num {
+  min-width: 128px;
+}
+.finance .sheet th {
+  min-width: 120px;
+}
+.finance .sheet td:first-child {
+  max-width: 255px;
+}
+
+.stage .chart {
+  width: 100%;
+  margin: 0;
+}
+.review-dialog {
+  border: 1px solid var(--line);
+  width: min(700px, 90vw);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 8px;
+}
+.review-dialog::backdrop {
+  background: #14233755;
+}
+.compare-check {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+.compare-check article {
+  background: var(--raised);
+  padding: 14px;
+  line-height: 2;
+  overflow-wrap: anywhere;
+}
+.center summary {
+  padding: 8px 12px;
+  color: var(--accent);
+}
+.center .sub {
+  background: var(--selected);
+}
+.center .sheet td {
+  max-width: 205px;
+}

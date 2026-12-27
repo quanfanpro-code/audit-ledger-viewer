@@ -1,3 +1,4 @@
+import { output, connect } from './桌面环境.js'
 import { chromium } from 'playwright-core'
 import { spawn, execFileSync } from 'node:child_process'
 import { createServer } from 'node:net'
@@ -9,13 +10,10 @@ const server = createServer()
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const port = server.address().port
 await new Promise((ok) => server.close(ok))
-const book = resolve(
-  'src-tauri/target',
-  '阶段4偏好-' + Date.now() + '.auditbook',
-)
+const book = resolve(output, '阶段4偏好-' + Date.now() + '.auditbook')
 copyFileSync(resolve(process.argv[2]), book, constants.COPYFILE_EXCL)
 const exe = resolve(
-  process.argv[3] || 'src-tauri/target/release/audit-ledger-viewer.exe',
+  process.argv[3] || 'src-tauri/target/debug/audit-ledger-viewer.exe',
 )
 
 const profile = book + '.WebView'
@@ -39,10 +37,10 @@ for (const pass of [1, 2]) {
       } catch {}
       await wait(100)
     }
-    browser = await chromium.connectOverCDP(url)
+    browser = await connect(chromium, url)
     const ctx = browser.contexts()[0]
     p = ctx.pages()[0] ?? (await ctx.waitForEvent('page'))
-    p.setDefaultTimeout(6000)
+    p.setDefaultTimeout(12000)
     p.on('pageerror', (e) => errors.push(String(e)))
     p.on('request', (r) => {
       if (
@@ -53,12 +51,13 @@ for (const pass of [1, 2]) {
         errors.push(r.url())
     })
     const btn = (s) => p.getByRole('button', { name: s, exact: true }).first()
-    const nav = (s) => p.locator('nav').getByText(s, { exact: true }).click()
+    const nav = (s) =>
+      p.locator('nav').getByRole('button', { name: s, exact: true }).click()
 
     await nav('序时账')
-    const cell = p.locator('[data-row="0"] [data-col="6"]')
+    const cell = p.locator('[data-row="0"] [data-field="dr"]')
     await cell.waitFor()
-    const column = p.locator('[role="columnheader"]').first()
+    const column = p.locator('[role="columnheader"][data-field=day]').first()
     const size = async () => Math.round((await column.boundingBox()).width)
     if (pass === 1) {
       const initial = await size()
@@ -72,13 +71,17 @@ for (const pass of [1, 2]) {
     } else {
       assert.equal(await p.locator('html').getAttribute('data-theme'), '深色')
       assert.equal(
-        await p.locator('html').evaluate((e) => getComputedStyle(e).colorScheme),
+        await p
+          .locator('html')
+          .evaluate((e) => getComputedStyle(e).colorScheme),
         'dark',
       )
       await btn('浅色模式').click()
       assert.equal(await p.locator('html').getAttribute('data-theme'), '青绿')
       assert.equal(
-        await p.locator('html').evaluate((e) => getComputedStyle(e).colorScheme),
+        await p
+          .locator('html')
+          .evaluate((e) => getComputedStyle(e).colorScheme),
         'light',
       )
       assert.equal(await size(), width)
@@ -102,13 +105,13 @@ for (const pass of [1, 2]) {
     }
     await btn('完成').click()
     assert.equal(await cell.innerText(), '100.000')
-    assert.equal(await cell.getAttribute('title'), '1000000.00')
+    assert.equal((await cell.getAttribute('title')).split(' ')[0], '1000000.00')
     assert.equal(
-      await p.locator('[data-row="0"] [data-col="7"]').innerText(),
+      await p.locator('[data-row="0"] [data-field="cr"]').innerText(),
       '—',
     )
     assert.equal(
-      await p.locator('[data-row="2"] [data-col="6"]').innerText(),
+      await p.locator('[data-row="2"] [data-field="dr"]').innerText(),
       '(5.000)',
     )
     assert.equal(await p.locator('.real').getAttribute('data-theme'), '青绿')
@@ -120,7 +123,9 @@ for (const pass of [1, 2]) {
       0,
     )
     assert.match(
-      await cell.evaluate((e) => getComputedStyle(e).fontFamily),
+      await p
+        .locator('[data-row="0"] [data-field=memo]')
+        .evaluate((e) => getComputedStyle(e).fontFamily),
       /宋体|SimSun/,
     )
     assert.equal(

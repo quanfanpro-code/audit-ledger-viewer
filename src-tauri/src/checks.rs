@@ -85,7 +85,7 @@ fn 性能06_快照固定与版本迁移() {
     legacy.execute_batch("CREATE TABLE schema_version(id INTEGER PRIMARY KEY,version INTEGER);INSERT INTO schema_version VALUES(1,1);").unwrap();
     drop(legacy);
     let mut c = db::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 4);
+    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 5);
     save(&mut c, vec![journal(202612, 100)]);
     let tbl = Arc::new(query(&c, &q("序时账")).unwrap());
     let sel = exporter::Selection::new(&c, tbl, &[], "全部筛选结果").unwrap();

@@ -25,8 +25,17 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>();
     let aux = a["aux"].as_str().unwrap_or("");
-    let mut p = from;
+    let same = a["mode"] == "same_month";
+    let month = a["month"].as_i64().unwrap_or(to % 100);
+    ensure!(!same || (1..=12).contains(&month), "月份无效");
+    let mut periods = vec![];
+    let mut p = if same {
+        from / 100 * 100 + month + if from % 100 > month { 100 } else { 0 }
+    } else {
+        from
+    };
     while p <= to {
+        periods.push(p);
         let q = Query {
             from: p,
             to: p,
@@ -61,7 +70,25 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
                 p, r[0], r[1], r[3], r[4], r[5], r[6], r[7], net, r[8], r[9], r[13]
             ]))
         }
-        p += if p % 100 == 12 { 89 } else { 1 };
+        p += if same {
+            100
+        } else if p % 100 == 12 {
+            89
+        } else {
+            1
+        };
+    }
+    if same || a["mode"] == "continuous" {
+        let mut by = std::collections::BTreeMap::<String, Vec<Value>>::new();
+        for r in &rows {
+            let key = json!([r[1], r[3]]).to_string();
+            let i = periods.binary_search(&r[0].as_i64().unwrap()).unwrap();
+            by.entry(key)
+                .or_insert_with(|| vec![Value::Null; periods.len()])[i] = r.clone();
+        }
+        return Ok(
+            json!({"periods":periods,"rows":rows,"matrix":by.into_values().collect::<Vec<_>>()}),
+        );
     }
     Ok(json!(rows))
 }

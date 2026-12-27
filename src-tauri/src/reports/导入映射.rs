@@ -126,6 +126,19 @@ pub fn review(c: &Connection) -> Result<Vec<Review>> {
     Ok(result)
 }
 
+pub(super) fn checked_rule(cat: &Catalog, name: &str, item: &str) -> Result<Rule> {
+    let rule = cat.get(item).context("报表项目不适用于当前制度")?;
+    ensure!(
+        !allowance(name) || rule.kind == "资产",
+        "坏账准备只能抵减资产"
+    );
+    ensure!(
+        !matches!(root(name), "合同履约成本" | "合同履约成本减值准备")
+            || matches!(item, "存货" | "其他非流动资产"),
+        "合同履约成本只能归存货或其他非流动资产"
+    );
+    Ok(rule.clone())
+}
 pub fn save(
     c: &Connection,
     preview: &[Review],
@@ -171,7 +184,7 @@ pub fn save(
             let key = (y, v.as_str(), row.code.as_str());
             if let Some(e) = selected.get(&key) {
                 ensure!(shown.get(&key) == Some(&row), "科目范围已改变，请重新试算");
-                let rule = cat.get(&e.item).context("报表项目不适用于当前制度")?;
+                let rule = checked_rule(&cat, &row.name, &e.item)?;
                 cfg.maps.insert(e.code.clone(), rule.clone());
                 cfg.map_names.insert(e.code.clone(), row.name.clone());
                 changed = true;

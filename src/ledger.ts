@@ -47,8 +47,16 @@ const fmt = new Intl.NumberFormat('zh-CN', {
 })
 export const money = (n?: number | null) =>
   n == null ? '—' : fmt.format(n / 100)
-export const display = (v: string, c: number) =>
-  v && (c === 6 || c === 7) ? fmt.format(Number(v)) : v
+export function withHeaders(names: string[], rects: Rect[], text: string) {
+  return (
+    names
+      .filter((_, j) => rects.some(([, b, , d]) => j >= b && j <= d))
+      .map((name) => name.replace(/[\t\r\n]/g, ' '))
+      .join('\t') +
+    '\r\n' +
+    text
+  )
+}
 
 export function bounds(a: number, b: number, c: number, d: number): Rect {
   return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)]
@@ -59,6 +67,7 @@ export async function copySelection(
   rects: Rect[],
   signal: AbortSignal,
   progress: (msg: string) => void,
+  headers = false,
 ) {
   const { lines } = await invoke<Stats>('statistics', { epoch, rects })
   const parts: string[] = []
@@ -78,7 +87,7 @@ export async function copySelection(
   }
   signal.throwIfAborted()
   const text = parts.join('').slice(0, -2)
-  await writeTable(text)
+  await writeTable(headers ? withHeaders(columns, rects, text) : text)
   progress(
     '已复制 ' +
       lines.toLocaleString() +
@@ -88,9 +97,12 @@ export async function copySelection(
 }
 
 export async function writeTable(data: string | string[][]) {
-  const text = typeof data === 'string' ? data : data
-    .map(row => row.map(v => v.replace(/[\r\n\t]/g, ' ')).join('\t'))
-    .join('\r\n')
+  const text =
+    typeof data === 'string'
+      ? data
+      : data
+          .map((row) => row.map((v) => v.replace(/[\r\n\t]/g, ' ')).join('\t'))
+          .join('\r\n')
   const formula = (v: string) =>
     /^\s*[=+@＝＋－＠-]/.test(v) && !/^-?\d+(\.\d+)?$/.test(v)
   const html =
@@ -129,9 +141,10 @@ export async function writeTable(data: string | string[][]) {
   await navigator.clipboard.write([
     new ClipboardItem({
       'text/html': new Blob([html], { type: 'text/html' }),
-      'text/plain': new Blob([
-        text.replace(/[^\r\n\t]+/g, v => formula(v) ? "'" + v : v),
-      ], { type: 'text/plain' }),
+      'text/plain': new Blob(
+        [text.replace(/[^\r\n\t]+/g, (v) => (formula(v) ? "'" + v : v))],
+        { type: 'text/plain' },
+      ),
     }),
   ])
 }

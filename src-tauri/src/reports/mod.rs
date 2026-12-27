@@ -146,14 +146,8 @@ impl Settings {
 }
 pub type Totals = BTreeMap<String, i64>;
 pub type Catalog = BTreeMap<String, Rule>;
-fn catalog(v: &str) -> Catalog {
+fn balance_sections(v: &str) -> [(&'static str, &'static str); 5] {
     let t = &VERSIONS[v];
-    let mut m = Catalog::new();
-    for (k,s)in [
- ("资产","货币资金 应收票据 应收账款 应收款项融资 预付款项 其他应收款 存货 其他流动资产 一年内到期的非流动资产 交易性金融资产 长期应收款 长期股权投资 投资性房地产 固定资产 在建工程 工程物资 无形资产 开发支出 商誉 长期待摊费用 递延所得税资产 其他非流动资产 买入返售金融资产"),
- ("负债","短期借款 应付票据 应付账款 预收账款 应付职工薪酬 应交税费 其他应付款 一年内到期的非流动负债 其他流动负债 长期借款 应付债券 长期应付款 预计负债 递延收益 递延所得税负债 其他非流动负债 卖出回购金融资产款"),
- ("资产",t[4].as_str().unwrap()),("负债",t[5].as_str().unwrap())]{
- for n in s.split_whitespace(){m.insert(n.into(),Rule::new(n,k));}}
     let equity = match t[2].as_str().unwrap() {
         "民非" => "限定性净资产 非限定性净资产",
         "农集" => "资本 公积公益金 未分配收益",
@@ -161,8 +155,18 @@ fn catalog(v: &str) -> Catalog {
             "实收资本 资本公积 其他权益工具 其他综合收益 专项储备 盈余公积 未分配利润 一般风险准备"
         }
     };
-    for n in equity.split_whitespace() {
-        m.insert(n.into(), Rule::new(n, "权益"));
+    [
+ ("资产","货币资金 应收票据 应收账款 应收款项融资 预付款项 其他应收款 存货 其他流动资产 一年内到期的非流动资产 交易性金融资产 长期应收款 长期股权投资 投资性房地产 固定资产 在建工程 工程物资 无形资产 开发支出 商誉 长期待摊费用 递延所得税资产 其他非流动资产 买入返售金融资产"),
+ ("负债","短期借款 应付票据 应付账款 预收账款 应付职工薪酬 应交税费 其他应付款 一年内到期的非流动负债 其他流动负债 长期借款 应付债券 长期应付款 预计负债 递延收益 递延所得税负债 其他非流动负债 卖出回购金融资产款"),
+ ("资产",t[4].as_str().unwrap()),("负债",t[5].as_str().unwrap()),("权益",equity)]
+}
+fn catalog(v: &str) -> Catalog {
+    let t = &VERSIONS[v];
+    let mut m = Catalog::new();
+    for (kind, names) in balance_sections(v) {
+        for n in names.split_whitespace() {
+            m.insert(n.into(), Rule::new(n, kind));
+        }
     }
     let common = if t[2] == "农集" || t[2] == "民非" {
         ""
@@ -388,7 +392,10 @@ pub fn config(c: &Connection, y: i64, v: &str) -> Result<Settings> {
         ..Default::default()
     };
     if let Some(p) = previous {
-        let old: Settings = serde_json::from_str(&db::setting(c, &p)?)?;
+        let raw = db::setting(c, &p)?;
+        // 就地修改只属于目标年，未建表样的后续年度仍沿用修改前的设置。
+        let frozen = db::setting(c, &format!("沿用:{p}"))?;
+        let old: Settings = serde_json::from_str(if frozen.is_empty() { &raw } else { &frozen })?;
         cfg.maps = old.maps;
         cfg.map_names = old.map_names;
         cfg.forms = old.forms;
@@ -531,6 +538,12 @@ fn check_children(rows: &[Vec<String>], warnings: &mut BTreeSet<String>) -> Resu
     Ok(())
 }
 pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
+    let tx = c.savepoint()?;
+    let r = run_inner(&tx, a)?;
+    tx.commit()?;
+    Ok(r)
+}
+fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     let from = a["from"].as_i64().context("缺少起始月份")?;
     let to = a["to"].as_i64().context("缺少截止月份")?;
     let y = from / 100;
@@ -544,8 +557,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| version_for(y, &saved));
     validate(v, y)?;
-    let tx = c.savepoint()?;
-    let c = &*tx;
+
     let cfg: Settings = if a["settings"].is_object() {
         serde_json::from_value(a["settings"].clone())?
     } else {
@@ -595,6 +607,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
     let mut detail = vec![];
     let mut accounts = Catalog::new();
     let mut names = BTreeMap::new();
+    let mut pending = vec![];
     let mut overrides = vec![];
     let end = if to % 100 == 12 { to + 87 } else { to };
     let tags=sets(c,&format!("SELECT code,sum(amt),sum(CASE WHEN why LIKE '%待核%' THEN ifnull(dr,0)-ifnull(cr,0) ELSE 0 END) FROM closing z CROSS JOIN entries e ON e.id=z.id WHERE p BETWEEN {from} AND {end} GROUP BY code"))?;
@@ -613,7 +626,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
  put(&mut income,&format!("{key}·{item}"),n)?;
  }
  }
-    if let Some(edits) = a["edits"].as_array() {
+    if let Some(edits) = a["edits"].as_array().filter(|_| a["readOnly"] != true) {
         for edit in edits {
             overrides.push(reclass::save(c, y, v, edit)?)
         }
@@ -717,6 +730,9 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
             let (rule, inferred) = resolve(&cat, &cfg, v, code, name);
             if inferred {
                 warnings.insert(format!("{code} {name} 按编码推断，请复核"));
+            }
+            if point == to && (inferred || rule.as_ref().is_none_or(|x| x.kind == "取消")) {
+                pending.push(json!({"code":code,"name":name,"opening":signed(r,4)?.map(money),"closing":signed(r,8)?.map(money),"dr":r[6],"cr":r[7]}));
             }
             let Some(rule) = rule else {
                 if root(name) == "以前年度损益调整"
@@ -1161,7 +1177,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
         }
         db::put(c, &format!("表样:{v}:{y}"), &serde_json::to_string(&cfg)?)?;
     }
-    if a["save"] == true {
+    if a["readOnly"] != true && a["save"] == true {
         db::put(c, &format!("制度:{y}"), v)?
     }
     let mut bs = totals
@@ -1205,19 +1221,42 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
             _ => true,
         }
     });
-    bs.sort_by_key(|r| match r[0].as_str() {
-        "流动资产合计" | "非流动资产合计" => 1,
-        "流动负债合计" | "非流动负债合计" => 3,
-        "资产合计" => 1,
-        "负债合计" => 3,
-        "权益合计" => 6,
-        "平衡差额" => 7,
-        "其中：未结转本期损益" => 5,
-        _ => match cat.get(&r[0]).map(|v| v.kind.as_str()) {
-            Some("资产") => 0,
-            Some("负债") => 2,
-            _ => 4,
-        },
+    // 目录决定同类项目的先后，合计紧跟对应类别。
+    let order = balance_sections(v)
+        .into_iter()
+        .flat_map(|(_, names)| names.split_whitespace())
+        .collect::<Vec<_>>();
+    bs.sort_by_cached_key(|r| {
+        let name = r[0].as_str();
+        let group = match name {
+            "流动资产合计" => 1,
+            "非流动资产合计" => 3,
+            "资产合计" => 4,
+            "流动负债合计" => 6,
+            "非流动负债合计" => 8,
+            "负债合计" => 9,
+            "其中：未结转本期损益" => 11,
+            "权益合计" => 12,
+            "平衡差额" => 13,
+            _ => match cat.get(name).map(|v| v.kind.as_str()) {
+                Some("资产") => {
+                    if current(name) {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                Some("负债") => {
+                    if current(name) {
+                        5
+                    } else {
+                        7
+                    }
+                }
+                _ => 10,
+            },
+        };
+        (group, order.iter().position(|&x| x == name))
     });
     let mut pl = income
         .keys()
@@ -1266,7 +1305,9 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
     let mut result = result;
     result["inputs"] = json!(inputs);
     result["coverage"] = json!(coverage);
-    tx.commit()?;
+    result["pending"] = json!(pending);
+    result["baseRev"] = revision(c, y, v)?;
+    result["profit"] = json!(income.get(profit).copied().map(money));
     Ok(result)
 }
 fn overlap_safe(cfg: &Settings, cat: &Catalog) -> bool {
@@ -1277,4 +1318,182 @@ fn overlap_safe(cfg: &Settings, cat: &Catalog) -> bool {
                 .get(&g.target[1..])
                 .is_some_and(|r| matches!(r.kind.as_str(), "资产" | "负债"))
     })
+}
+
+fn revision(c: &Connection, y: i64, v: &str) -> Result<Value> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        y,
+        v,
+        serde_json::to_string(&config(c, y, v)?)?,
+        db::setting(c, &format!("修订:{v}:{y}"))?,
+        db::setting(c, &format!("制度:{y}"))?,
+    )
+        .hash(&mut h);
+    Ok(json!(format!("{:016x}", h.finish())))
+}
+fn items(v: &Value) -> BTreeMap<String, Value> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_owned(),
+                r.as_array().unwrap().last().cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+pub fn reports_multi_year(c: &mut Connection, a: &Value) -> Result<Value> {
+    let years: Vec<i64> = serde_json::from_value(a["years"].clone())?;
+    let lo = a["fromMonth"].as_i64().unwrap_or(1);
+    let hi = a["toMonth"].as_i64().unwrap_or(12);
+    ensure!(
+        !years.is_empty()
+            && years.len() <= 100
+            && years.iter().all(|y| (1900..=9999).contains(y))
+            && (1..=12).contains(&lo)
+            && (lo..=12).contains(&hi),
+        "请核对年度和月份"
+    );
+    let load = |db: &mut Connection, ys: &[i64]| -> Result<Vec<Value>> {
+        ys.iter()
+            .map(|y| {
+                let mut r = run(
+                    db,
+                    &json!({"from":y*100+lo,"to":y*100+hi,"readOnly":true,"reclass":a["reclass"]}),
+                )?;
+                r["year"] = json!(y);
+                Ok(r)
+            })
+            .collect()
+    };
+    let cols = match db::resources::parallel_read(c, &years, load)? {
+        Some(parts) => parts.into_iter().flatten().collect(),
+        None => load(c, &years)?,
+    };
+    let mut out = json!({});
+    let mut priority = (0..years.len()).collect::<Vec<_>>();
+    priority.sort_by_key(|&i| std::cmp::Reverse(years[i]));
+    for k in ["balance", "income"] {
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        // 从最新年开始。倒序遍历旧表，把独有项目插到下一共同项目之前，金额列仍按请求顺序。
+        for &i in &priority {
+            let mut at = rows.len();
+            for row in cols[i][k].as_array().context("缺少报表项目")?.iter().rev() {
+                let index = if let Some(j) = rows.iter().position(|r| r[0] == row[0]) {
+                    at = at.min(j);
+                    j
+                } else {
+                    let mut cells = vec![Value::Null; cols.len() + 1];
+                    cells[0] = row[0].clone();
+                    rows.insert(at, cells);
+                    at
+                };
+                rows[index][i + 1] = row
+                    .as_array()
+                    .and_then(|r| r.last())
+                    .context("缺少报表金额列")?
+                    .clone();
+            }
+        }
+        out[k] = Value::Array(rows.into_iter().map(Value::Array).collect());
+    }
+    out["columns"] = Value::Array(cols);
+    Ok(out)
+}
+fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
+    let y = a["year"].as_i64().context("请选择年度")?;
+    let v = a["version"].as_str().context("请选择制度")?;
+    ensure!((1900..=9999).contains(&y), "年度无效");
+    validate(v, y)?;
+    let tx = c.transaction_with_behavior(if save {
+        rusqlite::TransactionBehavior::Immediate
+    } else {
+        rusqlite::TransactionBehavior::Deferred
+    })?;
+    let rev = revision(&tx, y, v)?;
+    ensure!(!save || rev == a["baseRev"], "映射已变化，请重新预览");
+    let mut req = json!({"from":y*100+1,"to":y*100+12,"version":v,"readOnly":true});
+    let before = run_inner(&tx, &req)?;
+    let mut cfg = config(&tx, y, v)?;
+    let original = serde_json::to_string(&cfg)?;
+    let cat = catalog(v);
+    let mut patch = BTreeMap::new();
+    if let Some(rows) = a["patch"].as_array() {
+        for r in rows {
+            ensure!(
+                patch
+                    .insert(
+                        r["code"].as_str().context("缺少科目")?,
+                        r.get("item").context("缺少项目")?
+                    )
+                    .is_none(),
+                "重复设置科目"
+            );
+        }
+    } else if let Some(obj) = a["patch"].as_object() {
+        if let Some(code) = obj.get("code").and_then(Value::as_str) {
+            patch.insert(code, obj.get("item").context("缺少项目")?);
+        } else {
+            for (k, x) in obj {
+                patch.insert(k.as_str(), x);
+            }
+        }
+    }
+    ensure!(!patch.is_empty(), "请选择映射");
+    for (code, value) in patch {
+        let name = before["names"][code]
+            .as_str()
+            .context("当前年度无此末级科目")?;
+        if value.is_null() || value == "恢复默认" {
+            cfg.maps.remove(code);
+            cfg.map_names.remove(code);
+            continue;
+        }
+        let item = value.as_str().context("项目名无效")?;
+        let rule = if item == "取消映射" {
+            Rule::new("取消映射", "取消")
+        } else {
+            导入映射::checked_rule(&cat, name, item)?
+        };
+        cfg.maps.insert(code.into(), rule);
+        cfg.map_names.insert(code.into(), name.into());
+    }
+    req["settings"] = json!(cfg);
+    let after = run_inner(&tx, &req)?;
+    let mut changes = vec![];
+    for table in ["balance", "income"] {
+        let old = items(&before[table]);
+        let new = items(&after[table]);
+        for k in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+            if old.get(k) != new.get(k) {
+                changes.push(json!({"table":table,"item":k,"before":old.get(k),"after":new.get(k),"formula":cfg.forms.contains_key(k)}));
+            }
+        }
+    }
+    if save {
+        let key = format!("表样:{v}:{y}");
+        tx.execute(
+            "INSERT OR IGNORE INTO config VALUES(?,?)",
+            [format!("沿用:{key}"), original],
+        )?;
+        db::put(&tx, &key, &serde_json::to_string(&cfg)?)?;
+        db::put(&tx, &format!("修订:{v}:{y}"), rev.as_str().unwrap())?;
+    }
+    let delta = match (before["profit"].as_str(), after["profit"].as_str()) {
+        (Some(x), Some(z)) => val(z)?.checked_sub(val(x)?).map(money),
+        _ => None,
+    };
+    let result = json!({"year":y,"version":v,"changes":changes,"baseRev":revision(&tx,y,v)?,"profitBefore":before["profit"],"profitAfter":after["profit"],"profitDelta":delta});
+    tx.commit()?;
+    Ok(result)
+}
+pub fn preview_mapping_change(c: &mut Connection, a: &Value) -> Result<Value> {
+    mapping(c, a, false)
+}
+pub fn patch_mapping(c: &mut Connection, a: &Value) -> Result<Value> {
+    ensure!(a["readOnly"] != true, "只读状态不能保存");
+    mapping(c, a, true)
 }

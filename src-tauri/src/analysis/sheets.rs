@@ -85,6 +85,94 @@ impl Suite {
                 sheets.push(project(&mut g, &frames, &ps, i, a)?)
             }
         }
+        if kind == 9 {
+            options["dupont"] = Value::Array(frames.iter().map(|f| f.dupont(&g)).collect());
+        }
+        if kind == 7 && a["rankMode"] == "per_year" {
+            let mut rankings = vec![];
+            for (f, p) in frames.iter().zip(&ps) {
+                let s = project(
+                    &mut g,
+                    std::slice::from_ref(f),
+                    std::slice::from_ref(p),
+                    7,
+                    a,
+                )?;
+                let rows = s
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|&id| json!([id, g.0[id].value]))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                rankings.push(json!({"period":p,"headers":s.headers,"names":s.names,"rows":rows}));
+            }
+            options["rankings"] = Value::Array(rankings);
+        }
+        if kind == 1 {
+            let amounts = |report: &Value| {
+                ["营业收入", "营业成本"].map(|key| {
+                    arr(&report["income"])
+                        .iter()
+                        .find(|r| r[0] == key)
+                        .and_then(|r| strv(&r[1]).parse::<f64>().ok())
+                })
+            };
+            let mut annual = vec![];
+            let mut margins = Map::new();
+            let years = ps
+                .iter()
+                .flat_map(|p| p.from / 100..=p.to / 100)
+                .collect::<Set<_>>();
+            for year in years {
+                let mut detail = vec![];
+                let mut metric = |period: i64, revenue: Option<f64>, cost: Option<f64>| {
+                    let gross = revenue.zip(cost).map(|(x, y)| x - y);
+                    let margin = gross.zip(revenue).and_then(|(x, y)| calc("ratio", &[x, y]));
+                    let pp = margin
+                        .zip(margins.get(&(period - 100)).copied())
+                        .map(|(x, y): (f64, f64)| ((x - y) * 1e10).round() / 1e8);
+                    if let Some(m) = margin {
+                        margins.insert(period, m);
+                    }
+                    json!({"period":period,"revenue":revenue,"cost":cost,"gross":gross,"margin":margin,"marginPp":pp})
+                };
+                for m in 1..=12 {
+                    let period = year * 100 + m;
+                    let mut row = if months.contains(&period)
+                        || m == 12 && months.range(period + 1..=period + 87).next().is_some()
+                    {
+                        let report = reports::run(
+                            c,
+                            &json!({"from":period,"to":period,"readOnly":true,"reclass":a["reclass"]}),
+                        )?;
+                        let [rev, cost] = amounts(&report);
+                        metric(period, rev, cost)
+                    } else {
+                        metric(period, None, None)
+                    };
+                    if m == 12 {
+                        row["adjustments"] =
+                            json!(months.range(period + 1..=period + 87).collect::<Vec<_>>());
+                    }
+                    detail.push(row);
+                }
+                let report = reports::run(
+                    c,
+                    &json!({"from":year*100+1,"to":year*100+12,"readOnly":true,"reclass":a["reclass"]}),
+                )?;
+                let [rev, cost] = amounts(&report);
+                let mut y = metric(year * 100, rev, cost);
+                y["months"] = Value::Array(detail);
+                y["year"] = json!(year);
+                y["coverage"] = report["coverage"].clone();
+                y["warnings"] = report["warnings"].clone();
+                annual.push(y);
+            }
+            options["annual"] = Value::Array(annual);
+        }
         options["bases"] = json!(frames
             .iter()
             .flat_map(|f| f

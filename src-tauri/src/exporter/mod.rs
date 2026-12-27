@@ -1,4 +1,4 @@
-use crate::db::query::{numeric, whole, Table};
+use crate::db::query::{numeric, whole, Table, TableKind};
 use anyhow::{ensure, Result};
 use rusqlite::Connection;
 use rust_xlsxwriter::{Format, Formula, Workbook};
@@ -15,7 +15,7 @@ pub fn offer_csv(n: usize) -> bool {
 pub type Rect = [usize; 4];
 pub struct Selection {
     pub table: Arc<Table>,
-    bands: Vec<(usize, usize, u64)>,
+    bands: Vec<(usize, usize, Vec<usize>)>,
     pub cols: Vec<usize>,
     pub count: usize,
 }
@@ -25,7 +25,8 @@ impl Selection {
         ensure!(count > 0, "没有可输出的记录");
         ensure!(rects.len() <= 256, "选区过多");
         let mut bands = vec![];
-        let mut mask = 0;
+        let all: Vec<usize> = (0..table.cols.len()).collect();
+        let mut mask = std::collections::BTreeSet::new();
         if matches!(mode, "选区" | "所选分录" | "完整凭证") {
             ensure!(!rects.is_empty(), "请先选择分录或单元格");
             let mut edges = vec![];
@@ -40,17 +41,19 @@ impl Selection {
             edges.dedup();
             count = 0;
             for pair in edges.windows(2) {
-                let mut bits = 0;
+                let mut bits = Vec::new();
                 for &[a, b, x, y] in rects {
                     if a <= pair[0] && pair[0] <= x {
-                        bits |= (2u64 << y) - (1 << b)
+                        bits.extend(b..=y)
                     }
                 }
-                if bits != 0 {
+                if !bits.is_empty() {
+                    bits.sort_unstable();
+                    bits.dedup();
                     if mode != "选区" {
-                        bits = u64::MAX
+                        bits = all.clone()
                     }
-                    mask |= bits;
+                    mask.extend(bits.iter().copied());
                     bands.push((pair[0], pair[1], bits));
                     count += pair[1] - pair[0]
                 }
@@ -59,15 +62,13 @@ impl Selection {
                 ensure!(table.lines, "请从分录表选择凭证");
                 table = Arc::new(whole(c, &table, bands.iter().flat_map(|&(a, b, _)| a..b))?);
                 count = table.len();
-                bands = vec![(0, count, u64::MAX)];
+                bands = vec![(0, count, all.clone())];
             }
         } else {
-            bands.push((0, count, u64::MAX));
-            mask = u64::MAX;
+            bands.push((0, count, all.clone()));
+            mask.extend(all);
         }
-        let cols = (0..table.cols.len())
-            .filter(|&i| mask & (1 << i) != 0)
-            .collect();
+        let cols = mask.into_iter().collect();
         Ok(Self {
             table,
             bands,
@@ -82,7 +83,7 @@ impl Selection {
         mut left: usize,
         mut visit: impl FnMut(Vec<String>) -> Result<()>,
     ) -> Result<()> {
-        for &(a, b, bits) in &self.bands {
+        for &(a, b, ref bits) in &self.bands {
             if left == 0 {
                 break;
             }
@@ -98,7 +99,7 @@ impl Selection {
                         .cols
                         .iter()
                         .map(|&i| {
-                            if bits & (1 << i) != 0 {
+                            if bits.binary_search(&i).is_ok() {
                                 std::mem::take(&mut row[i])
                             } else {
                                 String::new()
@@ -136,7 +137,9 @@ impl Selection {
         };
         if let Some(index) = unit_col {
             for (_, _, bits) in &mut scan.bands {
-                *bits |= 1 << index
+                if let Err(i) = bits.binary_search(&index) {
+                    bits.insert(i, index)
+                }
             }
         }
         scan.each(c, 0, self.count, |r| {
@@ -217,27 +220,54 @@ impl Selection {
             progress(done)?;
             return Ok(w.into_inner()?);
         }
-        if self.table.cols.get(5).is_some_and(|s| s == "期初余额") && self.table.cols.len() == 16
-        {
-            let mut rows = vec![];
-            self.each(c, 0, self.count, |r| {
-                if rows.len() % 512 == 0 {
-                    progress(rows.len())?
+        if self.table.kind != TableKind::Other {
+            let keys = self.table.keys();
+            let selected = self
+                .cols
+                .iter()
+                .map(|&j| keys[j].as_str())
+                .collect::<Vec<_>>();
+            if selected.first() == Some(&"code") {
+                let mut rows = vec![];
+                let mut estimated = false;
+                let pos = |k: &str| keys.iter().position(|x| x == k);
+                for &(a, b, ref bits) in &self.bands {
+                    for r in &self.table.rows[a..b] {
+                        if rows.len() % 512 == 0 {
+                            progress(rows.len())?;
+                        }
+                        estimated |= pos("source")
+                            .is_some_and(|j| r[j].contains(crate::db::balance::SOURCE));
+                        let mut row = vec![];
+                        for &j in &self.cols {
+                            let mut v = if bits.binary_search(&j).is_ok() {
+                                r[j].clone()
+                            } else {
+                                String::new()
+                            };
+                            let dir = match keys[j].as_str() {
+                                "opening" => "openDir",
+                                "closing" => "dir",
+                                _ => "",
+                            };
+                            if !dir.is_empty()
+                                && !selected.contains(&dir)
+                                && pos(dir).is_some_and(|i| r[i] == "贷")
+                                && !v.is_empty()
+                                && !v.starts_with('-')
+                            {
+                                v.insert(0, '-');
+                            }
+                            row.push(v);
+                        }
+                        rows.push(row);
+                    }
                 }
-                rows.push(r);
-                Ok(())
-            })?;
-            let title = if rows.iter().any(|r| r.len() > 3 && !r[3].is_empty()) {
-                "辅助余额表"
-            } else {
-                "科目余额表"
-            };
-            if headers.first() == Some(&"科目编码") {
-                let estimated = self.bands.iter().any(|&(a, b, _)| {
-                    self.table.rows[a..b]
-                        .iter()
-                        .any(|r| r[13].contains(crate::db::balance::SOURCE))
-                });
+                let title = if self.table.kind == TableKind::AuxBalance {
+                    "辅助余额表"
+                } else {
+                    "科目余额表"
+                };
                 let note = if estimated {
                     format!(
                         "含{}的余额，请结合建账时点核实期初",
@@ -246,8 +276,13 @@ impl Selection {
                 } else {
                     "余额按原账列示，期末与期初加借减贷相符时联动".into()
                 };
-                return crate::analysis::excel::legacy(
-                    &json!({"title":title,"note":note,"headers":headers,"rows":rows}),
+                let meta = selected
+                    .iter()
+                    .map(|k| json!({"role":k}))
+                    .collect::<Vec<_>>();
+                return crate::analysis::excel::snapshot(
+                    &json!({"tableKind":if self.table.kind==TableKind::AuxBalance{"auxBalance"}else{"balance"},"title":title,"note":note,"headers":headers,"rows":rows,"colMeta":meta}),
+                    progress,
                 );
             }
         }

@@ -1,3 +1,4 @@
+import { output, connect } from './桌面环境.js'
 // 传入“三年调整期与两种结转”通过 LEDGER_ROLLING_SAMPLE 另存的样本。
 import { chromium } from 'playwright-core'
 import { spawn, execFileSync } from 'node:child_process'
@@ -7,10 +8,7 @@ import { resolve } from 'node:path'
 import { copyFileSync, constants } from 'node:fs'
 import assert from 'node:assert/strict'
 
-const book = resolve(
-  'src-tauri/target',
-  '余额推算-' + Date.now() + '.auditbook',
-)
+const book = resolve(output, '余额推算-' + Date.now() + '.auditbook')
 copyFileSync(resolve(process.argv[2]), book, constants.COPYFILE_EXCL)
 const exe = resolve('src-tauri/target/debug/audit-ledger-viewer.exe')
 console.log(book)
@@ -37,39 +35,78 @@ for (const restart of [false, true]) {
       } catch {}
       await wait(100)
     }
-    browser = await chromium.connectOverCDP(url)
+    browser = await connect(chromium, url)
     const ctx = browser.contexts()[0]
     p = ctx.pages()[0] ?? (await ctx.waitForEvent('page'))
     p.setDefaultTimeout(8500)
     p.on('pageerror', (e) => errors.push(String(e)))
     const btn = (name) => p.getByRole('button', { name, exact: true }).first()
     const nav = (name) =>
-      p.locator('nav').getByText(name, { exact: true }).click()
-    const toggle = p.locator('.filters .estimate-switch input')
-    const notice = p.locator('.estimate-notice')
-    const cell = (code, col, value) =>
+      p.locator('nav').getByRole('button', { name: name, exact: true }).click()
+    const toggle = p.locator('dialog .estimate-switch input')
+    const more = async () =>
       p
-        .locator('.row')
-        .filter({ has: p.locator('[data-col="0"][title="' + code + '"]') })
-        .locator('[data-col="' + col + '"][title="' + value + '"]')
-        .waitFor()
+        .getByRole('button', { name: /更多筛选/ })
+        .first()
+        .click()
+    const settings = async () => {
+      await btn('账套菜单').click()
+      await btn('单位与辅助维度').click()
+    }
+    const notice = p.locator('.estimate-notice:visible').first()
+    const cell = async (code, col, value) => {
+      const el = p
+        .locator('.grid:visible .row')
+        .filter({ has: p.locator('[data-field=code][title="' + code + '"]') })
+        .locator('[data-field=' + (col === 5 ? 'opening' : 'closing') + ']')
+        .first()
+      await el.waitFor()
+      for (let i = 0; i < 40; i++) {
+        const v = await el.getAttribute('title')
+        if (
+          value
+            ? parseFloat(v) === +value
+            : ['无发生', '未提供', ''].includes(v)
+        )
+          return
+        await wait(80)
+      }
+      assert.fail(
+        code +
+          ' ' +
+          col +
+          ' 应为 ' +
+          value +
+          ' 实际 ' +
+          (await el.getAttribute('title')),
+      )
+    }
     const range = async (from, to) => {
-      await p.getByLabel('起始月份', { exact: true }).fill(from)
-      await p.getByLabel('截止月份', { exact: true }).fill(to)
+      await btn('选择期间').click()
+      for (const [k, v] of [
+        ['起始月份', from],
+        ['截止月份', to],
+      ])
+        await p.getByLabel(k, { exact: true }).selectOption(v.replace('-', ''))
+      await btn('确定').click()
     }
     await nav('科目余额表')
-    await toggle.waitFor()
+    await p.getByLabel('科目级次').selectOption('99')
+    await more()
     assert.equal(await toggle.isChecked(), restart)
     assert.match(
-      await p.locator('.estimate-switch').getAttribute('title'),
+      await p.locator('dialog .estimate-switch').getAttribute('title'),
       /默认关闭.*真实余额表/,
     )
+    await p.keyboard.press('Escape')
     if (!restart) {
       assert.equal(await p.locator('html').getAttribute('data-theme'), '经典蓝')
-      await p.getByText(/尚无科目余额表/).waitFor()
+      await p.getByText('尚无余额表', { exact: true }).waitFor()
       await cell('112201', 5, '')
+      await more()
       await toggle.click()
-      await notice.waitFor()
+      await p.keyboard.press('Escape')
+      await p.locator('strong.estimate-switch').waitFor()
       await cell('1122', 9, '100.00')
       await range('2024-01', '2024-12')
       await cell('1122', 5, '80.00')
@@ -77,109 +114,111 @@ for (const restart of [false, true]) {
       await cell('6001', 5, '0.00')
       await cell('4104', 5, '80.00')
       await p
-        .locator('[data-col="13"][title*="假设期初为0由序时账推算"]')
+        .locator('span[title*="假设期初为0由序时账推算"]')
         .first()
         .waitFor()
       await p.screenshot({ path: book + '-浅色.png' })
       await btn('深色模式').click()
       assert.equal(await p.locator('html').getAttribute('data-theme'), '深色')
-      await nav('辅助余额表')
+      await nav('辅助账')
+      await range('2024-01', '2024-12')
       await cell('112201', 5, '80.00')
+      await more()
       assert.ok(await toggle.isChecked())
+      await p.keyboard.press('Escape')
       await p.screenshot({ path: book + '-深色.png' })
+      await more()
       await toggle.click()
+      await p.keyboard.press('Escape')
       await cell('112201', 5, '')
-      await nav('单位与辅助维度')
+      await settings()
       const setting = p.locator('input[name="estimate"]')
       await setting.check()
       await btn('保存').click()
       await cell('112201', 5, '80.00')
+      await more()
       assert.ok(await toggle.isChecked())
+      await p.keyboard.press('Escape')
       await nav('财务报表')
-      const check = async (year, open, close) => {
-        await notice.waitFor()
-        await p.locator('th').filter({ hasText: year }).waitFor()
-        for (const [name, a, b] of [
-          ['未分配利润', open, close],
-          ['平衡差额', '0.00', '0.00'],
+      await nav('资产负债表')
+      await notice.waitFor()
+      const report = (n, y) =>
+        p.locator('[data-item="' + n + '"][data-year="' + y + '"]')
+      for (const [year, a, b] of [
+        [2025, 110, 110],
+        [2024, 80, 110],
+      ]) {
+        for (const [n, x, y] of [
+          ['未分配利润', a, b],
+          ['平衡差额', 0, 0],
         ]) {
-          const tr = p
-            .locator('tr')
-            .filter({ has: p.locator('td[title="' + name + '"]') })
-          if (!(await tr.count()) && (await btn('下一页').isEnabled()))
-            await btn('下一页').click()
-          await tr.waitFor()
-          const values = await tr
-            .locator('td')
-            .evaluateAll((cells) => cells.map((c) => c.title))
-          assert.deepEqual(values.slice(1, 3), [a, b])
-          console.log(year, values)
-          if (await btn('上一页').isEnabled()) await btn('上一页').click()
+          const td = report(n, year)
+          assert.equal(
+            parseFloat((await td.getAttribute('title')).split(' ')[1]),
+            x,
+          )
+          assert.equal(+(await td.getAttribute('data-value')), y)
         }
       }
-      await check('202501', '110.00', '110.00')
-      await btn('多年比较').click()
-      const compare = p
-        .locator('tr')
-        .filter({ has: p.locator('td[title="应收账款"]') })
-      await compare.locator('td[title="80.00"]').waitFor()
-      assert.deepEqual(
-        (
-          await compare
-            .locator('td')
-            .evaluateAll((cells) => cells.map((c) => c.title))
-        ).slice(3, 5),
-        ['80.00', '100.00'],
-      )
-      await range('2024-01', '2024-12')
-      await check('202412', '80.00', '110.00')
+      for (const [year, b] of [
+        [2023, 80],
+        [2024, 110],
+        [2025, 100],
+      ])
+        assert.equal(
+          +(await report('应收账款', year).getAttribute('data-value')),
+          b,
+        )
       await p.getByText('含推算余额 · 未重分类', { exact: true }).waitFor()
       await p
-        .locator('summary')
-        .filter({ hasText: '请结合建账时点核实期初' })
+        .locator('.statements [title*="请结合建账时点核实期初"]')
+        .first()
         .waitFor()
-      if (!(await p.locator('td[title="平衡差额"]').count()))
-        await btn('下一页').click()
-      await p.locator('td[title="平衡差额"]').scrollIntoViewIfNeeded()
+      await report('平衡差额', 2024).scrollIntoViewIfNeeded()
       await p.screenshot({ path: book + '-报表.png' })
-      for (const page of ['月间分析', '往来重分类', '财务分析']) {
-        await nav(page)
-        await notice.waitFor()
-        if (page === '月间分析') {
-          const feb = p
-            .locator('tr')
-            .filter({ has: p.locator('td[title="1122"]') })
-            .filter({ has: p.locator('td[title="202402"]') })
-          await feb.waitFor()
-          const values = await feb
-            .locator('td')
-            .evaluateAll((cells) => cells.map((c) => c.title))
-          assert.deepEqual(
-            [5, 6, 7, 10].map((i) => Number(values[i])),
-            [80, 0, 0, 80],
-          )
-          assert.match(values[11], /假设期初为0由序时账推算.*跨年.*调整期/)
-        }
-      }
+      await nav('月度分析')
+      await notice.waitFor()
+      await p.getByLabel('年度', { exact: true }).selectOption('2024')
+      await btn('添加对比项目').click()
+      await p.locator('[data-code="1122"]').click()
+      await p.locator('.monthly .band button').first().click()
+      const feb = p.locator('tr[data-period="202402"] td[data-value]')
+      await feb.nth(3).waitFor()
+      assert.deepEqual(
+        await feb.evaluateAll((ts) =>
+          ts.slice(0, 4).map((c) => +c.dataset.value),
+        ),
+        [80, 0, 0, 80],
+      )
+      assert.match(
+        await feb.first().getAttribute('title'),
+        /假设期初为0由序时账推算.*跨年.*调整期/,
+      )
+      await nav('往来重分类')
+      await notice.waitFor()
+      await nav('财务分析')
+      await nav('报表结构分析')
+      await notice.waitFor()
       await p.getByText('覆盖与取数说明', { exact: true }).click()
       await p
         .locator('.rulebox')
         .getByText(/请结合建账时点核实期初/)
         .first()
         .waitFor()
-      await nav('账套勾稽体检')
+      await nav('勾稽体检')
       await p
         .getByText(/未与原余额表核对/)
         .first()
         .waitFor()
     } else {
       await cell('1122', 9, '100.00')
-      await nav('单位与辅助维度')
+      await settings()
       const setting = p.locator('input[name="estimate"]')
       assert.ok(await setting.isChecked())
       await setting.uncheck()
       await btn('保存').click()
       await cell('112201', 9, '')
+      await more()
       assert.equal(await toggle.isChecked(), false)
       console.log('重启保留及关闭恢复通过')
     }

@@ -22,19 +22,34 @@ use tauri::State;
 pub struct Desk {
     inner: Arc<Mutex<Session>>,
     job: Arc<AtomicU64>,
+    jobs: Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>,
+}
+fn tab_id(a: &Value) -> &str {
+    a["tabId"]
+        .as_str()
+        .or_else(|| a["q"]["tabId"].as_str())
+        .or_else(|| a["q"]["tab_id"].as_str())
+        .unwrap_or("")
 }
 #[derive(Default)]
-struct Session {
+struct Tab {
+    id: String,
     finance: Option<Arc<crate::analysis::Suite>>,
     finance_id: u64,
-    analysis: crate::counterpart::jobs::Job,
-    db: Option<Connection>,
-    path: PathBuf,
-    batch: Batch,
     table: Arc<Table>,
     q: Query,
     epoch: u64,
     copy: Option<Selection>,
+}
+#[derive(Default)]
+pub(crate) struct Session {
+    tabs: std::collections::VecDeque<Tab>,
+    revision: u64,
+    serial: u64,
+    analysis: crate::counterpart::jobs::Job,
+    pub(crate) db: Option<Connection>,
+    path: PathBuf,
+    batch: Batch,
 }
 fn dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("超级小账套文件", &["auditbook"])
@@ -49,12 +64,11 @@ fn new_book_path(dir: &str, name: &str) -> Result<PathBuf> {
         _ => name,
     };
     ensure!(!stem.is_empty(), "请输入账套名称");
+    ensure!(!stem.ends_with([' ', '.']), "账套名称不能以空格或句点结尾");
     ensure!(
-        !stem.ends_with([' ', '.']),
-        "账套名称不能以空格或句点结尾"
-    );
-    ensure!(
-        !stem.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c)),
+        !stem
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c)),
         r#"账套名称不能包含 \ / : * ? " < > | 或控制字符"#
     );
     Ok(dir.join(format!("{stem}.auditbook")))
@@ -63,11 +77,25 @@ fn rects(a: &Value) -> Result<Vec<Rect>> {
     Ok(serde_json::from_value(a["rects"].clone())?)
 }
 impl Session {
+    fn activate(&mut self, a: &Value) -> &mut Tab {
+        let id = tab_id(a);
+        let tab = self
+            .tabs
+            .iter()
+            .position(|x| x.id == id)
+            .and_then(|i| self.tabs.remove(i))
+            .unwrap_or_else(|| Tab {
+                id: id.into(),
+                ..Default::default()
+            });
+        self.tabs.push_front(tab);
+        self.tabs.truncate(6);
+        self.tabs.front_mut().unwrap()
+    }
     fn current(&self, a: &Value) -> Result<()> {
-        ensure!(
-            a["epoch"].as_u64() == Some(self.epoch),
-            "结果已更新，请重试"
-        );
+        let tab = self.tabs.front().context("请刷新页签")?;
+        ensure!(tab.id == tab_id(a) && tab.epoch != 0, "请刷新页签");
+        ensure!(a["epoch"].as_u64() == Some(tab.epoch), "结果已更新，请重试");
         Ok(())
     }
     fn summary(&self) -> Result<Value> {
@@ -76,17 +104,18 @@ impl Session {
         };
         let (start, end) = db::balance::bounds(c, &Query::default())?;
         Ok(
-            json!({"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,
+            json!({"revision":self.revision,"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,
                 "estimate":db::balance::enabled(c)?, "journalOnly":audit::journal_only(c)?,
                 "periods":audit::sets(c,"SELECT DISTINCT rawp FROM entries ORDER BY p,rawp")?}),
         )
     }
     fn selection(&self, a: &Value) -> Result<Selection> {
         self.current(a)?;
+        let tab = &self.tabs[0];
         let mode = a["mode"].as_str().unwrap_or("选区");
         let c = self.db.as_ref().context("请打开账套")?;
         let t = if mode == "整表" {
-            let mut q = self.q.clone();
+            let mut q = tab.q.clone();
             q.start.clear();
             q.end.clear();
             q.include.clear();
@@ -95,17 +124,45 @@ impl Session {
             q.search.clear();
             q.low.clear();
             q.high.clear();
+            q.red_only = false;
+            q.amount_tol.clear();
             q.side.clear();
             q.idle = false;
             q.zero = false;
+            q.hide_all_zero = false;
+            q.level_mode.clear();
             q.level = usize::MAX;
             Arc::new(query::query(c, &q)?)
         } else {
-            self.table.clone()
+            self.tabs[0].table.clone()
         };
         Selection::new(c, t, &rects(a)?, mode)
     }
-    fn act(&mut self, op: &str, a: Value, job: &AtomicU64) -> Result<Value> {
+    pub(crate) fn act(&mut self, op: &str, a: Value, job: &AtomicU64) -> Result<Value> {
+        if matches!(
+            op,
+            "query" | "finance" | "explain" | "page" | "stats" | "mark" | "copyStart" | "copyChunk"
+        ) {
+            self.activate(&a);
+        }
+        let changed = matches!(
+            op,
+            "commit" | "config" | "tags" | "patchMapping" | "partyImport"
+        ) || op == "analysisPrefs" && a["save"] == true
+            || op == "reports"
+                && a["readOnly"] != true
+                && (a["save"] == true || a["edits"].is_array());
+        let result = self.execute(op, a, job)?;
+        if changed {
+            self.revision += 1;
+            self.tabs.clear();
+            if op == "config" {
+                return self.summary();
+            }
+        }
+        Ok(result)
+    }
+    fn execute(&mut self, op: &str, a: Value, job: &AtomicU64) -> Result<Value> {
         let index = a["index"].as_u64().unwrap_or(0) as usize;
         let id = a["id"].as_i64().unwrap_or_default();
         let key = a["key"].as_str().unwrap_or_default();
@@ -137,10 +194,7 @@ impl Session {
             }
             let db = if let Some(p) = &path {
                 if op == "new" {
-                    ensure!(
-                        !p.try_exists()?,
-                        "该目录下已存在同名账套，请换一个账套名称"
-                    );
+                    ensure!(!p.try_exists()?, "该目录下已存在同名账套，请换一个账套名称");
                 } else {
                     ensure!(p.is_file(), "账套文件不存在，请重新选择");
                 }
@@ -153,7 +207,8 @@ impl Session {
             *self = Session {
                 db,
                 path: path.unwrap_or_default(),
-                epoch: self.epoch + 1,
+                revision: self.revision + 1,
+                serial: self.serial,
                 ..Default::default()
             };
             return self.summary();
@@ -161,7 +216,7 @@ impl Session {
         if op == "copyStart" {
             let sel = self.selection(&a)?;
             let count = sel.count;
-            self.copy = Some(sel);
+            self.tabs[0].copy = Some(sel);
             return Ok(json!(count));
         }
         if matches!(op, "page" | "stats" | "mark" | "copyChunk") {
@@ -174,15 +229,42 @@ impl Session {
             "finance" => {
                 let suite = crate::analysis::Suite::build(c, &a)?;
                 let mut data = suite.data();
-                self.finance_id += 1;
-                data["ticket"] = json!(self.finance_id);
-                self.finance = Some(Arc::new(suite));
+                self.serial += 1;
+                self.tabs[0].finance_id = self.serial;
+                data["revision"] = json!(self.revision);
+                data["ticket"] = json!(self.tabs[0].finance_id);
+                self.tabs[0].finance = Some(Arc::new(suite));
                 Ok(data)
             }
             "explain" => {
-                ensure!(a["ticket"].as_u64() == Some(self.finance_id), "请刷新分析");
-                self.finance.as_ref().context("请刷新分析")?.explain(index)
+                ensure!(
+                    a["ticket"].as_u64() == Some(self.tabs[0].finance_id),
+                    "请刷新分析"
+                );
+                self.tabs[0]
+                    .finance
+                    .as_ref()
+                    .context("请刷新分析")?
+                    .explain(index)
             }
+            "multiDimAccounts" => db::balance::multi_dim_accounts(c),
+            "balanceAuxChildren" => db::balance::aux_children(
+                c,
+                a["code"].as_str().unwrap_or_default(),
+                a["from"].as_i64().unwrap_or(0),
+                a["to"].as_i64().unwrap_or(0),
+                a["dimBy"].as_str().unwrap_or(""),
+            ),
+            "partyCrossSummary" => db::balance::party_cross_summary(
+                c,
+                a["from"].as_i64().unwrap_or(0),
+                a["to"].as_i64().unwrap_or(0),
+                a["party"].as_str().unwrap_or(""),
+            ),
+            "voucherCatalog" => query::voucher_catalog(c, &a),
+            "reportsMultiYear" => crate::reports::reports_multi_year(c, &a),
+            "previewMapping" => crate::reports::preview_mapping_change(c, &a),
+            "patchMapping" => crate::reports::patch_mapping(c, &a),
             "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
@@ -258,7 +340,8 @@ impl Session {
                     };
                     for p in paths {
                         sheets.extend(
-                            read::read(&p).with_context(|| format!("无法导入文件 {}", p.display()))?,
+                            read::read(&p)
+                                .with_context(|| format!("无法导入文件 {}", p.display()))?,
                         )
                     }
                 } else {
@@ -335,10 +418,7 @@ impl Session {
                     self.analysis.start(self.path.clone(), String::new(), 200);
                 }
                 self.batch = Batch::default();
-                self.epoch += 1;
-                self.copy = None;
-                self.finance = None;
-                self.table = Arc::default();
+
                 Ok(value)
             }
             "history" => importer::history(c),
@@ -362,15 +442,25 @@ impl Session {
             }
             "query" => {
                 let q: Query = serde_json::from_value(a["q"].clone())?;
-                self.table = Arc::new(query::query(c, &q)?);
-                self.q = q;
-                self.epoch += 1;
-                self.copy = None;
-                let mut v = self.table.info();
-                v["epoch"] = json!(self.epoch);
+                let tab = &mut self.tabs[0];
+                tab.table = Arc::new(query::query(c, &q)?);
+                tab.q = q;
+                self.serial += 1;
+                tab.epoch = self.serial;
+                tab.copy = None;
+                let mut v = tab.table.info();
+                v["epoch"] = json!(tab.epoch);
+                v["revision"] = json!(self.revision);
+                v["tabId"] = json!(tab.id);
                 Ok(v)
             }
-            "page" => Ok(json!(self.table.read(c, index, 512)?)),
+            "page" => {
+                if !tab_id(&a).is_empty() || a["structured"] == true {
+                    self.tabs[0].table.page(c, index)
+                } else {
+                    Ok(json!(self.tabs[0].table.read(c, index, 512)?))
+                }
+            }
             "candidates" => Ok(json!(query::candidates(
                 c,
                 a["no"].as_str().unwrap_or(""),
@@ -378,15 +468,21 @@ impl Session {
                 id
             )?)),
             "mark" => {
-                audit::mark(c, a["kind"].as_str().unwrap_or(""), key)?;
+                audit::mark_details(
+                    c,
+                    a["kind"].as_str().unwrap_or(""),
+                    key,
+                    a["tag"].as_str(),
+                    a["note"].as_str(),
+                )?;
                 Ok(Value::Null)
             }
-            "copyChunk" => Ok(json!(self
+            "copyChunk" => Ok(json!(self.tabs[0]
                 .copy
                 .as_ref()
                 .context("复制已取消")?
                 .copy(c, index)?)),
-            "stats" => Selection::new(c, self.table.clone(), &rects(&a)?, "选区")?.stats(c),
+            "stats" => Selection::new(c, self.tabs[0].table.clone(), &rects(&a)?, "选区")?.stats(c),
             _ => anyhow::bail!("未知操作"),
         }
     }
@@ -411,8 +507,34 @@ pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Valu
     .map_err(|_| "操作未完成，请重试".to_string())?
 }
 #[tauri::command]
-pub fn stop_job(state: State<'_, Desk>) {
-    state.job.fetch_add(1, SeqCst);
+pub fn stop_job(state: State<'_, Desk>, job_id: Option<Value>) {
+    state.cancel(job_id)
+}
+impl Desk {
+    pub(crate) fn cancel(&self, job_id: Option<Value>) {
+        if let Some(id) = job_id {
+            if let Ok(jobs) = self.jobs.lock() {
+                if let Some(counter) = jobs.get(&id.to_string()).and_then(|x| x.upgrade()) {
+                    counter.fetch_add(1, SeqCst);
+                }
+            }
+            return;
+        }
+        self.job.fetch_add(1, SeqCst);
+    }
+    pub(crate) fn export_job(&self, id: &Value) -> Result<Arc<AtomicU64>, String> {
+        if id.is_null() {
+            return Ok(self.job.clone());
+        }
+        let mut jobs = self.jobs.lock().map_err(|_| "导出任务异常")?;
+        jobs.retain(|_, v| v.strong_count() > 0);
+        let counter = jobs
+            .get(&id.to_string())
+            .and_then(|v| v.upgrade())
+            .unwrap_or_default();
+        jobs.insert(id.to_string(), Arc::downgrade(&counter));
+        Ok(counter)
+    }
 }
 #[tauri::command]
 pub async fn save_table(
@@ -420,8 +542,8 @@ pub async fn save_table(
     a: Value,
     progress: tauri::ipc::Channel<usize>,
 ) -> Result<Value, String> {
-    let job = state.job.clone();
     let inner = state.inner.clone();
+    let job = state.export_job(&a["jobId"])?;
     let n = job.fetch_add(1, SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || save_snapshot(inner, job, n, a, progress))
         .await
@@ -442,8 +564,12 @@ fn save_snapshot(
     };
     if a["finance"] == true || a["snapshot"].is_object() {
         let suite = if a["finance"] == true {
-            let s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
-            ensure!(a["ticket"].as_u64() == Some(s.finance_id), "请刷新分析");
+            let mut s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
+            s.activate(&a);
+            ensure!(
+                a["ticket"].as_u64() == Some(s.tabs[0].finance_id),
+                "请刷新分析"
+            );
             if a["batch"] == true {
                 let mut c = Connection::open_with_flags(
                     &s.path,
@@ -454,7 +580,7 @@ fn save_snapshot(
                 drop(s);
                 Some(Arc::new(crate::analysis::Suite::build(&mut c, &a)?))
             } else {
-                Some(s.finance.clone().context("请刷新分析")?)
+                Some(s.tabs[0].finance.clone().context("请刷新分析")?)
             }
         } else {
             None
@@ -485,7 +611,8 @@ fn save_snapshot(
         return Ok(json!({"path":path}));
     }
     let (c, sel) = {
-        let s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
+        let mut s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
+        s.activate(&a);
         let sel = if a["pairs"] == true {
             None
         } else {
@@ -622,8 +749,14 @@ mod stage3 {
     #[test]
     fn 新建空白账套并拦截同名文件() {
         let dir = std::env::temp_dir();
-        let name = format!("新建测试-{}-{}", std::process::id(), std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let name = format!(
+            "新建测试-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let path = dir.join(format!("{name}.auditbook"));
         let mut session = Session::default();
         let job = AtomicU64::new(0);
@@ -649,7 +782,15 @@ mod stage3 {
 
     #[test]
     fn 拦截非法账套名称() {
-        for name in [" ", ".auditbook", ".", "..", "账.", "账 .auditbook", "账..auditbook"] {
+        for name in [
+            " ",
+            ".auditbook",
+            ".",
+            "..",
+            "账.",
+            "账 .auditbook",
+            "账..auditbook",
+        ] {
             assert!(new_book_path("tests", name).is_err(), "{name}");
         }
         for c in "\\/:*?\"<>|\x00\n\x7f".chars() {

@@ -1,3 +1,5 @@
+import { output, connect } from './桌面环境.js'
+import { copyFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
@@ -13,15 +15,20 @@ const mode = process.argv[2]
 const folder =
   process.argv[3] === '包内' || process.argv[5] === '包内'
     ? '阶段1包内实测'
-    : 'release'
+    : 'debug'
 console.log('程序目录', resolve('src-tauri/target', folder))
+const book = resolve(output, '实账复核.auditbook')
+if (mode === '实账') copyFileSync(resolve(process.argv[3]), book)
 const app = spawn(
   resolve('src-tauri/target', folder, 'audit-ledger-viewer.exe'),
-  mode === '实账' ? [resolve(process.argv[3])] : [],
+  mode === '实账' ? [book] : [],
   {
     env: {
       ...process.env,
-      WEBVIEW2_USER_DATA_FOLDER: resolve('src-tauri/target', '桌面验收-' + Date.now() + '.WebView'),
+      WEBVIEW2_USER_DATA_FOLDER: resolve(
+        output,
+        '桌面验收-' + Date.now() + '.WebView',
+      ),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port,
     },
     windowsHide: true,
@@ -40,7 +47,7 @@ try {
     } catch {}
     await delay(120)
   }
-  browser = await chromium.connectOverCDP(url, { timeout: 10000 })
+  browser = await connect(chromium, url)
   const ctx = browser.contexts()[0]
   const p = ctx.pages()[0] ?? (await ctx.waitForEvent('page'))
   p.setDefaultTimeout(6000)
@@ -61,6 +68,26 @@ try {
   const cell = (i, j) =>
     p.locator('[data-row="' + i + '"] [data-col="' + j + '"]')
   async function ready(n) {
+    if (mode === '实账') {
+      if (n === 2) {
+        await p.locator('.voucher-paper:visible tbody tr').nth(1).waitFor()
+        assert.equal(
+          await p.locator('.voucher-paper:visible tbody tr').count(),
+          2,
+        )
+        return
+      }
+      await p
+        .locator(
+          '.grid:visible[aria-rowcount="' +
+            n +
+            '"] [data-row-id] [data-field=day]',
+        )
+        .first()
+        .waitFor()
+      await p.locator('.busy:visible').first().waitFor({ state: 'hidden' })
+      return
+    }
     await p.locator('.grid[aria-rowcount="' + n + '"]').waitFor()
     await p.waitForFunction(() =>
       document.querySelector('[data-col="0"]')?.textContent?.startsWith('202'),
@@ -73,22 +100,50 @@ try {
     assert.equal(await p.title(), '超级小账套')
     assert.equal(await brand.innerText(), '超级小账套')
     await logo.evaluate((img) => img.decode())
-    const size = () => logo.evaluate((img) => [img.clientWidth, img.clientHeight])
+    const size = () =>
+      logo.evaluate((img) => [img.clientWidth, img.clientHeight])
     assert.deepEqual(await size(), [36, 36])
     await brand.click()
     assert.equal(await brand.innerText(), '')
     assert.deepEqual(await size(), [36, 36])
     const exit = p.locator('.exit-demo')
     if (await exit.count()) {
-      assert(await exit.evaluate((button) =>
-        button.getBoundingClientRect().right <= button.closest('aside').getBoundingClientRect().right,
-      ))
+      assert(
+        await exit.evaluate(
+          (button) =>
+            button.getBoundingClientRect().right <=
+            button.closest('aside').getBoundingClientRect().right,
+        ),
+      )
     }
     await brand.click()
     assert.equal(await brand.innerText(), '超级小账套')
   }
-  await checkBrand()
+  await p.getByRole('button', { name: '账套菜单' }).waitFor()
+  assert.equal(await p.title(), '超级小账套')
+  const fold = p.getByRole('button', { name: '收起侧栏', exact: true })
+  const width = await p
+    .locator('aside')
+    .first()
+    .evaluate((el) => el.clientWidth)
+  await fold.click()
+  await p.getByRole('button', { name: '展开侧栏', exact: true }).click()
+  await fold.waitFor()
+  assert.equal(
+    await p
+      .locator('aside')
+      .first()
+      .evaluate((el) => el.clientWidth),
+    width,
+  )
+  if (mode === '实账')
+    await p.locator('nav').getByRole('button', { name: '序时账' }).click()
   if (mode !== '实账') {
+    await p.getByRole('button', { name: '账套菜单' }).click()
+    await p.getByText('性能演示', { exact: true }).click()
+    await checkBrand()
+    await p.locator('.exit-demo').click()
+    await p.getByRole('button', { name: '账套菜单' }).click()
     await p.getByText('性能演示', { exact: true }).click()
     await checkBrand()
   }
@@ -114,6 +169,7 @@ try {
     await ctx.setOffline(true)
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true })
     await p.reload()
+    await p.getByRole('button', { name: '账套菜单' }).click()
     await p.getByText('性能演示', { exact: true }).click()
     await ready(50000)
     assert.equal(await p.evaluate(() => navigator.onLine), false)
@@ -258,7 +314,7 @@ try {
       await delay(250)
       if (n === 2500000 && mode === '操作')
         await p.screenshot({
-          path: 'node_modules/.msvc/序时账-' + app.pid + '.png',
+          path: output + '/序时账-' + app.pid + '.png',
           scale: 'css',
         })
       console.log('规模', n)

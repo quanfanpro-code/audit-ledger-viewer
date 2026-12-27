@@ -305,6 +305,114 @@ fn text(g: &mut Graph, name: &str, s: &str) -> Id {
         ..Default::default()
     })
 }
+// 老前端只有表头。先统一转成与新接口相同的字段描述。
+fn columns(a: &Value, h: &[String], report: bool) -> Result<Vec<Value>> {
+    if let Some(raw) = a["colMeta"].as_array() {
+        let mut meta = raw.clone();
+        if meta.len() + 1 == h.len() {
+            meta.insert(0, json!({"role":"item"}));
+        }
+        ensure!(
+            meta.len() == h.len() && meta.iter().all(Value::is_object),
+            "列定义与表头不符"
+        );
+        return Ok(meta);
+    }
+    let title = strv(&a["title"]);
+    let mut meta = vec![];
+    for (i, label) in h.iter().enumerate() {
+        let mut role = match label.as_str() {
+            "年月" | "时点" => "period",
+            "编码" | "科目编码" => "code",
+            "辅助项目" => "dims",
+            "期初方向" => "openDir",
+            "方向" if title == "月间" && h.get(i + 1).is_some_and(|x| x == "月初余额") => {
+                "openDir"
+            }
+            "方向" => "dir",
+            "月初余额" | "期初余额" => "opening",
+            "月末余额" | "期末余额" => "closing",
+            "借方发生" => "dr",
+            "贷方发生" => "cr",
+            "净发生额" => "net",
+            "净额同比" => "yoy",
+            "净额环比" => "mom",
+            "转入金额" => "amount",
+            "增值税" => "vat",
+            "科目对" => "group",
+            "报表项目" => "target",
+            "状态" => "status",
+            _ => "",
+        };
+        let mut period = "";
+        if title == "月间" {
+            if let Some((group, k)) = label.rsplit_once(" · ") {
+                period = group;
+                role = match k {
+                    "借" => "dr",
+                    "贷" => "cr",
+                    "净" => "net",
+                    _ => role,
+                };
+            }
+        }
+        let mut col = json!({"role":role,"period":period});
+        if report && i > 0 && (label.ends_with("增减") || label.contains("变动率")) {
+            let base = if title == "资产负债表" {
+                Some(1)
+            } else {
+                h.iter().position(|x| x.contains("年同期"))
+            };
+            col = json!({"formulaRole":if label.ends_with("增减"){"delta"}else{"rate"},"currentCol":a["current"].as_u64().unwrap_or(1),"baseCol":base});
+        }
+        meta.push(col)
+    }
+    Ok(meta)
+}
+fn comparisons(g: &mut Graph, t: &mut Sheet, meta: &[Value], a: &Value) -> Result<()> {
+    for (i, m) in meta.iter().enumerate().skip(1) {
+        let op = match strv(&m["formulaRole"]) {
+            "delta" | "change" | "diff" => "sub",
+            "rate" | "growth" | "yoy" => "rate",
+            "pp" => "pp",
+            _ => continue,
+        };
+        let current = m["currentCol"]
+            .as_u64()
+            .map(|n| n as usize)
+            .or_else(|| {
+                meta.iter()
+                    .enumerate()
+                    .skip(1)
+                    .position(|(_, v)| {
+                        v["formulaRole"].is_null()
+                            && v["year"] == m["year"]
+                            && (m["period"].is_null() || v["period"] == m["period"])
+                    })
+                    .map(|x| x + 1)
+            })
+            .context("缺少本期列")?;
+        let base = m["baseCol"].as_u64().unwrap_or(0) as usize;
+        ensure!(
+            current > 0
+                && current < meta.len()
+                && base < meta.len()
+                && current != i
+                && base != i
+                && base != current,
+            "比较列错误"
+        );
+        for cells in &mut t.rows {
+            let old = if base == 0 || a["comparable"] == false || m["comparable"] == false {
+                0
+            } else {
+                cells[base - 1]
+            };
+            cells[i - 1] = g.op("变动", op, &[cells[current - 1], old]);
+        }
+    }
+    Ok(())
+}
 fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
     let headers: Vec<String> = serde_json::from_value(a["headers"].clone())?;
     ensure!(!headers.is_empty(), "缺少表头");
@@ -314,20 +422,16 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
     } else {
         title
     };
-    let balance = matches!(title, "科目余额表" | "辅助余额表");
-    let monthly = title == "月间";
-    let bs = title == "资产负债表";
+    let kind = strv(&a["tableKind"]);
+    let balance =
+        matches!(kind, "balance" | "auxBalance") || matches!(title, "科目余额表" | "辅助余额表");
+    let monthly = kind == "monthly" || title == "月间";
+    let bs = kind == "balanceSheet" || title == "资产负债表";
     let report = bs
+        || kind == "incomeStatement"
         || matches!(title, "利润表" | "业务活动表" | "收益及收益分配表")
         || a["forms"].is_object();
-    ensure!(
-        !monthly || headers.len() >= 2 && (headers[1] != "科目编码" || headers.len() == 14),
-        "月间列数错误"
-    );
-    ensure!(
-        title != "重分类明细" || headers.len() >= 12,
-        "重分类列数错误"
-    );
+    let meta = columns(a, &headers, report)?;
     ensure!(title != "勾稽" || headers.len() >= 7, "勾稽列数错误");
     let mut t = Sheet {
         first: headers[0].clone(),
@@ -337,7 +441,7 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
         ..Default::default()
     };
     let rows: Vec<Vec<String>> = serde_json::from_value(a["rows"].clone())?;
-    let mut index = Map::new();
+
     for (i, row) in rows.iter().enumerate() {
         ensure!(row.len() == headers.len(), "第{}行列数不符", i + 1);
         t.names.push(row[0].clone());
@@ -346,14 +450,26 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
             let h = &headers[j];
             let clean = v.replace(',', "");
             let percent = clean.ends_with('%');
-            let numeric = balance && crate::db::query::numeric(h)
-                || report
+            let numeric = matches!(
+                strv(&meta[j]["role"]),
+                "amount"
+                    | "vat"
+                    | "opening"
+                    | "dr"
+                    | "cr"
+                    | "closing"
+                    | "net"
+                    | "qty"
+                    | "price"
+                    | "yoy"
+                    | "mom"
+            ) || report
+                || balance && crate::db::query::numeric(h)
                 || monthly
-                    && if headers.len() == 14 && headers[1] == "科目编码" {
-                        matches!(j, 5..=8 | 10 | 12 | 13)
-                    } else {
-                        true
-                    }
+                    && meta[j]["role"] == ""
+                    && v.parse::<f64>().is_ok()
+                    && a["colMeta"].is_null()
+                    && !headers.iter().any(|k| k == "科目编码")
                 || matches!(
                     h.as_str(),
                     "借方金额"
@@ -387,41 +503,30 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
             };
             cells.push(id)
         }
-        if monthly && headers[1] == "科目编码" {
-            index.insert((row[0].parse::<i64>()?, row[1].clone(), row[3].clone()), i);
-        }
         t.rows.push(cells)
     }
-    if balance || monthly && headers.get(1).is_some_and(|s| s == "科目编码") {
-        let pos = |key: &str| t.headers.iter().position(|h| h == key);
-        if let (Some(dir), Some(open), Some(dr), Some(cr), Some(end), Some(side)) = (
-            pos(if balance { "期初方向" } else { "方向" }),
-            pos(if balance {
-                "期初余额"
-            } else {
-                "月初余额"
-            }),
-            pos("借方发生"),
-            pos("贷方发生"),
-            pos(if balance {
-                "期末余额"
-            } else {
-                "月末余额"
-            }),
-            t.headers.iter().rposition(|h| h == "方向"),
-        ) {
+    let pos = |key: &str| meta.iter().position(|x| x["role"] == key);
+    if balance || monthly {
+        if let (Some(open), Some(dr), Some(cr), Some(end)) =
+            (pos("opening"), pos("dr"), pos("cr"), pos("closing"))
+        {
+            ensure!(
+                [open, dr, cr, end].iter().all(|&j| j > 0),
+                "余额列不能是名称列"
+            );
             let mut parents = Map::<usize, Vec<usize>>::new();
-            if balance && title == "科目余额表" {
+            if title == "科目余额表" || kind == "balance" {
                 let indices = t
                     .names
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| (s.as_str(), i))
+                    .map(|(i, k)| (k.as_str(), i))
                     .collect::<Map<_, _>>();
                 for (k, &i) in &indices {
                     if let Some(p) = k
                         .char_indices()
                         .rev()
+                        .filter(|(j, _)| *j > 0)
                         .find_map(|(j, _)| indices.get(&k[..j]))
                     {
                         parents.entry(*p).or_default().push(i)
@@ -430,32 +535,41 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
             }
             for (i, cells) in t.rows.iter().enumerate() {
                 if let Some(children) = parents.get(&i) {
-                    for j in [dr, cr] {
-                        let ids = children.iter().map(|&n| t.rows[n][j]).collect();
-                        bind(g, cells[j], "sum", ids)
+                    for j in [dr - 1, cr - 1] {
+                        bind(
+                            g,
+                            cells[j],
+                            "sum",
+                            children.iter().map(|&n| t.rows[n][j]).collect(),
+                        )
                     }
                 }
-                let values = [open, dr, cr, end].map(|j| g.0[cells[j]].value);
-                if let [Some(o), Some(d), Some(c), Some(e)] = values {
-                    let signed = if rows[i][dir + 1] == "贷" { -o } else { o };
-                    if (signed + d - c - if rows[i][side + 1] == "贷" { -e } else { e }).abs()
-                        < 0.00005
-                    {
-                        let sign = if rows[i][dir + 1] == "贷" { "-" } else { "" };
-                        let formula = format!("{sign}@0@+@1@-@2@");
-                        for (j, op) in [
-                            (end, format!("ABS({formula})")),
-                            (
-                                side,
-                                format!(r#"IF({formula}=0,"平",IF({formula}>0,"借","贷"))"#),
-                            ),
-                        ] {
-                            let n = &mut g.0[cells[j]];
-                            n.op = op;
-                            n.deps = vec![cells[open], cells[dr], cells[cr]];
-                            n.unsafe_num |= [open, dr, cr]
-                                .iter()
-                                .any(|&j| crate::exporter::long(&rows[i][j + 1]));
+                if let [Some(o), Some(d), Some(c), Some(e)] =
+                    [open, dr, cr, end].map(|j| g.0[cells[j - 1]].value)
+                {
+                    let credit = pos("openDir").is_some_and(|j| rows[i][j] == "贷");
+                    let side = pos("dir").filter(|&x| x > 0);
+                    let closing = if side.is_some_and(|j| rows[i][j] == "贷") {
+                        -e
+                    } else {
+                        e
+                    };
+                    let start = if credit { -o } else { o };
+                    if (start + d - c - closing).abs() < 0.00005 {
+                        let expr = format!("{}@0@+@1@-@2@", if credit { "-" } else { "" });
+                        let deps = [open, dr, cr].map(|j| cells[j - 1]);
+                        let unsafe_num = deps.iter().any(|&id| g.0[id].unsafe_num);
+                        for j in [Some(end), side].into_iter().flatten() {
+                            let n = &mut g.0[cells[j - 1]];
+                            n.op = if j != end {
+                                format!(r#"IF({expr}=0,"平",IF({expr}>0,"借","贷"))"#)
+                            } else if side.is_some() {
+                                format!("ABS({expr})")
+                            } else {
+                                expr.clone()
+                            };
+                            n.deps = deps.to_vec();
+                            n.unsafe_num |= unsafe_num;
                         }
                     }
                 }
@@ -463,8 +577,8 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
         }
     }
     if report {
-        for (j, h) in t.headers.iter().enumerate() {
-            if h.ends_with("增减") || h.contains("变动率") {
+        for j in 0..t.headers.len() {
+            if !meta[j + 1]["formulaRole"].is_null() {
                 continue;
             }
             let mut ids = t
@@ -473,7 +587,12 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
                 .enumerate()
                 .map(|(i, k)| (k.clone(), t.rows[i][j]))
                 .collect::<Map<_, _>>();
-            let info = arr(&a["metadata"]).get(j).unwrap_or(a);
+            let m = &meta[j + 1];
+            let info = if m["catalog"].is_object() {
+                m
+            } else {
+                arr(&a["metadata"]).get(j).unwrap_or(a)
+            };
             if let Some(inputs) = info["inputs"].as_object() {
                 for (k, v) in inputs {
                     ids.entry(k.clone()).or_insert_with(|| g.input(k, strv(v)));
@@ -485,44 +604,46 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
             }
             connect(g, &ids, &r, true)?;
         }
-        if t.headers.last().is_some_and(|h| h.contains("变动率")) {
-            let end = a["current"].as_u64().unwrap_or(1) as usize;
-            for cells in &mut t.rows {
-                let len = cells.len();
-                ensure!(len >= 3 && end >= 1 && end <= len - 2, "比较列错误");
-                let old = if bs {
-                    cells[0]
-                } else if len >= 6 {
-                    cells[3]
-                } else {
-                    0
+    } else if monthly {
+        for (j, m) in meta.iter().enumerate().skip(1) {
+            let role = strv(&m["role"]);
+            if role == "net" || m["formulaRole"] == "net" {
+                let find = |k: &str| {
+                    meta.iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, x)| {
+                            x["period"] == m["period"]
+                                && x["year"] == m["year"]
+                                && x["role"] == k
+                                && x["code"] == m["code"]
+                        })
+                        .map(|(i, _)| i - 1)
                 };
-                let x = cells[end - 1];
-                let old = if !bs && a["comparable"] == false {
-                    0
-                } else {
-                    old
-                };
-                cells[len - 2] = g.op("增减", "sub", &[x, old]);
-                cells[len - 1] = g.op("变动率", "rate", &[x, old])
+                if let (Some(dr), Some(cr)) = (find("dr"), find("cr")) {
+                    for ids in &mut t.rows {
+                        ids[j - 1] = g.op("净发生额", "sub", &[ids[dr], ids[cr]]);
+                    }
+                }
             }
         }
-    } else if monthly {
-        for (i, row) in rows.iter().enumerate() {
-            if headers[1] == "科目编码" {
-                let p = row[0].parse::<i64>()?;
-                let ids = &t.rows[i];
-                let net = g.op("净发生额", "sub", &[ids[5], ids[6]]);
-                t.rows[i][7] = net;
-                for (j, m) in [(11, p - 100), (12, month(serial(p) - 1))] {
-                    let old = index
-                        .get(&(m, row[1].clone(), row[3].clone()))
-                        .map_or(0, |&k| t.rows[k][7]);
-                    t.rows[i][j] = g.op("变动率", "rate", &[net, old])
-                }
-            } else {
-                for ids in t.rows[i].chunks_exact_mut(3) {
-                    ids[2] = g.op("净发生额", "sub", &ids[..2]);
+        if let (Some(period), Some(code), Some(net)) =
+            (pos("period"), pos("code"), pos("net").filter(|&n| n > 0))
+        {
+            let mut index = Map::new();
+            let key =
+                |r: &Vec<String>, p: i64| (p, r[code].clone(), pos("dims").map(|d| r[d].clone()));
+            for (i, r) in rows.iter().enumerate() {
+                index.insert(key(r, r[period].parse()?), t.rows[i][net - 1]);
+            }
+            for (i, r) in rows.iter().enumerate() {
+                let p = r[period].parse::<i64>()?;
+                ensure!((190001..=999912).contains(&p), "月份无效");
+                for (k, base) in [("yoy", p - 100), ("mom", month(serial(p) - 1))] {
+                    if let Some(j) = pos(k).filter(|&j| j > 0) {
+                        let old = *index.get(&key(r, base)).unwrap_or(&0);
+                        t.rows[i][j - 1] = g.op("变动率", "rate", &[t.rows[i][net - 1], old]);
+                    }
                 }
             }
         }
@@ -531,32 +652,79 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
             cells[3] = g.op("推算期末", "sum", &cells[..3]);
             cells[5] = g.op("差额", "sub", &[cells[4], cells[3]])
         }
-    } else if title == "重分类明细" {
-        let mut groups = Map::<String, Vec<Id>>::new();
+    } else if title == "重分类明细" || a["tableKind"] == "reclass" {
+        let status = pos("status").context("重分类缺少状态")?;
+        let mut groups = Map::<String, Vec<usize>>::new();
         for (i, r) in rows.iter().enumerate() {
-            if r[11] == "纳入" {
-                groups
-                    .entry(format!("{} {} {} → {}", r[0], r[1], r[5], r[8]))
-                    .or_default()
-                    .push(t.rows[i][9])
+            if matches!(r[status].as_str(), "纳入" | "已纳入") {
+                let k = ["period", "group", "dir", "target"]
+                    .iter()
+                    .filter_map(|k| pos(k).map(|j| r[j].as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                groups.entry(k).or_default().push(i);
             }
         }
-        for (k, v) in groups {
+        for (k, items) in groups {
             let mut row = vec![0; t.headers.len()];
-            row[9] = g.op("小计", "sum", &v);
+            for j in [pos("amount"), pos("vat")]
+                .into_iter()
+                .flatten()
+                .filter(|&i| i > 0)
+            {
+                let deps = items
+                    .iter()
+                    .map(|&i| t.rows[i][j - 1])
+                    .filter(|&id| g.0[id].value.is_some())
+                    .collect::<Vec<_>>();
+                if !deps.is_empty() {
+                    row[j - 1] = g.op("小计", "sum", &deps);
+                }
+            }
             t.names.push(format!("小计 {k}"));
-            t.rows.push(row)
+            t.rows.push(row);
         }
     }
+    comparisons(g, &mut t, &meta, a)?;
     Ok(t)
 }
+#[cfg(test)]
 pub fn legacy(a: &Value) -> Result<Vec<u8>> {
     snapshot(a, |_| Ok(()))
 }
 pub fn snapshot(a: &Value, progress: impl FnMut(usize) -> Result<()>) -> Result<Vec<u8>> {
     let mut g = Graph::default();
     g.input("缺少基准", "");
-    let sheets = if let Some(list) = a["tables"].as_array() {
+    let sheets = if let Some(cols) = a["columns"]
+        .as_array()
+        .filter(|_| a["income"].is_array() && a["balance"].is_array())
+    {
+        let mut sheets = Vec::new();
+        for (key, title) in [("balance", "资产负债表"), ("income", "利润表")] {
+            let mut headers = vec![String::from("项目")];
+            let mut meta = vec![json!({"role":"item"})];
+            let mut warnings = vec![];
+            for col in cols {
+                let period = strv(&col["coverage"]["label"]);
+                let year = col["year"].as_i64().context("缺少报表年度")?;
+                headers.push(format!("{year}年 · {period} · {}", strv(&col["version"])));
+                meta.push(json!({"role":"amount","year":year,"period":period}));
+                for w in arr(&col["warnings"]) {
+                    warnings.push(format!("{year}年 {}", strv(w)));
+                }
+            }
+            let mut rows = a[key].clone();
+            for row in rows.as_array_mut().unwrap() {
+                for v in row.as_array_mut().context("报表行无效")? {
+                    if v.is_null() {
+                        *v = json!("");
+                    }
+                }
+            }
+            sheets.push(table(&mut g,&json!({"title":title,"rows":rows,"headers":headers,"metadata":cols,"colMeta":meta,"note":format!("单位元 · {}",warnings.join("；"))}))?);
+        }
+        sheets
+    } else if let Some(list) = a["tables"].as_array() {
         list.iter()
             .map(|t| table(&mut g, t))
             .collect::<Result<Vec<_>>>()?

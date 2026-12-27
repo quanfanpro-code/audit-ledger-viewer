@@ -1,0 +1,429 @@
+import { useEffect, useState } from 'react'
+import { call } from '../Import'
+import type { Report } from '../Stage'
+import { readAll, type Info } from '../Workspace'
+import { Chart } from '../components/Charts'
+import { Drawer } from '../components/Drawer'
+import { Money, exportSheet } from '../components/报表归属'
+import { withPeriods } from './财务报表'
+import { percent } from '../format'
+type Account = { code: string; name: string; aux: string }
+type Monthly = { periods: number[]; rows: string[][] }
+type Row = { raw: string[]; values: string[] }
+const key = (a: Account) => a.code + ' ' + a.aux
+const label = (a: Account) => a.name + (a.aux ? ' · ' + a.aux : '')
+const signed = (r: string[], i: number) =>
+  r[i - 1] === '贷' && Number(r[i]) ? '-' + r[i] : r[i]
+const prior = (p: number) => (p % 100 === 1 ? p - 89 : p - 1)
+const rate = (s: string, t?: string) =>
+  s && Number(t)
+    ? percent((+s - Number(t)) / Math.abs(Number(t)))
+    : t && +t === 0
+      ? '上期为零'
+      : '无法计算'
+export const MonthlyView = withPeriods((p) => {
+  const years = p.years,
+    last = p.latest.year
+  const [mode, time] = useState('single'),
+    [year, choose] = useState(last),
+    [month, change] = useState(12),
+    [first, begin] = useState(years[0].year)
+  const [trend, switchView] = useState(false),
+    [line, draw] = useState(false),
+    [wide, pivot] = useState(false),
+    [hidden, hide] = useState(false),
+    [field, setField] = useState(3)
+  const [accounts, set] = useState<Account[]>([]),
+    [items, pick] = useState<Account[]>([]),
+    [show, add] = useState(false),
+    [search, find] = useState(''),
+    [aux, dimension] = useState(false)
+  const [error, warn] = useState(''),
+    [message, msg] = useState(''),
+    [result, load] = useState<{
+      items: Account[]
+      periods: number[]
+      rows: Row[][]
+    }>()
+  const data = result?.items === items ? result : undefined
+  const from = (mode === 'single' ? year : first) * 100 + 1,
+    to = (mode === 'single' ? year : last) * 100 + 12
+  useEffect(() => {
+    let live = true
+    async function list() {
+      const tabId = p.tabId + '-list'
+      const q = await call<Info>('query', {
+        tabId,
+        q: { page: aux ? '辅助余额' : '余额', level: 99, full: true },
+      })
+      const rows = await readAll(tabId, q)
+      const all = rows
+        .map((r) => ({ code: r[0], name: r[1], aux: aux ? r[3] : '' }))
+        .filter((a) => a.code && (!aux || a.aux))
+      if (live) {
+        set(all)
+        if (!items.length && all.length)
+          pick([all.find((a) => a.code === '6001') ?? all[0]])
+      }
+    }
+    list().catch((e) => live && warn(String(e)))
+    return () => {
+      live = false
+    }
+  }, [aux, p.revision])
+  useEffect(() => {
+    if (!items.length) return
+    let live = true
+    load(undefined)
+    warn('')
+    async function run() {
+      const results = await Promise.all(
+        [...new Set(items.map((x) => x.aux))].map((aux) =>
+          call<Monthly>('months', {
+            from,
+            to,
+            mode: mode === 'same_month' ? mode : 'continuous',
+            month,
+            code: items
+              .filter((x) => x.aux === aux)
+              .map((x) => x.code)
+              .join(','),
+            aux,
+          }),
+        ),
+      )
+      const periods = results[0].periods,
+        map = new Map(
+          results.flatMap((x) =>
+            x.rows.map(
+              (r) => [r[0] + ' ' + r[1] + ' ' + r[3], r.map(String)] as const,
+            ),
+          ),
+        )
+      const reports = new Map<number, Report>()
+      if (trend)
+        for (const n of new Set(
+          periods.flatMap((n) => [n, n - 100, prior(n)]),
+        )) {
+          if (!live) return
+          if (n >= p.start && n <= p.end)
+            reports.set(
+              n,
+              await call<Report>('reports', {
+                from: n,
+                to: n,
+                readOnly: true,
+                reclass: p.override,
+              }),
+            )
+        }
+      function net(n: number, a: Account) {
+        const report = reports.get(n)
+        if (!report?.coverage.ok) return ['', '', '']
+        const entries = report.trace.filter((t) => t[1].startsWith(a.code))
+        if (!entries.length) return ['', '', '']
+        const sum = (i: number) =>
+          entries.reduce((s, t) => s + Math.round(+t[i] * 10000), 0) / 10000
+        const value =
+          entries.reduce((s, t) => {
+            const rule = report.accounts[t[1]]
+            return (
+              s + Math.round((+t[4] - +t[5]) * 10000) * rule.side * rule.show
+            )
+          }, 0) / 10000
+        return [String(value), String(sum(5)), String(sum(6))]
+      }
+      const rows = periods.map((n) =>
+        items.map((a) => {
+          const raw = map.get(n + ' ' + key(a)) ?? []
+          if (!trend)
+            return {
+              raw,
+              values: [signed(raw, 5), raw[6], raw[7], signed(raw, 10), raw[8]],
+            }
+          const [v, removed, pending] = net(n, a)
+          return {
+            raw,
+            values: [
+              v,
+              rate(v, net(n - 100, a)[0]),
+              rate(v, net(prior(n), a)[0]),
+              removed,
+              pending,
+            ],
+          }
+        }),
+      )
+      if (live) load({ periods, rows, items })
+    }
+    run().catch((e) => live && warn(String(e)))
+    return () => {
+      live = false
+    }
+  }, [items, trend, from, to, mode, month, p.revision, p.override])
+  const heads = trend
+    ? ['经营发生', '同比', '环比', '排除结转', '待核结转']
+    : ['月初余额', '借方发生', '贷方发生', '月末余额', '净发生额']
+  const fields = items.length === 1 ? [0, 1, 2, 3, 4] : [field]
+  const headers = items.flatMap((a) =>
+    fields.map((i) => label(a) + ' · ' + heads[i]),
+  )
+  const matrix =
+    data?.rows.map((row) =>
+      row.flatMap((r) => fields.map((i) => r.values[i] ?? '')),
+    ) ?? []
+  const periods = data?.periods ?? []
+  const pct = trend && (field === 1 || field === 2)
+  function drill(i: number, j: number) {
+    const n = periods[i],
+      a = items[j]
+    p.drill({ from: n, to: n, code: a.code, aux: a.aux })
+  }
+  function output() {
+    const roles = trend
+      ? ['amount', 'yoy', 'mom', 'amount', 'amount']
+      : ['opening', 'dr', 'cr', 'closing', 'net']
+    const colMeta = wide
+      ? [
+          { role: 'item' },
+          ...periods.map((period) => ({ role: 'amount', period })),
+        ]
+      : [
+          { role: 'period' },
+          ...items.flatMap((a) =>
+            fields.map((i) => ({ role: roles[i], code: a.code, dims: a.aux })),
+          ),
+        ]
+    exportSheet(p.tabId, {
+      title: '月间',
+      tableKind: 'monthly',
+      headers: wide ? ['项目', ...periods.map(String)] : ['年月', ...headers],
+      colMeta,
+      rows: wide
+        ? headers.map((h, j) => [h, ...matrix.map((r) => r[j])])
+        : matrix.map((r, i) => [String(periods[i]), ...r]),
+      note: trend ? '经营趋势 · 排除已确认结转' : '原账月度账 · 借正贷负',
+    })
+      .then(msg)
+      .catch((e) => warn(String(e)))
+  }
+  function cell(i: number, j: number) {
+    const v = matrix[i][j],
+      a = Math.floor(j / fields.length)
+    return (
+      <td
+        key={i + '-' + j}
+        tabIndex={0}
+        data-value={v}
+        title={data?.rows[i][a].raw[11] || (!v ? '缺少可核实数据' : v)}
+        className={'num ' + (v.startsWith('-') ? 'neg' : '')}
+        onDoubleClick={() => drill(i, a)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') drill(i, a)
+        }}
+      >
+        {!v ? '未提供' : v.includes('%') || isNaN(+v) ? v : <Money v={v} />}
+      </td>
+    )
+  }
+  return (
+    <section className={'stage monthly ' + (trend ? 'trend' : '')}>
+      <div className="bar">
+        {['原账月度账', '经营趋势'].map((s, i) => (
+          <button
+            key={s}
+            aria-pressed={trend === !!i}
+            disabled={!!i && items.some((a) => a.aux)}
+            title={i ? '按科目排除已确认结转，辅助对象仅支持原账' : ''}
+            onClick={() => {
+              dimension(false)
+              switchView(!!i)
+              setField(i ? 0 : 3)
+            }}
+          >
+            {s}
+          </button>
+        ))}
+        <select
+          aria-label="时间模式"
+          value={mode}
+          onChange={(e) => time(e.target.value)}
+        >
+          <option value="single">单年 12 个月</option>
+          <option value="continuous">多年连续</option>
+          <option value="same_month">历年同月并排对比</option>
+        </select>
+        <select
+          aria-label="年度"
+          value={mode === 'single' ? year : first}
+          onChange={(e) =>
+            (mode === 'single' ? choose : begin)(+e.target.value)
+          }
+        >
+          {years.map((x) => (
+            <option key={x.year}>{x.year}</option>
+          ))}
+        </select>
+        {mode !== 'single' && '至 ' + last}
+        {mode === 'same_month' && (
+          <select value={month} onChange={(e) => change(+e.target.value)}>
+            {Array.from({ length: 12 }, (_, i) => (
+              <option key={i} value={i + 1}>
+                {i + 1}月
+              </option>
+            ))}
+          </select>
+        )}
+        <select
+          aria-label="图表指标"
+          value={field}
+          onChange={(e) => setField(+e.target.value)}
+        >
+          {heads.map((h, i) => (
+            <option key={i} value={i}>
+              {h}
+            </option>
+          ))}
+        </select>
+        {['柱状图', '折线图'].map((s, i) => (
+          <button
+            key={s}
+            aria-pressed={line === !!i}
+            onClick={() => {
+              draw(!!i)
+              hide(false)
+            }}
+          >
+            {s}
+          </button>
+        ))}
+        <button onClick={() => hide(!hidden)}>
+          {hidden ? '显示图表' : '仅看明细表'}
+        </button>
+        <button onClick={() => pivot(!wide)}>
+          {wide ? '月份纵排' : '横排矩阵'}
+        </button>
+        <button disabled={!data} onClick={output}>
+          导出 XLSX
+        </button>
+      </div>
+      <div className="band">
+        {items.map((a) => (
+          <button
+            key={key(a)}
+            disabled={items.length === 1}
+            onClick={() => pick(items.filter((x) => x !== a))}
+          >
+            {label(a)} ×
+          </button>
+        ))}
+        <button
+          aria-label="添加对比项目"
+          onClick={() => {
+            add(true)
+            find('')
+          }}
+        >
+          ＋ 添加对比项目
+        </button>
+        {trend
+          ? '按科目方向剔除已确认结转，待核单列'
+          : '借正贷负 · 月初 + 借 − 贷 = 月末'}
+        {items.length > 5 ? ' · 图表仅前五项' : ''}
+        {message}
+      </div>
+      {error && <div className="fault">{error}</div>}
+      {show && (
+        <Drawer title="添加对比项目" close={() => add(false)}>
+          <div className="bar">
+            <input
+              placeholder="搜索科目或辅助"
+              value={search}
+              onChange={(e) => find(e.target.value)}
+            />
+            <label>
+              <input
+                type="checkbox"
+                disabled={trend}
+                checked={aux}
+                onChange={() => {
+                  set([])
+                  dimension(!aux)
+                }}
+              />
+              辅助对象
+            </label>
+          </div>
+          {accounts
+            .filter(
+              (a) =>
+                !items.some((x) => key(x) === key(a)) &&
+                (a.code + label(a)).includes(search),
+            )
+            .map((a) => (
+              <div key={key(a)} className="pair">
+                <button
+                  data-code={a.code}
+                  onClick={() => {
+                    pick([...items, a])
+                    add(false)
+                  }}
+                >
+                  {a.code} {label(a)}
+                </button>
+              </div>
+            ))}
+        </Drawer>
+      )}
+      {!data && !error && <p>正在取数…</p>}
+      {data && !hidden && (
+        <Chart
+          labels={periods.map(String)}
+          unit={pct ? '%' : '元'}
+          series={items.slice(0, 5).map((a, j) => ({
+            name: label(a),
+            line,
+            values: data.rows.map((row) => {
+              const v = row[j].values[field]
+              return !v || !Number.isFinite(parseFloat(v))
+                ? null
+                : parseFloat(v.replaceAll(',', '')) / (pct ? 100 : 1)
+            }),
+          }))}
+          open={drill}
+        />
+      )}
+      {data && (
+        <div className="sheet">
+          <table>
+            <thead>
+              <tr>
+                <th>{wide ? '项目' : '年月'}</th>
+                {(wide ? periods : headers).map((h, i) => (
+                  <th key={i} className="num">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {wide
+                ? headers.map((h, j) => (
+                    <tr key={j}>
+                      <td>{h}</td>
+                      {periods.map((_, i) => cell(i, j))}
+                    </tr>
+                  ))
+                : periods.map((n, i) => (
+                    <tr key={n} data-period={n}>
+                      <td className="num">{n}</td>
+                      {headers.map((_, j) => cell(i, j))}
+                    </tr>
+                  ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  )
+})

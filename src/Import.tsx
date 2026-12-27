@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-export const call = <T,>(op: string, a: object = {}) =>
-  invoke<T>('ledger', { op, a })
+export async function call<T>(op: string, a: object = {}) {
+  const value = await invoke<T>('ledger', { op, a })
+  const write = 'save' in a && a.save === true
+  if (
+    ['config', 'tags', 'patchMapping', 'partyImport'].includes(op) ||
+    (op === 'analysisPrefs' && write) ||
+    (op === 'reports' && (write || 'edits' in a))
+  )
+    window.dispatchEvent(new Event('ledger-revision'))
+  return value
+}
 export interface Card {
   year: string
   hidden: number
@@ -24,6 +33,10 @@ export interface Card {
   org: string
   book: string
   sig: string
+}
+// 导入按后台逐科目返回的候选限制，批量编辑只列所有科目均可用的项目。
+export function allowedItems(items: string[], options: string[][]) {
+  return items.filter((k) => options.every((list) => list.includes(k)))
 }
 export type MappingChoice = {
   year: number
@@ -479,14 +492,15 @@ export function ImportPanel({
                                     {!item && (
                                       <option value="">请选择报表项目</option>
                                     )}
-                                    {(options.length ? options : items).map(
-                                      (k) => (
-                                        <option key={k} value={k}>
-                                          {k}
-                                          {k === item ? '（默认）' : ''}
-                                        </option>
-                                      ),
-                                    )}
+                                    {allowedItems(
+                                      items,
+                                      options.length ? [options] : [],
+                                    ).map((k) => (
+                                      <option key={k} value={k}>
+                                        {k}
+                                        {k === item ? '（默认）' : ''}
+                                      </option>
+                                    ))}
                                   </select>
                                 </td>
                                 <td>{reason}</td>
@@ -820,7 +834,7 @@ export function Templates({
   return (
     <div className="dialog templates">
       <div className="tools">
-        <strong>导入结构映射</strong>
+        <strong>原表导入模板</strong>
         <button
           disabled={!picked.length}
           className="primary"
@@ -844,6 +858,7 @@ export function Templates({
               className={s === sig ? 'active' : ''}
               onClick={() => {
                 const [k, fields] = JSON.parse(m)
+
                 choose(s)
                 change(fields)
                 type(k)
@@ -860,12 +875,19 @@ export function Templates({
               {Object.entries(map).map(([k, v]) => (
                 <label key={k} className={v ? 'mapped' : ''}>
                   <b title={k}>{k}</b>
-                  <input
-                    placeholder="未映射"
+                  <select
                     aria-label={k + ' 对应列'}
                     value={v}
                     onChange={(e) => change({ ...map, [k]: e.target.value })}
-                  />
+                  >
+                    {[...new Set(['', ...fields, ...Object.values(map)])].map(
+                      (x) => (
+                        <option value={x} key={x}>
+                          {x || '未映射'}
+                        </option>
+                      ),
+                    )}
+                  </select>
                 </label>
               ))}
             </div>

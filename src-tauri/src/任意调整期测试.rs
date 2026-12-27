@@ -144,7 +144,7 @@ fn 任意调整期_旧版账套迁移保留整数凭证键() {
        INSERT INTO flows SELECT * FROM monthly;").unwrap();
     drop(old);
     let mut c = db::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 4);
+    assert_eq!(scalar(&c, "SELECT version FROM schema_version"), 5);
     save(&mut c, vec![voucher("AA", 5)]);
     drop(c);
     let c = db::open(&file).unwrap();

@@ -4,7 +4,6 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import {
   copySelection,
   empty,
-  money,
   type Query,
   type Result,
   type Rect,
@@ -15,7 +14,7 @@ import { Balance, Trend, Dupont } from './Analysis'
 import './style.css'
 import { Workspace } from './Workspace'
 import { Brand } from './Brand'
-import { useSettings } from './偏好'
+import { Display, useSettings, useDisplay, amountText } from './偏好'
 
 const tabs = ['序时账', '科目余额表', '趋势及异常波动分析', '杜邦分析']
 const groups = [
@@ -124,6 +123,9 @@ function App({
   const [back, save] = useState<{ q: Query; tab: number }>()
   const [epoch, period, summary] = result ?? []
   const q = query
+  const prefs = useDisplay()
+  const shown = (n?: number | null) =>
+    n == null ? '—' : amountText(n / 100, prefs)
   const journal = tab === 0
   const totals = journal ? summary : period
   const stat = journal ? stats : undefined
@@ -200,7 +202,7 @@ function App({
     change({ ...empty, prefix, ...(month ? { from: month, to: month } : {}) })
     go(0)
   }
-  async function copy(file = false) {
+  async function copy(file = false, headers = false) {
     if (!epoch || !rects.length || job.current) return
     const controller = new AbortController()
     job.current = controller
@@ -224,7 +226,7 @@ function App({
           done ? '已导出 TSV，导入 Excel 请将编码列设为文本' : '已取消导出',
         )
       } else {
-        await copySelection(epoch, rects, controller.signal, status)
+        await copySelection(epoch, rects, controller.signal, status, headers)
       }
     } catch (e) {
       status(
@@ -243,7 +245,7 @@ function App({
     change({ ...empty, ...patch })
   }
   return (
-    <div className="shell">
+    <div className="shell demo">
       <Sidebar tab={tab} go={go} exit={exit} />
       <main>
         <header>
@@ -323,18 +325,18 @@ function App({
             关闭账套
           </button>
           {themeButton}
+          <div className="tabs">
+            {tabs.map((name, i) => (
+              <button
+                key={i}
+                className={i === tab ? 'active' : ''}
+                onClick={() => go(i)}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
         </header>
-        <div className="tabs">
-          {tabs.map((name, i) => (
-            <button
-              key={i}
-              className={i === tab ? 'active' : ''}
-              onClick={() => go(i)}
-            >
-              {name}
-            </button>
-          ))}
-        </div>
         <div className="panel">
           {!q.size ? (
             <div className="closed">
@@ -441,7 +443,7 @@ function App({
                     setRects={select}
                     sort={q.sort}
                     onSort={(sort) => change({ sort })}
-                    copy={copy}
+                    copy={(headers) => copy(false, headers)}
                     error={status}
                     zoom={zoom}
                   />
@@ -470,11 +472,13 @@ function App({
             </>
           )}
         </div>
-        <footer>
+        <footer className="demo-footer">
           <div>
-            <b>{(totals?.count ?? 0).toLocaleString()} 行</b>
-            <span>借方合计　{money(totals?.debit)}</span>
-            <span>贷方合计　{money(totals?.credit)}</span>
+            <b>
+              {(totals?.count ?? 0).toLocaleString()} 行 · {prefs.金额单位}
+            </b>
+            <span>借方合计　{shown(totals?.debit)}</span>
+            <span>贷方合计　{shown(totals?.credit)}</span>
             <span className="spacer" />
             {busy && <progress />}
             <span role="status" title={task}>
@@ -487,12 +491,12 @@ function App({
             )}
           </div>
           <div>
-            <span>求和　{money(stat?.sum)}</span>
-            <span>平均　{money(stat?.avg)}</span>
+            <span>求和　{shown(stat?.sum)}</span>
+            <span>平均　{shown(stat?.avg)}</span>
             <span>计数　{stat?.count.toLocaleString() ?? '—'}</span>
             <span>数值计数　{stat?.numbers.toLocaleString() ?? '—'}</span>
-            <span>最大值　{money(stat?.max)}</span>
-            <span>最小值　{money(stat?.min)}</span>
+            <span>最大值　{shown(stat?.max)}</span>
+            <span>最小值　{shown(stat?.min)}</span>
           </div>
         </footer>
       </main>
@@ -503,13 +507,15 @@ function Root() {
   const [demo, setDemo] = useState(false)
   const display = useSettings()
   return demo ? (
-    <App
-      themeButton={display.themeButton}
-      exit={() => {
-        void invoke('close_book')
-        setDemo(false)
-      }}
-    />
+    <Display.Provider value={display.prefs}>
+      <App
+        themeButton={display.themeButton}
+        exit={() => {
+          void invoke('close_book')
+          setDemo(false)
+        }}
+      />
+    </Display.Provider>
   ) : (
     <Workspace display={display} demo={() => setDemo(true)} />
   )

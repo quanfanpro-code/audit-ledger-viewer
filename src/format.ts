@@ -1,0 +1,111 @@
+type Options = Partial<
+  Record<'金额单位' | '小数位' | '负数' | '零值' | '负数红字', string>
+>
+const unitShifts: Record<string, number> = { 元: 0, 万元: 4, 百万元: 6, 亿元: 8 }
+export const units = Object.keys(unitShifts)
+type Value = string | number | null | undefined
+
+// 原账字符串直接按十进制移位，避免大额四位小数先转为浮点数丢精度。
+function decimal(raw: string | number, places: number, shift = 0) {
+  const value = String(raw).replaceAll(',', '').trim()
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(value)
+  if (
+    !match ||
+    !(match[2] || match[3]) ||
+    Math.abs(Number(match[4] || 0)) > 308
+  )
+    return
+  const digits = match[2] + (match[3] || '')
+  const end = match[2].length + places + Number(match[4] || 0) - shift
+  const tail = digits.slice(Math.max(0, end))
+  const rounded =
+    BigInt(digits.slice(0, Math.max(0, end)).padEnd(end, '0') || 0) +
+    (end >= 0 && tail[0] >= '5' ? 1n : 0n)
+  const s = String(rounded).padStart(places + 1, '0')
+  const zero = !/[1-9]/.test(digits)
+  return {
+    zero,
+    roundedToZero: !zero && rounded === 0n,
+    negative: match[1] === '-' && !zero,
+    whole: s.slice(0, s.length - places),
+    fraction: s.slice(s.length - places),
+    tail: /[1-9]/.test(tail),
+  }
+}
+export function amount(raw: Value, p: Options = {}, normalCredit = false) {
+  if (raw == null) return { text: '未提供', title: '未提供', red: false }
+  if (raw === '') return { text: '', title: '无发生', red: false }
+  const automatic = p.小数位 === '自动'
+  const v = decimal(
+    raw,
+    automatic ? 4 : Number(p.小数位 ?? 2),
+    unitShifts[p.金额单位 ?? '元'] ?? 0,
+  )
+  if (!v)
+    return {
+      text: typeof raw === 'string' ? raw : '',
+      title: '无法计算',
+      red: false,
+    }
+  const title =
+    String(raw) + ' 元' + (v.roundedToZero ? '（非零小额，按当前单位舍入）' : '')
+  if (v.zero && p.零值 !== '数字')
+    return { text: p.零值 === '空白' ? '' : '—', title, red: false }
+  const frac = automatic
+    ? v.fraction.replace(/0+$/, '').padEnd(2, '0')
+    : v.fraction
+  const number =
+    v.whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (frac ? '.' + frac : '')
+  return {
+    text: !v.negative
+      ? number
+      : p.负数 === '括号'
+        ? '(' + number + ')'
+        : '-' + number,
+    title,
+    red: v.negative && !normalCredit && p.负数红字 !== '关闭',
+  }
+}
+const ratio = new Intl.NumberFormat('zh-CN', {
+  style: 'percent',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+})
+export const percent = (n: number) =>
+  Number.isFinite(n) ? ratio.format(n) : ''
+export const points = (n: number) =>
+  Number.isFinite(n)
+    ? (n > 0 ? '+' : '') + percent(n).replace('%', ' 个百分点')
+    : ''
+export function uppercase(raw: number | string) {
+  const value = decimal(raw, 2)
+  if (!value || value.whole.length > 16)
+    throw RangeError('人民币金额无效或超出范围')
+  const { whole, fraction, negative, tail } = value
+  const digits = '零壹贰叁肆伍陆柒捌玖'
+  let text = '',
+    zero = false
+  for (let i = 0; i < whole.length; i++) {
+    const n = +whole[i],
+      power = whole.length - i - 1
+    if (n) {
+      text += (zero ? '零' : '') + digits[n] + ['', '拾', '佰', '仟'][power % 4]
+      zero = false
+    } else zero = !!text
+    if (power && power % 4 === 0 && +whole.slice(Math.max(0, i - 3), i + 1))
+      text += ['', '万', '亿', '万亿'][power / 4]
+  }
+  const [j, f] = fraction.split('').map(Number)
+  const note = [negative ? '红字' : '', tail ? '分以下尾差，四舍五入至分' : '']
+    .filter(Boolean)
+    .join('，')
+  return (
+    (negative && (text || j || f) ? '负' : '') +
+    (text || '零') +
+    '元' +
+    (j || f
+      ? (j ? digits[j] + '角' : '零') + (f ? digits[f] + '分' : '')
+      : '整') +
+    (note ? '（' + note + '）' : '')
+  )
+}

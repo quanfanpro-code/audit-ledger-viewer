@@ -15,6 +15,9 @@ mod phase_tests;
 mod reclass;
 mod reports;
 mod workspace;
+#[cfg(test)]
+#[path = "界面契约测试.rs"]
+mod 界面契约测试;
 use tauri::{Manager, WebviewWindowBuilder};
 
 fn main() {

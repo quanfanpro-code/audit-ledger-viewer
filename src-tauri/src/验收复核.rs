@@ -243,7 +243,7 @@ fn 复核_拒绝未来版本时文件保持原样() {
         .unwrap()
         .execute_batch(
             "CREATE TABLE schema_version(id INTEGER PRIMARY KEY,version INTEGER);
-         INSERT INTO schema_version VALUES(1,5);",
+         INSERT INTO schema_version VALUES(1,6);",
         )
         .unwrap();
     let original = fs::read(&p).unwrap();
