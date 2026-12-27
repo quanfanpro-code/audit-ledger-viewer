@@ -86,7 +86,7 @@ export function Sidebar({
         ) : null}
         {!small && title}
         {expanded !== undefined && !small && <b>{expanded ? '−' : '＋'}</b>}
-        {count > 0 && <i>{count}</i>}
+        {count > 0 && <i>{count.toLocaleString('zh-CN')}</i>}
       </button>
     )
   }

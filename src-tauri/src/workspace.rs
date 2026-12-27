@@ -173,6 +173,8 @@ impl Session {
         let changed = matches!(
             op,
             "restorePending"
+                | "auditAck"
+                | "auditUnack"
                 | "commit"
                 | "config"
                 | "tags"
@@ -307,6 +309,14 @@ impl Session {
             "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
+            "auditAck" | "auditUnack" => {
+                ensure!(
+                    a.get("revision").is_none() || a["revision"] == self.revision,
+                    "账套已更新，请刷新体检后重新展开"
+                );
+                let pending = audit::acknowledge(c, &a, op == "auditUnack")?;
+                Ok(json!({"revision":self.revision + 1,"pending":pending}))
+            }
             "auditOverview" | "auditMembers" | "auditPage" => audit_read(c, op, &a, self.revision),
             "tags" => {
                 let tx = c.transaction()?;

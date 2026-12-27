@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Props } from '../Stage'
+import {
+  auditAmount,
+  checkText,
+  countText,
+  periodText,
+  voucherText,
+} from '../format'
 import { call } from '../Import'
 import { exportSheet } from '../components/报表归属'
 type Source = {
@@ -9,7 +16,15 @@ type Source = {
   line?: number
   src?: number
 }
-type Evidence = string[] & {
+type Evidence = string[] & Issue
+type Issue = {
+  groupKey: string
+  fingerprint: string
+  acked: boolean
+  ackNote: string
+  ackAt: string
+  ackStatus: string
+  change?: string
   bookAmount?: string
   refAmount?: string
   bookDr?: string
@@ -44,7 +59,9 @@ function sources(first?: Source, all?: Source[]) {
         [
           x.file,
           x.sheet,
-          x.src === first?.src && first?.line ? '第 ' + first.line + ' 行' : '',
+          x.src === first?.src && first?.line
+            ? '第 ' + countText(first.line) + ' 行'
+            : '',
         ]
           .filter(Boolean)
           .join(' '),
@@ -52,19 +69,12 @@ function sources(first?: Source, all?: Source[]) {
       .join('、') || '未提供'
   )
 }
-const states = [
-  '全部',
-  '有差异',
-  '待核实',
-  '未执行',
-  '不适用',
-  '已相符',
-  '说明',
-]
+const states = ['有差异', '待核实', '未执行', '不适用', '已相符', '说明']
 type Group = {
   item: string
   status: string
   pending: number
+  acked: number
   count: number
   rowCount: number
 }
@@ -73,121 +83,218 @@ type Overview = {
   groups: Group[]
   coverage: string[][]
   pending: number
+  acked: number
 }
 const amounts =
   '余额表借方 余额表贷方 序时账借方 序时账贷方 借方差额 贷方差额'.split(' ')
+const guidance: Record<string, string> = {
+  疑似重复: '同一凭证有相同分录。查原凭证，确认是多笔同额业务还是重复记账。',
+  跨年衔接: '对比上年期末和本年期初，先查年末调整和年初重分类。',
+  辅助跨年衔接: '逐户核对上年期末与本年期初，关注客商更名、换码或调账。',
+  账表发生核对: '按同一科目分别核对借方和贷方，检查漏导月份或调整期。',
+  辅助余额核对: '将各辅助对象的余额相加，与同一科目的总账余额核对。',
+  科目余额变动: '用期初加借方、减贷方，与原表期末逐项核对。',
+  凭证借贷: '打开凭证检查借贷金额，核实是否漏了分录。',
+  序时账全表: '全表借贷合计不一致，请查借贷不平的凭证和缺失金额。',
+  调整期覆盖: '核实余额表是否已包含年末调整，避免重复计算。',
+  辅助待核: '辅助信息未能拆开，请对照原表确认对象和类别。',
+  辅助关联: '辅助明细未能唯一对应主账，请核对凭证、科目和金额。',
+  辅助冲突: '主账和辅助明细的对象不同，请对照原凭证核实。',
+  辅助分配: '分配给各对象的金额与主账不一致，请逐笔核对。',
+  挂起: '原有勾选无法自动对应，可在已勾选清单中重新关联。',
+}
 function OverviewTable({
   data,
   open,
   estimate,
 }: {
   data: Overview
-  open: (item: string) => void
+  open: (item: string, filter: string) => void
   estimate: boolean
 }) {
-  const groups = new Map<string, Group[]>()
-  for (const g of data.groups)
-    groups.set(g.item, [...(groups.get(g.item) ?? []), g])
   const years = [...new Set(data.coverage.map((r) => r[0]))]
-  const types = ['序时账', '月表', '累计表', '辅助明细', '辅助余额', '调整期']
+  const supplement = (g: Group) =>
+    ['未执行', '不适用', '说明'].includes(g.status)
+  const groups = [...new Set(data.groups.map((g) => g.item))].map((item) => {
+    const rows = data.groups.filter((g) => g.item === item && !supplement(g))
+    const sum = (key: 'count' | 'rowCount' | 'pending' | 'acked') =>
+      rows.reduce((n, r) => n + r[key], 0)
+    const diff = rows.find((g) => g.status === '有差异')?.pending ?? 0
+    const pending = sum('pending'),
+      acked = sum('acked')
+    const passed =
+      rows.length > 0 &&
+      rows.every((g) => g.status === '已相符' || g.count === g.acked)
+    return {
+      item,
+      pending,
+      diff,
+      acked,
+      passed,
+      count: sum('count'),
+      lines: sum('rowCount'),
+    }
+  })
+  const need = groups.filter((g) => g.pending)
+  const done = groups.filter((g) => !g.pending && g.passed)
+  const other = data.groups.filter(supplement)
+  const core = [
+    '序时账全表',
+    '逐凭证平衡',
+    '余额表期初平衡',
+    '余额表发生平衡',
+    '余额表期末平衡',
+    '账表发生核对',
+  ]
+  const balanced =
+    core.every((item) => done.some((g) => g.item === item && !g.acked)) &&
+    !groups.some((g) => g.item === '凭证借贷') &&
+    !other.some((g) => core.includes(g.item) && g.status === '未执行')
+  const link = (item: string, filter = '') => (
+    <button className="audit-link" onClick={() => open(item, filter)}>
+      {item}
+    </button>
+  )
   return (
-    <section className="stage">
-      <div className="bar">
-        <strong>体检总览</strong>待处理 {data.pending} 项（有差异、待核实）
+    <section className="stage audit-home">
+      <div className="audit-result">
+        <strong>体检总览</strong>
+        {balanced && <b className="ok">核心借贷与账表全部平衡</b>}
+        <b className={data.pending ? 'bad' : 'ok'}>
+          {data.pending
+            ? '还有 ' + countText(data.pending) + ' 项待核实'
+            : data.acked
+              ? '全部待处理事项已核实清零'
+              : '当前没有待核实事项'}
+        </b>
+        <span>已核实 {countText(data.acked)} 项</span>
       </div>
-      <div className="sheet">
-        <table aria-label="资料覆盖">
-          <thead>
-            <tr>
-              <th>年度</th>
-              {types.map((k) => (
-                <th key={k}>{k}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {years.map((y) => {
-              const rows = data.coverage.filter((r) => r[0] === y)
-              const only =
-                rows.some((r) => r[1] === '序时账') &&
-                !rows.some((r) => ['月表', '累计表'].includes(r[1]))
-              return (
-                <tr key={y}>
-                  <td>{y}</td>
-                  {types.map((k) => {
-                    const labels = rows
-                      .filter((r) => r[1] === k)
-                      .map((r) =>
-                        k === '累计表'
-                          ? r[3] +
-                            '–' +
-                            r[2] +
-                            (r[3] === y + '01' && r[2] === y + '12'
-                              ? ' 年度累计'
-                              : '')
-                          : k === '调整期'
-                            ? r[2]
-                            : r[2].replace(y, '').replace(/^-/, ''),
-                      )
-                    return (
-                      <td key={k} style={{ whiteSpace: 'normal' }}>
-                        {only && k === '月表'
-                          ? '纯序时账，账表核对未执行，' +
-                            (estimate
-                              ? '按期初为零推算余额，未与原余额表核对'
-                              : '未启用余额推算')
-                          : [...new Set(labels)].join('、') || '—'}
-                      </td>
+      <div className="coverage" aria-label="资料覆盖">
+        {years.map((y) => {
+          const rows = data.coverage.filter((r) => r[0] === y)
+          const only =
+            rows.some((r) => r[1] === '序时账') &&
+            !rows.some((r) => ['月表', '累计表'].includes(r[1]))
+          return (
+            <div key={y}>
+              <b>{y} 年</b>
+              {'　'}
+              {[...new Set(rows.map((r) => r[1]))]
+                .map((type) => {
+                  const labels = rows
+                    .filter((r) => r[1] === type)
+                    .map((r) =>
+                      type === '累计表'
+                        ? r[3] === y + '01' && r[2] === y + '12'
+                          ? '年度累计'
+                          : r[3] + '–' + r[2]
+                        : r[2].replace(y, '').replace(/^-/, ''),
                     )
-                  })}
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-        <div className="band">
-          点击检查项目查看明细。累计表按实际覆盖区间核对，缺少月表的月份不作月表核对。
-        </div>
+                  return (
+                    type +
+                    ' ' +
+                    [...new Set(labels)].join('、') +
+                    (['调整期', '累计表'].includes(type) ? '' : ' 月')
+                  )
+                })
+                .join('　·　')}
+              {only &&
+                '　纯序时账，账表核对未执行，' +
+                  (estimate
+                    ? '按期初为零推算余额，未与原余额表核对'
+                    : '未启用余额推算')}
+            </div>
+          )
+        })}
+      </div>
+      <h3 className="audit-warn">需要你核实</h3>
+      {need.length ? (
         <table aria-label="检查结论">
           <thead>
             <tr>
-              {['检查项目', '结论', '待处理事项数', '事项数', '涉及行数'].map(
-                (k) => (
-                  <th key={k}>{k}</th>
-                ),
-              )}
+              <th>检查项目</th>
+              <th className="num">有差额</th>
+              <th className="num">待确认</th>
+              <th>怎么核实</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            {[...groups].map(([item, gs]) => (
-              <tr key={item} onClick={() => open(item)}>
-                <td>
-                  <button>{item}</button>
+            {need.map(({ item, diff, pending }) => (
+              <tr key={item}>
+                <td>{link(item, '待处理')}</td>
+                <td className="num bad">{diff ? countText(diff) : '—'}</td>
+                <td className="num audit-warn">
+                  {pending > diff ? countText(pending - diff) : '—'}
                 </td>
-                <td>{gs.map((g) => g.status + ' ' + g.count).join(' · ')}</td>
-                {(['pending', 'count', 'rowCount'] as const).map((key) => (
-                  <td className="num" key={key}>
-                    {gs.reduce((n, g) => n + g[key], 0)}
-                  </td>
-                ))}
+                <td>
+                  {guidance[item] ??
+                    (item.startsWith('余额表')
+                      ? '核对末级科目的借贷合计，检查科目是否完整。'
+                      : '对照核对依据与原表，检查期间、科目和金额。')}
+                </td>
+                <td>
+                  <button
+                    className="primary"
+                    onClick={() => open(item, '待处理')}
+                  >
+                    去核实
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
+      ) : (
+        <div className="audit-clear ok">当前待核实事项已清零。</div>
+      )}
+      <h3 className="ok">已全部通过</h3>
+      <div className="audit-passed">
+        {done.map(({ item, count, lines, acked }) => (
+          <div key={item}>
+            {link(item, acked ? '已核实' : '已相符')}
+            <span className="num">
+              {countText(count)} 项 · {countText(lines)} 行
+            </span>
+            <b className="ok">{acked ? '已全部核实' : '全部通过'}</b>
+          </div>
+        ))}
+        {!done.length && <span>暂无全部通过的检查项目</span>}
       </div>
+      <details className="audit-extra">
+        <summary>核对口径与补充说明</summary>
+        <div>
+          累计表按实际覆盖区间核对，缺少月表的月份不作月表核对。标为已核实只消除提醒，原核对结果保留。
+        </div>
+        {other.map((g) => (
+          <div key={g.item + g.status}>
+            {link(g.item, g.status)}　{g.status} {countText(g.count)} 项　涉及{' '}
+            {countText(g.rowCount)} 行
+          </div>
+        ))}
+      </details>
     </section>
   )
 }
 const pageSize = 100
 type IssuePage = {
   revision: number
-  rows: { cells: string[]; [key: string]: unknown }[]
+  rows: (Issue & { cells: string[] })[]
   hasMore: boolean
 }
 type MemberPage = {
   revision: number
   issueId: number
-  members: [number, number | null, number | null, string][]
+  members: [
+    number,
+    number | null,
+    number | null,
+    string,
+    string | null,
+    string | null,
+    string | null,
+    string | null,
+  ][]
   nextAfterId: number
   hasMore: boolean
 }
@@ -239,7 +346,7 @@ function Members({
         >
           上页分录
         </button>
-        第 {pages.length} 页
+        第 {countText(pages.length)} 页
         <button
           disabled={!data.hasMore}
           onClick={() => move([...pages, data.nextAfterId])}
@@ -248,12 +355,15 @@ function Members({
         </button>
       </div>
       <div style={{ overflow: 'auto', maxHeight: '32vh' }}>
-        {data.members.map(([id, src, line, raw]) => (
+        {data.members.map(([id, src, line, raw, voucher, memo, dr, cr]) => (
           <div key={id}>
-            {raw} · 分录 {id}{' '}
+            {voucher ? voucherText(voucher) : periodText(raw)} · 分录{' '}
+            {countText(id)}　{memo}　
+            {dr != null && '借 ' + auditAmount(dr) + '　'}
+            {cr != null && '贷 ' + auditAmount(cr) + '　'}
             {src != null && line != null && (
               <button onClick={() => source(String(src), String(line))}>
-                来源 {src} 第 {line} 行
+                来源 {src} 第 {countText(line)} 行
               </button>
             )}
           </div>
@@ -267,7 +377,11 @@ export function Checks(p: Props) {
   const [item, open] = useState('')
   const [rows, set] = useState<Evidence[]>([]),
     [selected, show] = useState<Evidence>(),
-    [filter, choose] = useState(0),
+    [filter, choose] = useState(''),
+    [checked, mark] = useState<string[]>([]),
+    [confirming, confirm] = useState<Evidence[]>([]),
+    [note, edit] = useState(''),
+    [saving, save] = useState(false),
     [msg, say] = useState(''),
     [query, find] = useState(''),
     [offset, skip] = useState(0)
@@ -290,6 +404,7 @@ export function Checks(p: Props) {
     version.current = p.revision
     summary(undefined)
     show(undefined)
+    confirm([])
     skip(0)
     if (p.visible)
       call<Overview>('auditOverview')
@@ -306,41 +421,159 @@ export function Checks(p: Props) {
     }
   }, [p.visible, p.revision, again])
   useEffect(() => {
-    if (selected) dialog.current?.showModal()
-  }, [selected])
+    if (selected || confirming.length) dialog.current?.showModal()
+  }, [selected, confirming])
   const flow = item === '账表发生核对'
-  const cross = item === '辅助跨年衔接'
-  const headers = [
-    '核对项目',
-    '期间',
-    '科目编码',
-    ...(flow ? amounts : ['账簿金额', '对照金额', '差额']),
-    '状态',
-    '结果与依据',
-    ...(cross ? ['上年辅助对象', '本年辅助对象'] : []),
-    '涉及行数',
-    '编号',
-    '来源',
-  ]
-  const numeric = (j: number) => j >= 3 && j < (flow ? 9 : 6)
-  const cols = (r: Evidence) => [
-    r[1],
-    r.from && r.to && r.from !== r.to ? r.from + '–' + r.to : r[0],
-    r[3],
-    ...(flow
-      ? r.slice(9, 15)
-      : [r.bookAmount ?? '', r.refAmount ?? '', r.delta ?? '']),
-    r.status ?? '',
-    r[2],
-    ...(cross ? [r.prior ?? '', r.current ?? ''] : []),
-    String(r.rowCount ?? ''),
-    String(r.issueId ?? ''),
-    r.bookSource
-      ? sources(r.bookSource, r.bookSources) +
-        ' / ' +
-        sources(r.refSource, r.refSources)
-      : r.slice(7, 9).join(' '),
-  ]
+  const aux = item === '辅助跨年衔接'
+  const cross = aux || item === '跨年衔接'
+  const duplicate = item === '疑似重复'
+  const undo = filter === '已核实'
+  const pair =
+    item === '科目余额变动'
+      ? ['推算期末', '原表期末']
+      : item === '辅助余额核对'
+        ? ['科目余额', '辅助余额']
+        : item === '辅助分配'
+          ? ['主账借方', '辅助借方', '主账贷方', '辅助贷方']
+          : /平衡|序时账全表|凭证借贷/.test(item) && item !== '逐凭证平衡'
+            ? ['借方', '贷方']
+            : []
+  const headers = flow
+    ? ['期间', '科目', ...amounts, '状态']
+    : cross
+      ? [
+          '科目',
+          ...(aux ? ['上年对象', '本年对象'] : []),
+          '上年年末',
+          '本年年初',
+          '差额',
+          '说明',
+        ]
+      : duplicate
+        ? ['期间', '凭证号', '科目', '重复行数', '说明']
+        : [
+            '期间',
+            ...(item === '凭证借贷' ? ['凭证号'] : []),
+            '科目',
+            ...pair,
+            '涉及行数',
+            '状态',
+            '说明',
+          ]
+  const numeric = (h: string) =>
+    [
+      ...amounts,
+      ...pair,
+      '上年年末',
+      '本年年初',
+      '差额',
+      '重复行数',
+      '涉及行数',
+    ].includes(h)
+  const displayCell = (s: string, h: string) =>
+    numeric(h) && s ? (h.endsWith('行数') ? countText(+s) : auditAmount(s)) : s
+  const cols = (r: Evidence) => {
+    const period =
+      r.from && r.to && r.from !== r.to ? r.from + '–' + r.to : r[0]
+    if (flow) return [period, r[3], ...r.slice(9, 15), r.status ?? '']
+    if (cross)
+      return [
+        aux ? r[3] : [r[3], r.current || r.prior].filter(Boolean).join(' '),
+        ...(aux ? [r.prior ?? '', r.current ?? ''] : []),
+        r.bookAmount ?? '',
+        r.refAmount ?? '',
+        r.delta ?? '',
+        period + ' · ' + (r.change || checkText(r[2])),
+      ]
+    if (duplicate)
+      return [
+        r[0],
+        voucherText(r[4]),
+        r[3],
+        String(r.memberCount ?? r.rowCount),
+        '已保留全部原分录',
+      ]
+    return [
+      period,
+      ...(item === '凭证借贷' ? [voucherText(r[4])] : []),
+      r[3],
+      ...[r.bookAmount, r.refAmount, r.bookCr, r.refCr]
+        .slice(0, pair.length)
+        .map((v) => v ?? ''),
+      String(r.rowCount ?? 0),
+      r.status ?? '',
+      checkText(r[2]),
+    ]
+  }
+  function drill(r: Evidence, prior = false) {
+    show(undefined)
+    const code = r[3]
+    if (cross) {
+      const month = prior ? r.from : r.to
+      const object = aux ? (prior ? r.prior : r.current) : undefined
+      p.drill({
+        code,
+        aux: object,
+        exactAux: !!object,
+        from: month,
+        to: month,
+        adjustments: prior ? r.adjustments : undefined,
+      })
+    } else {
+      const interval =
+        r.from !== r.to ||
+        (flow && r.to && r.rawPeriod === String(r.to) && r.to % 100 <= 12)
+      p.drill({
+        voucher: r[4],
+        code,
+        ...(interval
+          ? { from: r.from, to: r.to, adjustments: r.adjustments }
+          : { from: 0, to: 0, rawPeriod: r.rawPeriod }),
+      })
+    }
+  }
+  function startReview(items: Evidence[]) {
+    edit('')
+    confirm(items)
+  }
+  async function submit(items: Evidence[], revoke = false) {
+    if (saving || !items.length) return
+    save(true)
+    try {
+      const args = revoke
+        ? { groupKeys: items.map((r) => r.groupKey) }
+        : {
+            items: items.map(({ groupKey, fingerprint }) => ({
+              groupKey,
+              fingerprint,
+            })),
+            note,
+          }
+      const detail = await call<{ revision: number; pending: number }>(
+        revoke ? 'auditUnack' : 'auditAck',
+        { revision: p.revision, ...args },
+      )
+      version.current = detail.revision
+      confirm([])
+      say(revoke ? '已撤销核实' : '核实记录已保存')
+      window.dispatchEvent(new CustomEvent('ledger-revision', { detail }))
+    } catch (e) {
+      confirm([])
+      if (String(e).includes('账套已更新')) refresh()
+      else say(String(e))
+    } finally {
+      save(false)
+    }
+  }
+  const tags = duplicate
+    ? ['正常多笔同额业务', '经核对非重复', '已核对原账无误']
+    : cross
+      ? [
+          '年初重分类已确认',
+          '跨年调账已确认',
+          aux ? '客商更名实为同一户' : '已核对原账无误',
+        ]
+      : ['已核对原账无误', '已核对原始单据']
   async function read(start: number, all: boolean, live: () => boolean) {
     const revision = overview!.revision
     const result: Evidence[] = []
@@ -349,14 +582,20 @@ export function Checks(p: Props) {
       const page = await call<IssuePage>('auditPage', {
         revision,
         auditItem: item,
-        auditStatus: filter ? states[filter] : '',
+        auditStatus: filter,
         offset: at,
         limit: all ? 500 : pageSize,
       })
       if (!live() || page.revision !== revision) throw Error(expired)
       for (const { cells, ...meta } of page.rows) {
-        const r = Object.assign(cells, meta) as Evidence
-        if (!query || cols(r).join(' ').includes(query)) result.push(r)
+        const r = Object.assign(cells, meta)
+        if (
+          !query ||
+          [...cols(r), r[2], r.ackNote, r.ackAt, r[7], r[8]]
+            .join(' ')
+            .includes(query)
+        )
+          result.push(r)
       }
       if (!all || !page.hasMore || !page.rows.length)
         return { result, hasMore: page.hasMore }
@@ -368,6 +607,7 @@ export function Checks(p: Props) {
     let live = true
     set([])
     next(false)
+    mark([])
     show(undefined)
     if (!item || !p.visible || !overview || overview.revision !== p.revision)
       return
@@ -402,39 +642,71 @@ export function Checks(p: Props) {
       </div>
     )
   if (!item)
-    return <OverviewTable data={overview} estimate={!!p.estimate} open={open} />
-  const list = (query ? rows.slice(offset, offset + pageSize) : rows).filter(
-    (r) => !filter || r.status === states[filter],
-  )
+    return (
+      <OverviewTable
+        data={overview}
+        estimate={!!p.estimate}
+        open={(name, state) => {
+          open(name)
+          choose(state)
+        }}
+      />
+    )
+  const list = query ? rows.slice(offset, offset + pageSize) : rows
   const hasMore = query ? offset + pageSize < rows.length : more
+  const selectable = (r: Evidence) =>
+    r.ackStatus === (undo ? '已核实' : '待核实')
+  const available = [
+    ...new Map(list.filter(selectable).map((r) => [r.groupKey, r])).values(),
+  ]
+  const batch = available.filter((r) => checked.includes(r.groupKey))
+  const exportHeaders = [
+    '核对项目',
+    ...headers,
+    ...(cross || duplicate ? ['核对结果'] : []),
+    '来源',
+    '核实状态',
+    '核实备注',
+    '核实时间',
+  ]
+  function changeFilter(value: string) {
+    choose(value)
+    skip(0)
+    say('')
+  }
   return (
-    <section className="stage">
+    <section className="stage audit-detail">
       <div className="bar">
         <button
           onClick={() => {
             open('')
             set([])
-            choose(0)
+            changeFilter('')
             find('')
-            skip(0)
-            say('')
           }}
         >
           返回总览
         </button>
         <strong>{item}</strong>
-        {states.map((s, i) => (
+        {['待处理', '已核实', ''].map((s) => (
           <button
-            aria-pressed={filter === i}
             key={s}
-            onClick={() => {
-              choose(i)
-              skip(0)
-            }}
+            aria-pressed={filter === s}
+            onClick={() => changeFilter(s)}
           >
-            {s}
+            {s === '待处理' ? '待核实' : s || '全部'}
           </button>
         ))}
+        <select
+          aria-label="按原核对结果筛选"
+          value={states.includes(filter) ? filter : ''}
+          onChange={(e) => changeFilter(e.target.value)}
+        >
+          <option value="">按原核对结果筛选</option>
+          {states.map((s) => (
+            <option key={s}>{s}</option>
+          ))}
+        </select>
         <input
           placeholder="搜索检查结果"
           value={query}
@@ -443,8 +715,13 @@ export function Checks(p: Props) {
             skip(0)
           }}
         />
-        {busy ? '读取中…' : '本页 ' + list.length + ' 项'}
         <div className="spacer" />
+        <button
+          disabled={!batch.length || saving}
+          onClick={() => (undo ? submit(batch, true) : startReview(batch))}
+        >
+          {undo ? '批量撤销' : '批量标为已核实'}
+        </button>
         <button
           disabled={busy}
           onClick={() =>
@@ -452,10 +729,22 @@ export function Checks(p: Props) {
               .then(({ result }) =>
                 exportSheet(p.tabId, {
                   title: '勾稽体检',
-                  headers,
-                  rows: result.map(cols),
-                  colMeta: headers.map((_, j) => ({
-                    role: numeric(j) ? 'amount' : 'text',
+                  headers: exportHeaders,
+                  rows: result.map((r) => [
+                    r[1],
+                    ...cols(r),
+                    ...(cross || duplicate ? [r.status ?? ''] : []),
+                    r.bookSource
+                      ? sources(r.bookSource, r.bookSources) +
+                        ' / ' +
+                        sources(r.refSource, r.refSources)
+                      : r.slice(7, 9).join(' '),
+                    r.ackStatus,
+                    r.ackNote,
+                    r.ackAt,
+                  ]),
+                  colMeta: exportHeaders.map((h) => ({
+                    role: numeric(h) ? 'amount' : 'text',
                   })),
                 }),
               )
@@ -467,7 +756,16 @@ export function Checks(p: Props) {
         </button>
       </div>
       <div className="band">
-        双击查看依据和原账。账表发生差额＝余额表－序时账，跨年差额＝本年期初－上年期末。
+        {busy ? '读取中…' : '本页 ' + countText(list.length) + ' 项'}
+        {!!batch.length && ' · 已选 ' + countText(batch.length) + ' 项'}
+        <span>
+          {cross
+            ? '跨年差额＝本年年初－上年年末，借方为正、贷方为负。'
+            : flow
+              ? '借贷两侧分别用余额表减序时账。'
+              : guidance[item]}
+        </span>
+        <span className="spacer" />
         {msg}
         <button
           onClick={() => {
@@ -482,42 +780,126 @@ export function Checks(p: Props) {
         <table>
           <thead>
             <tr>
+              <th>
+                <input
+                  type="checkbox"
+                  aria-label="全选本页"
+                  disabled={!available.length}
+                  checked={!!batch.length && batch.length === available.length}
+                  onChange={(e) =>
+                    mark(
+                      e.target.checked ? available.map((r) => r.groupKey) : [],
+                    )
+                  }
+                />
+              </th>
               {headers.map((h) => (
-                <th key={h}>{h}</th>
+                <th key={h} className={numeric(h) ? 'num' : ''}>
+                  {h}
+                </th>
               ))}
+              {undo && (
+                <>
+                  <th>核实备注</th>
+                  <th>核实时间</th>
+                </>
+              )}
+              <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            {list.map((r, i) => (
+            {list.map((r) => (
               <tr
-                key={i}
+                key={r.issueId}
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') show(r)
+                  if (e.target === e.currentTarget && e.key === 'Enter') show(r)
                 }}
-                onDoubleClick={() => show(r)}
+                onDoubleClick={() => (duplicate ? drill(r) : show(r))}
               >
-                {cols(r).map((s, j) => (
-                  <td
-                    key={j}
-                    data-diff={
-                      j === 5 && r.status === '有差异' ? '' : undefined
-                    }
-                    title={s}
-                    className={
-                      (numeric(j) ? 'num ' : '') +
-                      (r.status === '有差异' && j === (flow ? 9 : 6)
-                        ? 'bad'
-                        : '')
-                    }
-                  >
-                    {s}
-                  </td>
-                ))}
+                <td onDoubleClick={(e) => e.stopPropagation()}>
+                  {selectable(r) && (
+                    <input
+                      type="checkbox"
+                      aria-label={'选择 ' + r[3]}
+                      checked={checked.includes(r.groupKey)}
+                      onChange={(e) =>
+                        mark(
+                          e.target.checked
+                            ? [...checked, r.groupKey]
+                            : checked.filter((k) => k !== r.groupKey),
+                        )
+                      }
+                    />
+                  )}
+                </td>
+                {cols(r).map((s, j) => {
+                  const h = headers[j],
+                    num = numeric(h)
+                  const diff = h.includes('差额') && !!Number(s)
+                  const text = displayCell(s, h)
+                  return (
+                    <td
+                      key={h}
+                      data-diff={diff ? '' : undefined}
+                      title={text}
+                      className={
+                        (num ? 'num ' : '') +
+                        (diff || (h === '状态' && s === '有差异') ? 'bad' : '')
+                      }
+                    >
+                      {text || '—'}
+                    </td>
+                  )
+                })}
+                {undo && (
+                  <>
+                    <td title={r.ackNote}>{r.ackNote || '已核实'}</td>
+                    <td>{r.ackAt}</td>
+                  </>
+                )}
+                <td
+                  className="audit-actions"
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {cross ? (
+                    <>
+                      <button onClick={() => drill(r, true)}>查上年</button>
+                      <button onClick={() => drill(r)}>查本年</button>
+                    </>
+                  ) : (
+                    <button onClick={() => drill(r)}>
+                      {duplicate ? '查凭证' : '查原账'}
+                    </button>
+                  )}
+                  <button onClick={() => show(r)}>核对依据</button>
+                  {r.acked ? (
+                    <button disabled={saving} onClick={() => submit([r], true)}>
+                      撤销
+                    </button>
+                  ) : (
+                    selectable(r) && (
+                      <button
+                        className="primary"
+                        disabled={saving}
+                        onClick={() => startReview([r])}
+                      >
+                        标为已核实
+                      </button>
+                    )
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
+        {!list.length && !busy && (
+          <p>
+            {filter === '待处理' && !query
+              ? '本项目没有待核实事项。'
+              : '当前筛选下没有事项。'}
+          </p>
+        )}
       </div>
       {(offset > 0 || hasMore) && (
         <div className="bar">
@@ -527,7 +909,7 @@ export function Checks(p: Props) {
           >
             上一页
           </button>
-          {offset + 1}
+          {countText(offset + 1)}
           <button
             disabled={!hasMore || busy}
             onClick={() => skip(offset + list.length)}
@@ -536,6 +918,53 @@ export function Checks(p: Props) {
           </button>
         </div>
       )}
+      {!!confirming.length && (
+        <dialog
+          className="review-dialog audit-ack"
+          ref={dialog}
+          onClose={() => confirm([])}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submit(confirming)
+            }}
+          >
+            <h3>标为已核实</h3>
+            <div>
+              {item} ·{' '}
+              {confirming.length > 1
+                ? countText(confirming.length) + ' 项'
+                : cols(confirming[0])
+                    .map((s, i) => displayCell(s, headers[i]))
+                    .filter(Boolean)
+                    .join(' · ')}
+            </div>
+            <label>
+              核实备注（选填）
+              <input
+                autoFocus
+                placeholder="可以留空，直接确定"
+                value={note}
+                onChange={(e) => edit(e.target.value)}
+              />
+            </label>
+            {tags.map((tag) => (
+              <button key={tag} type="button" onClick={() => edit(tag)}>
+                {tag}
+              </button>
+            ))}
+            <footer>
+              <button type="button" onClick={() => confirm([])}>
+                取消
+              </button>
+              <button className="primary" disabled={saving}>
+                确定
+              </button>
+            </footer>
+          </form>
+        </dialog>
+      )}
       {selected && (
         <dialog
           className="review-dialog"
@@ -543,45 +972,62 @@ export function Checks(p: Props) {
           onClose={() => show(undefined)}
         >
           <h3>
-            {selected[0]} · {selected[1]} · {selected[3]}
+            {selected[1]} · {selected[3]} {voucherText(selected[4])}
           </h3>
           <p>
-            {selected.from ?? selected[0]} 至 {selected.to ?? selected[0]}
-            　覆盖至 {selected.cover ?? '未提供'}　已含调整期{' '}
-            {selected.included?.join('、') || '无'}　另计调整期{' '}
-            {selected.adjustments?.join('、') || '无'}
+            {selected.from !== selected.to
+              ? '核对期间 ' + selected.from + ' 至 ' + selected.to
+              : '原始期间 ' + (selected.rawPeriod || selected[0] || '未提供')}
+            。
+            {selected.cover != null &&
+              (selected.cover > 0
+                ? '原表覆盖至' +
+                  (selected.cover <= 12
+                    ? selected.cover + '月'
+                    : periodText(String(selected.cover))) +
+                  '。'
+                : '调整期覆盖尚未确认。')}
+            {!!selected.included?.length &&
+              '原表已包含调整期 ' + selected.included.join('、') + '。'}
+            {!!selected.adjustments?.length &&
+              '另计调整期 ' + selected.adjustments.join('、') + '。'}
           </p>
-          <div className="compare-check">
-            {(['book', 'ref'] as const).map((k) => {
-              const source = selected[k === 'book' ? 'bookSource' : 'refSource']
-              const dr = selected[k === 'book' ? 'bookDr' : 'refDr'],
-                cr = selected[k === 'book' ? 'bookCr' : 'refCr']
-              return (
-                <article key={k}>
-                  <h4>
-                    {source?.label ?? (k === 'book' ? '原账' : '核对口径')}
-                  </h4>
-                  <b className="digits">
-                    {selected[k === 'book' ? 'bookAmount' : 'refAmount'] ??
-                      '未提供'}{' '}
-                    元
-                  </b>
-                  {(dr != null || cr != null) && (
-                    <div>
-                      借方 {dr ?? '未提供'}　贷方 {cr ?? '未提供'}
-                    </div>
-                  )}
-                  <div>
-                    {sources(
-                      source,
-                      selected[k === 'book' ? 'bookSources' : 'refSources'],
+          {duplicate ? (
+            <p>同一凭证的以下分录内容相同，均已保留。请与原始单据核对。</p>
+          ) : (
+            <div className="compare-check">
+              {(['book', 'ref'] as const).map((k) => {
+                const source =
+                  selected[k === 'book' ? 'bookSource' : 'refSource']
+                const dr = selected[k === 'book' ? 'bookDr' : 'refDr'],
+                  cr = selected[k === 'book' ? 'bookCr' : 'refCr']
+                const value =
+                  selected[k === 'book' ? 'bookAmount' : 'refAmount']
+                return (
+                  <article key={k}>
+                    <h4>
+                      {source?.label ?? (k === 'book' ? '原账' : '核对口径')}
+                    </h4>
+                    {value != null && !flow && (
+                      <b className="num">{auditAmount(value)} 元</b>
                     )}
-                  </div>
-                </article>
-              )
-            })}
-          </div>
-          <p>{selected[2]}</p>
+                    {(dr != null || cr != null) && (
+                      <div className="num">
+                        借方 {auditAmount(dr)}　贷方 {auditAmount(cr)}
+                      </div>
+                    )}
+                    <div>
+                      {sources(
+                        source,
+                        selected[k === 'book' ? 'bookSources' : 'refSources'],
+                      )}
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+          )}
+          <p>{checkText(selected[2])}</p>
           {selected.proof && (
             <p>
               独立上级 {selected.parent}　
@@ -603,7 +1049,9 @@ export function Checks(p: Props) {
             (selected.memberCount ?? 0) > 0 &&
             ['账表发生核对', '红冲归零', '疑似重复'].includes(item) && (
               <details>
-                <summary>涉及分录 {selected.memberCount} 行</summary>
+                <summary>
+                  涉及分录 {countText(selected.memberCount ?? 0)} 行
+                </summary>
                 <Members
                   issueId={selected.issueId}
                   revision={overview.revision}
@@ -627,57 +1075,14 @@ export function Checks(p: Props) {
               </button>
             )}
             {cross ? (
-              (['prior', 'current'] as const).map((k) => {
-                const aux = selected[k]
-                const prior = k === 'prior'
-                const month = prior ? selected.from : selected.to
-                if (!month || !aux) return null
-                return (
-                  <div key={k}>
-                    {aux}{' '}
-                    <button
-                      onClick={() => {
-                        show(undefined)
-                        p.drill({
-                          code: selected[3],
-                          aux,
-                          exactAux: true,
-                          from: month,
-                          to: month,
-                          adjustments: prior ? selected.adjustments : undefined,
-                        })
-                      }}
-                    >
-                      {prior ? '上年查明细' : '本年查明细'}
-                    </button>
-                  </div>
-                )
-              })
+              <>
+                <button onClick={() => drill(selected, true)}>
+                  上年查明细
+                </button>
+                <button onClick={() => drill(selected)}>本年查明细</button>
+              </>
             ) : (
-              <button
-                onClick={() => {
-                  const interval =
-                    selected.from !== selected.to ||
-                    (flow &&
-                      selected.to &&
-                      selected.rawPeriod === String(selected.to) &&
-                      selected.to % 100 <= 12)
-                  show(undefined)
-                  p.drill({
-                    voucher: selected[4],
-                    code: selected[3],
-                    ...(interval
-                      ? {
-                          from: selected.from,
-                          to: selected.to,
-                          adjustments: selected.adjustments,
-                        }
-                      : { from: 0, to: 0, rawPeriod: selected.rawPeriod }),
-                  })
-                }}
-              >
-                查明细
-              </button>
+              <button onClick={() => drill(selected)}>查明细</button>
             )}
             <button onClick={() => show(undefined)}>关闭</button>
           </div>

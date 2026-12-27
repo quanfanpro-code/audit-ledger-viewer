@@ -1,4 +1,147 @@
 use super::*;
+use serde_json::json;
+
+#[test]
+fn 体检核实_试算全量分组且先筛选再分页() {
+    let mut c = fresh();
+    let mut j = journal(202501, 1);
+    for i in 1..=80 {
+        let mut rows = j.rows[1..3].to_vec();
+        for row in &mut rows {
+            row[5] = i.to_string();
+        }
+        j.rows.extend_from_slice(&rows);
+        j.rows.extend(rows);
+    }
+    let trial = save(&mut c, vec![j]);
+    assert_eq!(trial["checks"].as_array().unwrap().len(), 150);
+    assert_eq!(
+        trial["modes"]["更新"]["breakdown"],
+        json!([["疑似重复", "160"]])
+    );
+    let mut s = workspace::Session::default();
+    s.db = Some(c);
+    let desk = workspace::Desk::default();
+    let mut run = |op, a| s.act(op, a, &desk).unwrap();
+    let mut page = json!({"revision":0,"auditItem":"疑似重复","auditStatus":"待处理","limit":100});
+    let first = run("auditPage", page.clone());
+    assert_eq!(first["hasMore"], true);
+    assert_eq!(
+        run("auditAck", json!({"items":first["rows"]}))["pending"],
+        60
+    );
+    page["revision"] = json!(1);
+    let rest = run("auditPage", page);
+    assert_eq!(rest["rows"].as_array().unwrap().len(), 60);
+    assert_eq!(rest["hasMore"], false);
+}
+
+#[test]
+fn 体检核实_重导保留原项并按行数金额和状态复亮() {
+    let mut s = workspace::Session::default();
+    s.db = Some(fresh());
+    let desk = workspace::Desk::default();
+    let run = |s: &mut workspace::Session, op, a| s.act(op, a, &desk).unwrap();
+    let import = |s: &mut workspace::Session, n, count| {
+        let mut j = journal(202501, n);
+        for _ in 1..count {
+            j.rows.push(j.rows[1].clone());
+        }
+        save(s.db.as_mut().unwrap(), vec![j]);
+    };
+    import(&mut s, 10, 2);
+    let mut items = vec![];
+    for item in ["疑似重复", "序时账全表", "凭证借贷"] {
+        let page = run(
+            &mut s,
+            "auditPage",
+            json!({"revision":0,"auditItem":item,"auditStatus":"待处理"}),
+        );
+        items.push(page["rows"][0].clone());
+    }
+    assert_eq!(
+        run(&mut s, "auditAck", json!({"items":items}))["pending"],
+        0
+    );
+    import(&mut s, 10, 2);
+    assert_eq!(run(&mut s, "auditOverview", json!({}))["acked"], 3);
+    import(&mut s, 20, 2);
+    assert_eq!(run(&mut s, "auditOverview", json!({}))["pending"], 3);
+    assert!(s.act("auditAck", json!({"items":items}), &desk).is_err());
+    import(&mut s, 10, 2);
+    assert_eq!(run(&mut s, "auditOverview", json!({}))["acked"], 0);
+    let again = run(
+        &mut s,
+        "auditPage",
+        json!({"revision":1,"auditItem":"疑似重复"}),
+    );
+    run(&mut s, "auditAck", json!({"items":again["rows"]}));
+    import(&mut s, 10, 3);
+    assert_eq!(run(&mut s, "auditOverview", json!({}))["acked"], 0);
+    let changed = run(
+        &mut s,
+        "auditPage",
+        json!({"revision":2,"auditItem":"疑似重复"}),
+    );
+    run(&mut s, "auditAck", json!({"items":changed["rows"]}));
+    s.db.as_ref()
+        .unwrap()
+        .execute(
+            "UPDATE issues SET status='有差异' WHERE item='疑似重复'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(run(&mut s, "auditOverview", json!({}))["acked"], 0);
+}
+
+#[test]
+fn 体检核实_空备注批量清零和撤销() {
+    let mut c = fresh();
+    let mut j = journal(202501, 10);
+    j.rows.extend_from_within(1..);
+    save(&mut c, vec![j]);
+    let mut s = workspace::Session::default();
+    s.db = Some(c);
+    let desk = workspace::Desk::default();
+    let mut run = |op, a| s.act(op, a, &desk).unwrap();
+    let page =
+        |revision, status| json!({"revision":revision,"auditItem":"疑似重复","auditStatus":status});
+    let rows = run("auditPage", page(0, "待处理"))["rows"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    let keys = json!([rows[0]["groupKey"], rows[1]["groupKey"]]);
+    assert_eq!(
+        run("auditAck", json!({"items":[rows[0]],"note":""})),
+        json!({"revision":1,"pending":1})
+    );
+    let checked = run("auditPage", page(1, "已核实"));
+    assert_eq!(checked["rows"][0]["ackNote"], "");
+    assert_eq!(checked["rows"][0]["ackAt"].as_str().unwrap().len(), 19);
+    assert_eq!(
+        run("auditUnack", json!({"groupKeys":[keys[0]]}))["pending"],
+        2
+    );
+    assert_eq!(
+        run("auditAck", json!({"items":rows,"note":"已查原账"}))["pending"],
+        0
+    );
+    assert_eq!(run("auditPage", page(3, "待处理"))["rows"], json!([]));
+    let overview = run("auditOverview", json!({}));
+    assert_eq!(overview["acked"], 2);
+    let g = overview["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["item"] == "疑似重复")
+        .unwrap();
+    assert_eq!((&g["pending"], &g["acked"]), (&json!(0), &json!(2)));
+    let all = run("auditPage", page(3, "待核实"));
+    assert_eq!(all["rows"][1]["ackNote"], "已查原账");
+    assert_eq!(
+        run("auditUnack", json!({"groupKeys":keys})),
+        json!({"revision":4,"pending":2})
+    );
+    assert!(s.act("auditPage", page(3, "待处理"), &desk).is_err());
+}
 
 #[test]
 fn r01_季度和系统名不覆盖日期() {
@@ -360,6 +503,9 @@ fn y12_旧证据普通列表裁剪和重复组分页() {
         .unwrap();
     assert_eq!(details["hasMore"], true);
     assert_eq!(details["members"][0][2], 2);
+    assert_eq!(details["members"][0][4], page["rows"][0]["cells"][4]);
+    assert_eq!(details["members"][0][5], "收款");
+    assert_eq!(details["members"][0][6], "1.00");
 }
 
 #[test]

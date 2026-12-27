@@ -389,6 +389,156 @@
 .review-dialog::backdrop {
   background: #14233755;
 }
+.audit-home {
+  display: block;
+  padding: 16px 20px;
+}
+.audit-result,
+.audit-passed > div {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.audit-result {
+  font-size: 16px;
+}
+.audit-result span,
+.coverage,
+.audit-extra,
+.audit-passed span {
+  font-size: var(--size-base);
+  color: var(--muted);
+}
+.coverage {
+  margin: 8px 0;
+  line-height: 1.7;
+}
+.audit-home h3 {
+  margin: 18px 0 8px;
+  font-size: 15px;
+}
+.audit-warn {
+  color: var(--warning, #ae4b10);
+  font-weight: 600;
+}
+.audit-home table,
+.audit-passed,
+.audit-extra {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.audit-home table :is(td, th) {
+  padding: 6px 10px;
+}
+.audit-home table td:nth-child(4) {
+  white-space: normal;
+  line-height: 1.6;
+}
+.audit-home table td:last-child {
+  width: 92px;
+}
+.audit-home button {
+  height: 27px;
+  width: auto;
+  margin: 0;
+}
+.audit-home td .primary {
+  padding: 0 10px;
+}
+.audit-home .audit-link {
+  padding: 0;
+  color: var(--accent);
+  font-weight: 600;
+  background: transparent;
+  border: 0;
+}
+.audit-passed {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(410px, 100%), 1fr));
+  background: var(--line);
+  gap: 1px;
+}
+.audit-passed > div,
+.audit-passed > span {
+  padding: 6px 12px;
+  background: var(--surface);
+}
+.audit-passed span {
+  margin-left: auto;
+}
+.audit-passed b,
+.audit-clear {
+  background: var(--success-bg, #eaf8f3);
+  border-radius: 4px;
+  padding: 5px 9px;
+}
+.audit-extra {
+  margin-top: 16px;
+  background: var(--raised);
+}
+.audit-extra summary,
+.audit-extra > div {
+  padding: 8px 12px;
+}
+.audit-detail .bar {
+  flex-wrap: wrap;
+}
+.audit-detail table :is(td, th) {
+  padding: 5px 7px;
+}
+.audit-detail table :is(td, th):last-child {
+  position: sticky;
+  right: 0;
+}
+.audit-detail td.audit-actions {
+  background: var(--surface);
+}
+.audit-actions button,
+.audit-ack button {
+  width: auto;
+  margin: 2px;
+  padding: 0 7px;
+  height: 27px;
+}
+.audit-detail td:first-child,
+.audit-detail th:first-child {
+  width: 34px;
+}
+.audit-detail td:not(.audit-actions) {
+  max-width: 200px;
+}
+.audit-extra summary::before {
+  content: '展开　';
+}
+.audit-extra[open] summary::before {
+  content: '收起　';
+}
+.audit-detail dialog p {
+  padding: 0;
+  text-align: left;
+}
+.audit-ack {
+  max-width: 520px;
+  padding: 20px;
+}
+.audit-ack h3 {
+  margin-top: 0;
+}
+.audit-ack form label {
+  display: grid;
+  margin: 18px 0 8px;
+}
+.stage .audit-ack input:not([type='checkbox']) {
+  width: 100%;
+}
+.audit-ack footer {
+  margin-top: 20px;
+  text-align: right;
+}
+.audit-ack footer button {
+  min-width: 72px;
+}
 .compare-check {
   display: grid;
   grid-template-columns: 1fr 1fr;

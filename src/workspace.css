@@ -330,13 +330,40 @@
 .trial p {
   margin: 6px 0;
 }
+.trial-hint {
+  padding: 6px 10px;
+  margin: 6px 0;
+  background: var(--selected);
+  border-left: 3px solid var(--accent);
+}
+.trial-hint strong {
+  color: var(--accent);
+}
+.trial table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+}
+.trial :is(th, td) {
+  text-align: left;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.trial th {
+  position: sticky;
+  top: 0;
+  background: var(--heading);
+}
+.trial :is(th, td):nth-child(n + 3):nth-child(-n + 6) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
 .compare {
   display: flex;
   gap: 8px 24px;
   flex-wrap: wrap;
-  background: var(--raised, #f5f8fc);
-  padding: 10px;
-  max-height: 180px;
+  border: 1px solid var(--line);
+  max-height: 210px;
   overflow: auto;
 }
 .checks {

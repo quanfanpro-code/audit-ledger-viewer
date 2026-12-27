@@ -1,5 +1,7 @@
 // 使用独立的 WebView2 实例和临时合成账套。
 import { output, connect } from './桌面环境.js'
+import { pickFiles } from './实账副本.js'
+import { writeFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
 import { createServer } from 'node:net'
 import { spawn } from 'node:child_process'
@@ -128,21 +130,23 @@ try {
   db.close()
   await p.reload()
   await nav('勾稽体检')
+  await page.getByText('需要你核实', { exact: true }).waitFor()
   await btn('疑似重复').click()
+  assert.equal(await btn('待核实').getAttribute('aria-pressed'), 'true')
   await btn('下一页').click()
   await page.getByText('本页 1 项', { exact: false }).first().waitFor()
   await page.locator('tbody tr').first().waitFor()
   assert.equal(await page.locator('tbody tr').count(), 1)
-  await page.locator('tbody tr').first().dblclick()
+  await btn('核对依据').click()
   await p.locator('dialog summary').click()
   await btn('下页分录').click()
   await p
-    .getByText(/分录 123 /)
+    .getByText(/分录 123\s/)
     .first()
     .waitFor()
   await btn('上页分录').click()
   await p
-    .getByText(/分录 19 /)
+    .getByText(/分录 19\s/)
     .first()
     .waitFor()
   await call('config', { 单位: '合成' })
@@ -242,6 +246,164 @@ try {
   await p.getByRole('tab').filter({ hasText: '收入成本分析' }).first().click()
   await annual.waitFor()
   console.log('Y07 通过')
+  await call('new', { dir: output, name: '核实演示' })
+  await p.reload()
+  await p.locator('nav').waitFor()
+  console.log(output)
+  const journal = [
+    '公司,账簿,期间,日期,凭证字,凭证号,科目编码,科目名称,摘要,借方金额,贷方金额',
+  ]
+  const balance = [
+    '公司,账簿,期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额',
+  ]
+  for (const period of ['202512', '202601']) {
+    const opening = period === '202512' ? 0 : 25000
+    const prefix = '演示单位,主账,' + period + ','
+    for (let i = 0; i <= 500; i++) {
+      const head = prefix + period + '10,记,' + (i + 10) + ','
+      const amount = i ? 1 : 12345.6789
+      for (let k = 0; k < (i ? 1 : 2); k++) {
+        journal.push(
+          head + '1002,银行存款,收款,' + amount + ',0',
+          head + '1122,应收账款,收款,0,' + amount,
+        )
+      }
+    }
+    balance.push(
+      prefix +
+        '1002,银行存款,' +
+        opening +
+        ',25191.3578,0,' +
+        (opening + 25191.3578),
+      prefix +
+        '1122,应收账款,' +
+        -opening +
+        ',0,25191.3578,' +
+        (-opening - 25191.3578),
+    )
+  }
+  const files = [journal, balance].map((lines, i) => {
+    const file = i ? '余额表.csv' : '序时账.csv'
+    const path = resolve(output, file)
+    writeFileSync(path, '\ufeff' + lines.join('\n'))
+    return { file, path }
+  })
+  await btn('账套菜单').click()
+  const card = p.getByRole('dialog', { name: '识别确认卡' })
+  await pickFiles(
+    async () => {
+      await btn('导入前强制预览').click()
+      await card.waitFor({ timeout: 30000 })
+      return card
+        .locator('.file-tree strong')
+        .evaluateAll((nodes) => nodes.map((n) => ({ file: n.textContent })))
+    },
+    files,
+    app.pid,
+  )
+  if (await btn('确认导入').isDisabled())
+    await card
+      .getByText(/先导入查账/)
+      .locator('input')
+      .check()
+  await card.getByRole('button', { name: /试算待处理/ }).click()
+  const trial = await card.locator('.trial').innerText()
+  for (const text of [
+    '借贷差额',
+    '1,004',
+    '25,191.3578',
+    '2025年12月 记-10',
+    '疑似重复 4 组',
+    '不是导入报错',
+  ])
+    assert.ok(trial.includes(text), trial.slice(0, 500))
+  assert.doesNotMatch(trial, /\[\]|\[2025/)
+  const shot = async (name) => {
+    const clipped = await p
+      .locator('.audit-home button:visible,.audit-actions button:visible')
+      .evaluateAll((nodes) =>
+        nodes
+          .filter((n) => n.scrollWidth > n.clientWidth + 1)
+          .map((n) => n.textContent),
+      )
+    assert.deepEqual(clipped, [])
+    await p.mouse.move(1, 1)
+    await p.screenshot({ path: resolve(output, name + '.png') })
+  }
+  await shot('1-识别确认卡')
+  await btn('确认导入').click()
+  await btn('查看勾稽体检').click()
+  const badge = p.locator('nav button[aria-label="勾稽体检"] i')
+  await badge.getByText('6', { exact: true }).waitFor()
+  await btn('跨年衔接').waitFor()
+  assert.match(await page.innerText(), /2,008/)
+  await shot('2-体检总览')
+  await page
+    .locator('tr')
+    .filter({ hasText: '跨年衔接' })
+    .getByRole('button', { name: '去核实' })
+    .click()
+  await btn('查上年').waitFor()
+  assert.match(await page.innerText(), /25,191.3578/)
+  await shot('3-待核实明细')
+  await btn('标为已核实').click()
+  await btn('确定').click()
+  await badge.getByText('5', { exact: true }).waitFor()
+  await page.getByLabel('全选本页').check()
+  await btn('批量标为已核实').click()
+  await btn('年初重分类已确认').click()
+  await btn('确定').click()
+  await badge.getByText('4', { exact: true }).waitFor()
+  await btn('已核实').click()
+  await page.getByText('年初重分类已确认', { exact: true }).waitFor()
+  await shot('4-已核实')
+  await page.getByLabel('全选本页').check()
+  await btn('批量撤销').click()
+  await badge.getByText('6', { exact: true }).waitFor()
+  for (const item of ['跨年衔接', '疑似重复']) {
+    await btn('返回总览').click()
+    await btn(item).click()
+    await btn('标为已核实').waitFor()
+    if (item === '疑似重复') {
+      assert.doesNotMatch(await page.innerText(), /\[2025/)
+      await btn('查凭证').click()
+      await p.locator('.voucher-paper:visible tbody tr').first().waitFor()
+      assert.equal(
+        await p.locator('.voucher-paper:visible tbody tr').count(),
+        4,
+      )
+      await p.getByRole('tab').filter({ hasText: '勾稽体检' }).first().click()
+      await btn('核对依据').click()
+      await p.locator('dialog summary').click()
+      await p
+        .locator('dialog')
+        .getByText(/收款.*12,345.6789/)
+        .first()
+        .waitFor()
+      await p.keyboard.press('Escape')
+    }
+    await page.getByLabel('全选本页').check()
+    await btn('批量标为已核实').click()
+    await btn('确定').click()
+    await page.getByText(/没有待核实/).waitFor()
+  }
+  await badge.waitFor({ state: 'detached' })
+  await btn('返回总览').click()
+  await page
+    .getByText(/全部待处理事项已核实清零/)
+    .first()
+    .waitFor()
+  assert.equal((await call('auditOverview')).acked, 6)
+  await btn('疑似重复').click()
+  await btn('撤销').click()
+  await badge.getByText('1', { exact: true }).waitFor()
+  await btn('待核实').click()
+  await btn('标为已核实').click()
+  await btn('经核对非重复').click()
+  await page.getByLabel('核实备注（选填）').fill('')
+  await btn('确定').click()
+  await badge.waitFor({ state: 'detached' })
+  console.log('识别确认卡、核实与撤销、角标归零通过')
   assert.deepEqual(errors, [])
   console.log('控制台错误 0')
 } finally {

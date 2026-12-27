@@ -419,6 +419,11 @@ pub fn refresh(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
         }
     }
     reconcile(c, &affected)?;
+    let saved = super::setting(c, ACKS)?;
+    if !saved.is_empty() && saved != "{}" {
+        let reviews = Reviews::load(c, "", &saved, true)?;
+        super::put(c, ACKS, &serde_json::to_string(&reviews.saved)?)?;
+    }
     Ok(())
 }
 
@@ -492,7 +497,7 @@ pub fn members(c: &Connection, a: &Value) -> Result<Value> {
         MEMBER_SCOPE
     };
     let join = if duplicate { ",entries b" } else { "" };
-    let mut stmt=c.prepare(&format!("SELECT e.id,e.src,e.line,e.rawp FROM entries e{join} WHERE {predicate} AND e.id>?7 ORDER BY e.id LIMIT ?8"))?;
+    let mut stmt=c.prepare(&format!("SELECT e.id,e.src,e.line,e.rawp,e.v,e.memo,e.dr,e.cr FROM entries e{join} WHERE {predicate} AND e.id>?7 ORDER BY e.id LIMIT ?8"))?;
     let until = if p % 100 == 12 { p + 87 } else { p };
     let mut rows = stmt.query(params![
         code,
@@ -514,7 +519,11 @@ pub fn members(c: &Connection, a: &Value) -> Result<Value> {
             r.get::<_, i64>(0)?,
             r.get::<_, Option<i64>>(1)?,
             r.get::<_, Option<i64>>(2)?,
-            r.get::<_, String>(3)?
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<i64>>(6)?.map(super::query::money),
+            r.get::<_, Option<i64>>(7)?.map(super::query::money)
         ]));
     }
     let more = list.len() > limit as usize;
@@ -1438,20 +1447,168 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
     Ok(())
 }
 
+const ACKS: &str = "体检已核实";
+
+pub(super) struct Reviews {
+    fingerprints: BTreeMap<String, String>,
+    saved: BTreeMap<String, Value>,
+}
+impl Reviews {
+    pub(super) fn read(c: &Connection, item: &str) -> Result<Self> {
+        Self::load(c, item, &super::setting(c, ACKS)?, false)
+    }
+
+    fn load(c: &Connection, item: &str, raw: &str, reimport: bool) -> Result<Self> {
+        let mut saved: BTreeMap<String, Value> =
+            serde_json::from_str(if raw.is_empty() { "{}" } else { raw })?;
+        // 同组可能有多行。只比业务内容，排除重导时重新分配的源表号、分录号和行号。
+        let mut stmt = c.prepare(
+            "WITH parts AS (
+              SELECT i.group_key, json_array(i.item,i.status,coalesce(i.raw_period,i.rawp),i.code,i.v,
+                i.result,i.row_count,i.dr_delta,i.cr_delta,
+                json_extract(i.evidence,'$.from','$.cover','$.included','$.adj','$.kind',
+                  '$.bookAmount','$.refAmount','$.bookDr','$.bookCr','$.refDr','$.refCr',
+                  '$.delta','$.prior','$.current','$.memberCount','$.verifiedOpening'),
+                CASE WHEN i.item NOT IN ('疑似重复','辅助分配') THEN json_extract(i.evidence,'$.object') END,
+                e.day,e.memo,e.dr,e.cr,e.dims,e.ref) part
+              FROM issues i LEFT JOIN entries e ON e.id=CASE WHEN i.item IN ('疑似重复','辅助分配')
+                THEN json_extract(i.evidence,'$.object') ELSE json_extract(i.evidence,'$.id') END
+              WHERE i.status IN ('有差异','待核实') AND (?1='' OR i.item=?1)
+              UNION ALL SELECT '挂起:'||rowid,json_array(kind,original_key,reason,summary,tag,note)
+              FROM pending WHERE ?1 IN ('','挂起'))
+             SELECT group_key,json_group_array(part ORDER BY part) FROM parts GROUP BY group_key"
+        )?;
+        let fingerprints = stmt
+            .query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+        if reimport {
+            // 原账重导时分录号和来源号会重排。只迁移能唯一对应的旧记录。
+            let mut targets = BTreeMap::new();
+            for (key, fingerprint) in &fingerprints {
+                targets
+                    .entry(fingerprint.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(key));
+            }
+            let mut moved = BTreeMap::new();
+            for (key, ack) in &saved {
+                if fingerprints.contains_key(key) || !key.starts_with("[\"") {
+                    continue;
+                }
+                if let Some(Some(next)) = targets.get(ack["fingerprint"].as_str().unwrap_or("")) {
+                    moved
+                        .entry(*next)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(ack.clone()));
+                }
+            }
+            for (key, ack) in moved {
+                if let Some(ack) = ack {
+                    saved.entry(key.clone()).or_insert(ack);
+                }
+            }
+        }
+        saved.retain(|k, v| fingerprints.get(k).is_some_and(|f| v["fingerprint"] == *f));
+        Ok(Self {
+            fingerprints,
+            saved,
+        })
+    }
+
+    pub(super) fn filter(&self, field: &str) -> String {
+        let keys = json!(self.saved.keys().collect::<Vec<_>>());
+        format!(
+            "{field} IN (SELECT value FROM json_each({}))",
+            super::query::quote(&keys.to_string())
+        )
+    }
+
+    pub(super) fn annotate(&self, data: &mut Value) {
+        let key = data["groupKey"].as_str().unwrap_or_default();
+        let actionable = matches!(data["status"].as_str(), Some("有差异" | "待核实"));
+        let ack = self.saved.get(key).filter(|_| actionable);
+        let fingerprint = self
+            .fingerprints
+            .get(key)
+            .filter(|_| actionable)
+            .cloned()
+            .unwrap_or_else(|| json!([key, data["status"], data["rowCount"]]).to_string());
+        data["fingerprint"] = json!(fingerprint);
+        data["acked"] = json!(ack.is_some());
+        data["ackStatus"] = json!(if ack.is_some() {
+            "已核实"
+        } else if actionable {
+            "待核实"
+        } else {
+            "—"
+        });
+        data["ackNote"] = json!(ack.and_then(|v| v["note"].as_str()).unwrap_or(""));
+        data["ackAt"] = json!(ack.and_then(|v| v["at"].as_str()).unwrap_or(""));
+    }
+}
+
+pub fn acknowledge(c: &mut Connection, a: &Value, undo: bool) -> Result<usize> {
+    let tx = c.transaction()?;
+    let mut reviews = Reviews::read(&tx, "")?;
+    let list = a[if undo { "groupKeys" } else { "items" }]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("请选择体检事项"))?;
+    let at: String = tx.query_row("SELECT datetime('now','localtime')", [], |r| r.get(0))?;
+    let note = a["note"].as_str().unwrap_or("");
+    for row in list {
+        let key = if undo { row } else { &row["groupKey"] }
+            .as_str()
+            .unwrap_or("");
+        if undo {
+            reviews.saved.remove(key);
+        } else {
+            ensure!(
+                reviews
+                    .fingerprints
+                    .get(key)
+                    .is_some_and(|f| row["fingerprint"] == *f),
+                "账套已更新，请刷新体检后重新展开"
+            );
+            reviews.saved.insert(
+                key.into(),
+                json!({"fingerprint":row["fingerprint"],"note":note,"at":at}),
+            );
+        }
+    }
+    super::put(&tx, ACKS, &serde_json::to_string(&reviews.saved)?)?;
+    tx.commit()?;
+    Ok(reviews.fingerprints.len() - reviews.saved.len())
+}
+
 pub fn overview(c: &Connection) -> Result<Value> {
+    let reviews = Reviews::read(c, "")?;
     let mut groups = vec![];
     let mut pending = 0i64;
-    for r in sets(c,"WITH data AS (
+    for r in sets(
+        c,
+        &format!(
+            "WITH data AS (
         SELECT item,status,group_key,row_count FROM issues
         UNION ALL SELECT '挂起','待核实','挂起:'||rowid,1 FROM pending)
-        SELECT item,status,count(DISTINCT group_key),sum(row_count) FROM data GROUP BY item,status ORDER BY item,status")?{
-        let count:i64=r[2].parse()?;
-        let todo=if matches!(r[1].as_str(),"有差异"|"待核实"){count}else{0};
-        pending+=todo;
-        groups.push(json!({"item":r[0],"status":r[1],"count":count,"pending":todo,"rowCount":r[3].parse::<i64>()?}));
+        SELECT item,status,count(DISTINCT group_key),sum(row_count),
+        count(DISTINCT group_key) FILTER (WHERE status IN ('有差异','待核实') AND {})
+        FROM data GROUP BY item,status ORDER BY item,status",
+            reviews.filter("group_key")
+        ),
+    )? {
+        let count: i64 = r[2].parse()?;
+        let acked: i64 = r[4].parse()?;
+        let todo = if matches!(r[1].as_str(), "有差异" | "待核实") {
+            count - acked
+        } else {
+            0
+        };
+        pending += todo;
+        groups.push(json!({"item":r[0],"status":r[1],"count":count,"pending":todo,"acked":acked,"rowCount":r[3].parse::<i64>()?}));
     }
     let coverage=sets(c,"SELECT DISTINCT p/100,CASE WHEN p%100>12 THEN '调整期' WHEN k='J' THEN '序时账' WHEN k='A' THEN '辅助明细' WHEN k='H' THEN '辅助余额' WHEN firstp=p THEN '月表' ELSE '累计表' END,rawp,firstp,cover,included FROM entries ORDER BY 1,2,3,4")?;
-    Ok(json!({"coverage":coverage,"groups":groups,"pending":pending}))
+    Ok(json!({"coverage":coverage,"groups":groups,"pending":pending,"acked":reviews.saved.len()}))
 }
 pub fn refresh_where(c: &Connection, predicate: &str) -> Result<()> {
     let ps = sets(

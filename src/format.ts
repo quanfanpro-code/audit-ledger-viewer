@@ -77,6 +77,38 @@ export const twoDecimals = new Intl.NumberFormat('zh-CN', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 }).format
+export const countText = new Intl.NumberFormat('zh-CN').format
+export const auditAmount = (v: Value) =>
+  amount(v, {
+    小数位: /\.\d{2}\d*[1-9]/.test(String(v)) ? '4' : '2',
+    零值: '数字',
+  }).text
+export function periodText(raw: string) {
+  return raw.replace(
+    /^(\d{4})(0[1-9]|1[0-2])$/,
+    (_, year, month) => year + '年' + Number(month) + '月',
+  )
+}
+export function voucherText(key: string) {
+  if (!key.startsWith('[')) return key
+  try {
+    const [period, word, no] = JSON.parse(key)
+    return [
+      periodText(String(period)),
+      [word, no].filter(Boolean).join('-'),
+    ].join(' ')
+  } catch {
+    return '凭证号待核对'
+  }
+}
+export function checkText(text: string) {
+  return text
+    .replace(/\d+(?= 行)/g, (n) => countText(+n))
+    .replace(
+      /(差额|借差|贷差|借贷不平|金额变化|新增|消失|同编码名称变化) (-?\d+\.\d{2,4})(?!\d)/g,
+      (_, label, n) => label + ' ' + auditAmount(n),
+    )
+}
 const ratio = new Intl.NumberFormat('zh-CN', {
   style: 'percent',
   minimumFractionDigits: 2,

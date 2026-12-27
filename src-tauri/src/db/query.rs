@@ -650,16 +650,30 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         if !q.audit_item.is_empty() {
             rules.push(format!("item={}", quote(&q.audit_item)))
         }
-        if !q.audit_status.is_empty() {
+        if !matches!(q.audit_status.as_str(), "" | "待处理" | "已核实") {
             rules.push(format!("status={}", quote(&q.audit_status)))
         }
     }
-    let period = rules.join(" AND ");
     ensure!(
         q.from == 0 || q.to == 0 || q.from <= q.to,
         "起始月份不能晚于截止月份"
     );
     if q.page == "体检" {
+        let reviews = super::audit::Reviews::read(c, &q.audit_item)?;
+        let mut suspended = String::new();
+        if matches!(q.audit_status.as_str(), "待处理" | "已核实") {
+            let negate = if q.audit_status == "待处理" {
+                "NOT"
+            } else {
+                ""
+            };
+            rules.push(format!(
+                "status IN ('有差异','待核实') AND {negate} ({})",
+                reviews.filter("group_key")
+            ));
+            suspended = format!("WHERE {negate} ({})", reviews.filter("('挂起:'||rowid)"));
+        }
+        let period = rules.join(" AND ");
         let mut t = Table::small(
             "原始期间|检查项目|结果与差异|科目编码|凭证标识|源表号|行号|来源文件|工作表|余额表借方|余额表贷方|序时账借方|序时账贷方|借方差额|贷方差额",
         );
@@ -770,18 +784,21 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         }
         if period.is_empty()
             || (q.audit_item.is_empty() || q.audit_item == "挂起")
-                && (q.audit_status.is_empty() || q.audit_status == "待核实")
+                && matches!(q.audit_status.as_str(), "" | "待核实" | "待处理" | "已核实")
                 && q.raw_period.is_empty()
                 && q.from == 0
                 && q.to == 0
         {
-            for mut r in sets(c,&format!("SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','',rowid FROM pending ORDER BY rowid{audit_limit}"))?{
+            for mut r in sets(c,&format!("SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','',rowid FROM pending {suspended} ORDER BY rowid{audit_limit}"))?{
                 let id=r.pop().unwrap();
                 r.resize(15,String::new());
                 r.push(format!("挂起:{id}"));
                 t.row_meta.insert(format!("挂起:{id}"),json!({"issueId":format!("挂起:{id}"),"status":"待核实","groupKey":format!("挂起:{id}"),"rowCount":1}));
                 t.rows.push(r);
             }
+        }
+        for data in t.row_meta.values_mut() {
+            reviews.annotate(data);
         }
         t.rows.retain(|r| {
             r[..15].join(" ").contains(&q.search)

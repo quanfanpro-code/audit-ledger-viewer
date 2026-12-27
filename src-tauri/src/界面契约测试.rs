@@ -599,6 +599,36 @@ fn xlsx(bytes: Vec<u8>, name: &str) -> Xlsx<Cursor<Vec<u8>>> {
     Xlsx::new(Cursor::new(bytes)).unwrap()
 }
 #[test]
+fn 体检核实_导出回读状态备注及时间() {
+    let c = sample();
+    db::audit::refresh(&c, &[202601].into()).unwrap();
+    let mut s = session(c);
+    let page = ask(
+        &mut s,
+        "auditPage",
+        json!({"revision":0,"auditItem":"凭证借贷"}),
+    );
+    ask(
+        &mut s,
+        "auditAck",
+        json!({"items":[page["rows"][0]],"note":"已核对原账无误"}),
+    );
+    let page = ask(
+        &mut s,
+        "auditPage",
+        json!({"revision":1,"auditItem":"凭证借贷","auditStatus":"已核实"}),
+    );
+    let row = &page["rows"][0];
+    let mut w = xlsx(crate::reports::workbook(&json!({"title":"勾稽体检","headers":["科目","核实状态","核实备注","核实时间"],"rows":[[row["cells"][3],row["ackStatus"],row["ackNote"],row["ackAt"]]]})).unwrap(),"核实记录");
+    let sheet = w.worksheet_range_at(0).unwrap().unwrap();
+    let row = sheet
+        .rows()
+        .find(|r| r.iter().any(|c| c.to_string() == "已核对原账无误"))
+        .unwrap();
+    assert_eq!(row[row.len() - 3].to_string(), "已核实");
+    assert_eq!(row.last().unwrap().to_string().len(), 19);
+}
+#[test]
 fn 精简8列与6列余额表公式及推算说明() {
     let c = aux();
     for (n, cols) in [

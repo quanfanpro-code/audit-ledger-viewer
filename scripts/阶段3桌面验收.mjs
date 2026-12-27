@@ -16,7 +16,7 @@ const exe = resolve(
   process.argv[3] || 'src-tauri/target/debug/audit-ledger-viewer.exe',
 )
 const app = spawn(exe, [book], {
-  stdio:'inherit',
+  stdio: 'inherit',
   windowsHide: true,
   env: {
     ...process.env,
@@ -31,7 +31,7 @@ console.log(output)
 try {
   const url = 'http://127.0.0.1:' + port
   for (let i = 0; i < 120; i++) {
-    assert.equal(app.exitCode,null,'验收程序提前退出')
+    assert.equal(app.exitCode, null, '验收程序提前退出')
     try {
       if ((await fetch(url + '/json/version')).ok) break
     } catch {}
@@ -42,6 +42,9 @@ try {
   p = ctx.pages()[0] ?? (await ctx.waitForEvent('page'))
   p.setDefaultTimeout(real ? 60000 : 12000)
   p.on('pageerror', (e) => errors.push(String(e)))
+  p.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text())
+  })
   p.on('request', (r) => {
     if (
       /^https?:/.test(r.url()) &&
@@ -63,7 +66,7 @@ try {
     .waitFor()
   await ctx.setOffline(true)
   assert.equal(await p.locator('nav').getByText('杜邦分析').count(), 0)
-  if (real) {
+  {
     await nav('勾稽体检')
     const overview = await p.evaluate(() =>
       window.__TAURI_INTERNALS__.invoke('ledger', {
@@ -71,27 +74,31 @@ try {
         a: {},
       }),
     )
-    await p
-      .locator('nav button[aria-label="勾稽体检"] i')
-      .getByText(String(overview.pending), { exact: true })
-      .waitFor()
-    const groups = p.getByRole('table', { name: '检查结论' })
+    const badge = p.locator('nav button[aria-label="勾稽体检"] i')
+    if (overview.pending)
+      await badge
+        .getByText(overview.pending.toLocaleString('zh-CN'), { exact: true })
+        .waitFor()
+    else await badge.waitFor({ state: 'detached' })
+    const groups = p.locator('.audit-home:visible')
     await groups.waitFor()
     assert.equal(
-      await groups.locator('tbody tr').count(),
+      new Set(await groups.locator('.audit-link').allTextContents()).size,
       new Set(overview.groups.map((g) => g.item)).size,
     )
     assert.equal(
       overview.pending,
       overview.groups.reduce((sum, g) => sum + g.pending, 0),
     )
+  }
+  if (real) {
     await p
-      .getByRole('table', { name: '资料覆盖' })
+      .locator('[aria-label="资料覆盖"]')
       .getByText(/年度累计/)
       .first()
       .waitFor()
     await btn('账表发生核对').click()
-    await btn('已相符').click()
+    await p.getByLabel('按原核对结果筛选').selectOption('已相符')
     const search = p.getByPlaceholder('搜索检查结果')
     await search.fill('红冲')
     await p.locator('.stage:visible tbody tr').first().waitFor()

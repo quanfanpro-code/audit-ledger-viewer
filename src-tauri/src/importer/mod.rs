@@ -478,15 +478,18 @@ impl Batch {
             .join(",");
         tx.execute_batch(&format!("DELETE FROM trial;INSERT INTO trial SELECT * FROM issues WHERE p IN ({list}) OR (item IN ('跨年衔接','辅助跨年衔接') AND (p/100 IN(SELECT p/100 FROM scope) OR p/100-1 IN(SELECT p/100 FROM scope)))"))?;
         let issues=sets(tx,"SELECT rawp,item,result,code,v,-src,line,status,group_key,row_count,dr_delta,cr_delta FROM trial ORDER BY status IN ('有差异','待核实') DESC,p LIMIT 150")?;
-        let failed: i64 = tx.query_row(
-            "SELECT count(DISTINCT group_key) FROM trial WHERE status IN ('有差异','待核实')",
-            [],
-            |r| r.get(0),
-        )?;
+        // 卡片只预览前 150 行，分类数量仍按全部事项统计。
+        let breakdown = sets(tx,"SELECT item,count(DISTINCT group_key) FROM trial WHERE status IN ('有差异','待核实') GROUP BY item ORDER BY 2 DESC,item")?;
+        let failed = breakdown
+            .iter()
+            .map(|r| r[1].parse::<i64>())
+            .sum::<Result<i64, _>>()?;
         let checks=sets(tx,"SELECT p,item,status,count(*),sum(dr_delta),sum(cr_delta) FROM trial GROUP BY p,item,status ORDER BY p,item,status")?;
         let amounts=sets(tx,"SELECT k,p/100,sum(dr),sum(cr),count(*) FROM entries WHERE p/100 IN(SELECT p/100 FROM scope) AND k IN ('J','A') GROUP BY k,p/100 ORDER BY k,p/100")?;
         let saved=sets(tx,"SELECT k,rawp,firstp,count(*),sum(dr),sum(cr),sum(opening),sum(closing) FROM stage GROUP BY k,rawp,firstp ORDER BY k,rawp,firstp")?;
-        Ok(json!({"audit":checks,"checks":issues,"failed":failed,"amounts":amounts,"saved":saved}))
+        Ok(
+            json!({"audit":checks,"checks":issues,"failed":failed,"breakdown":breakdown,"amounts":amounts,"saved":saved}),
+        )
     }
     #[cfg(test)]
     pub fn commit(&self, c: &mut Connection, mode: &str) -> Result<Value> {

@@ -458,7 +458,6 @@ try {
 
         await page
           .locator('tr')
-          .filter({ hasText: '账表发生核对' })
           .filter({ hasText: '00101' })
           .filter({ hasText: '202602' })
           .first()
@@ -470,9 +469,19 @@ try {
         assert.match(sides[1], /科目余额表\.csv/)
         assert.match(await page.locator('dialog').innerText(), /202601.*202602/)
         await p.keyboard.press('Escape')
+        await page
+          .locator('tr')
+          .filter({ hasText: '00101' })
+          .getByRole('button', { name: '标为已核实' })
+          .first()
+          .click()
+        await btn('已核对原账无误').click()
+        await btn('确定').click()
+        await btn('已核实').click()
+        await page.getByText('已核对原账无误', { exact: true }).waitFor()
         await exportAndCheck(
           '勾稽体检',
-          'assert any(r[3]==220.0001 and r[5]==200.0001 and r[7]==20 for r in s.values)',
+          'assert any(r[3]==220.0001 and r[5]==200.0001 and r[7]==20 and r[-3]=="已核实" and r[-2]=="已核对原账无误" and len(r[-1])==19 for r in s.values)',
         )
       })
       await test('双模式试算', async () => {
@@ -782,7 +791,7 @@ finally:app.Quit()`,
         console.log('Task 11 通过')
       }
       await nav('勾稽体检')
-      await page.getByRole('table', { name: '检查结论' }).waitFor()
+      await page.getByText('需要你核实', { exact: true }).waitFor()
       await shots('体检总览')
       if (!real) {
         await page
@@ -796,9 +805,11 @@ finally:app.Quit()`,
           '说明',
           '有差异',
         ]) {
-          await page.getByRole('button', { name: state, exact: true }).click()
-          if (state !== '有差异')
+          await page.getByLabel('按原核对结果筛选').selectOption(state)
+          if (state !== '有差异') {
+            await page.getByText('当前筛选下没有事项。').waitFor()
             assert.equal(await page.locator('tbody tr').count(), 0)
+          }
         }
         await page.getByText('0.0001', { exact: true }).first().waitFor()
         await shots('勾稽体检')

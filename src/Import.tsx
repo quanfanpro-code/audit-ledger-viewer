@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import {
+  amount,
+  auditAmount,
+  checkText,
+  countText,
+  periodText,
+  voucherText,
+} from './format'
 export async function call<T>(op: string, a: object = {}) {
   const value = await invoke<T>('ledger', { op, a })
   const write = 'save' in a && a.save === true
@@ -54,8 +62,17 @@ export type MappingChoice = {
 }
 type Mode = '更新' | '补新'
 export interface Trial {
+  mode?: Mode
   modes?: Partial<
-    Record<Mode, { checks: string[][]; failed: number; saved: string[][] }>
+    Record<
+      Mode,
+      {
+        checks: string[][]
+        failed: number
+        saved: string[][]
+        breakdown: string[][]
+      }
+    >
   >
   mapping?: {
     year: number
@@ -106,15 +123,96 @@ const fields =
   )
 const format = (r: string[]) =>
   r.map((s, i) => (i === 0 && names[s] ? names[s] : s)).join('　')
+function Totals({ rows }: { rows: string[][] }) {
+  return (
+    <table aria-label="试算金额">
+      <thead>
+        <tr>
+          {[
+            '账表类型',
+            '期间',
+            '行数',
+            '借方金额',
+            '贷方金额',
+            '借贷差额',
+            '覆盖与调整期',
+          ].map((h) => (
+            <th key={h}>{h}</th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(
+          ([kind, period, n, dr, cr, , , first, cover, included], i) => {
+            // 试算金额固定四位，先按万分之一元作差。
+            const diff =
+              BigInt(dr.replace('.', '')) - BigInt(cr.replace('.', ''))
+            const delta = amount(diff + 'e-4', {
+              小数位: diff % 100n ? '4' : '2',
+              零值: '数字',
+            }).text
+            const includedPeriods: string[] = JSON.parse(included || '[]')
+            const extra = includedPeriods.length
+              ? '已含 ' + includedPeriods.join('、')
+              : period.includes('-') || +period % 100 > 12
+                ? '调整期'
+                : +cover < 0
+                  ? '覆盖待核实'
+                  : '常规期间'
+            return (
+              <tr key={i}>
+                <td>{names[kind]}</td>
+                <td>
+                  {first && +first < +period ? periodText(first) + '至' : ''}
+                  {periodText(period)}
+                </td>
+                <td>{countText(+n)}</td>
+                <td>{auditAmount(dr)}</td>
+                <td>{auditAmount(cr)}</td>
+                <td className={diff ? 'warn' : ''}>{delta}</td>
+                <td>{extra}</td>
+              </tr>
+            )
+          },
+        )}
+      </tbody>
+    </table>
+  )
+}
 export function Report({ t }: { t: Trial }) {
+  const groups = t.modes?.[t.mode ?? '更新']?.breakdown ?? []
   return (
     <div className="trial">
       <b>
         {t.org || '单位待确认'}　{t.book || '账簿待确认'} ·{' '}
         {t.saved && '导入前'}
-        {t.failed ? '试算待处理 ' + t.failed + ' 项' : '试算无待处理事项'}
+        {t.failed
+          ? '试算待处理 ' + countText(t.failed) + ' 项'
+          : '试算无待处理事项'}
       </b>
-      {!!t.uncertain && <p>有 {t.uncertain} 行的日期或金额不完整，请复核。</p>}
+      {!!t.failed && (
+        <div className="trial-hint">
+          {!t.saved && (
+            <div>
+              以下为导入前体检提醒，不是导入报错，不影响正常导入。可直接点“确认导入”，导完在左侧“勾稽体检”中逐项核实或一键标为已核实。
+            </div>
+          )}
+          <strong>
+            {groups
+              .map(
+                ([item, n]) =>
+                  item +
+                  ' ' +
+                  countText(+n) +
+                  (item === '疑似重复' ? ' 组' : ' 项'),
+              )
+              .join(' · ')}
+          </strong>
+        </div>
+      )}
+      {!!t.uncertain && (
+        <p>有 {countText(t.uncertain)} 行的日期或金额不完整，请复核。</p>
+      )}
       {!!t.unmapped && (
         <p className="warn">
           还有 {t.unmapped} 个科目未映射，报表和分析可能不完整。请到“财务报表 →
@@ -123,23 +221,30 @@ export function Report({ t }: { t: Trial }) {
       )}
       {!!t.pending && <p>{t.pending} 条旧勾选已挂起，请到体检页核对。</p>}
       {t.saved && (
-        <p>已写入（类别、原始期间、行数）　{t.saved.map(format).join(' / ')}</p>
+        <p>
+          已写入（类别、原始期间、行数）　
+          {t.saved
+            .map(([k, p, n]) => format([k, p, countText(+n)]))
+            .join(' / ')}
+        </p>
       )}
       <div className="compare">
-        <div>
-          <b>
-            本批　原始期间 / 有效行 / 借 / 贷 / 期末净额 / 来源序号 / 起始期 /
-            覆盖 / 已含调整期
-          </b>
-          {t.totals.map((r, i) => (
-            <div key={i}>{format(r)}</div>
-          ))}
-        </div>
+        <Totals rows={t.totals} />
         {!!t.overlap.length && (
           <div className="warn">
             <b>原账重叠　原始期间 / 行 / 借 / 贷 / 期末净额 / 起始期</b>
-            {t.overlap.map((r, i) => (
-              <div key={i}>{format(r)}</div>
+            {t.overlap.map(([kind, p, n, dr, cr, end, first], i) => (
+              <div key={i}>
+                {format([
+                  kind,
+                  p,
+                  countText(+n),
+                  auditAmount(dr),
+                  auditAmount(cr),
+                  auditAmount(end),
+                  first,
+                ])}
+              </div>
             ))}
           </div>
         )}
@@ -147,7 +252,11 @@ export function Report({ t }: { t: Trial }) {
       {!!t.changes?.length && (
         <p className="warn">
           逐行比对（类别、期间、旧版减少、新版增加，修改按一减一增）　
-          {t.changes.map(format).join(' / ')}
+          {t.changes
+            .map(([k, p, old, next, first]) =>
+              format([k, p, countText(+old), countText(+next), first]),
+            )
+            .join(' / ')}
         </p>
       )}
       {!!t.cumulative.length && (
@@ -155,14 +264,32 @@ export function Report({ t }: { t: Trial }) {
           累计表有交叉，不能只补部分月份。{t.cumulative.map(format).join('，')}
         </p>
       )}
-      <p>按整张凭证排除　{t.excluded.map(format).join('、') || '无'}</p>
+      <p>
+        按整张凭证排除{'　'}
+        {t.excluded
+          .map(([reason, n]) => reason + ' ' + countText(+n))
+          .join('、') || '无'}
+      </p>
+      {groups.some(([item]) => item === '疑似重复') && (
+        <p>
+          疑似重复表示同一张凭证里有多行科目、金额、摘要与辅助完全相同的分录。软件已全部保留原记录，绝不擅自删除，导入后可双击查看原凭证核实。
+        </p>
+      )}
       <div className="checks">
         {t.checks.map((r, i) => (
           <span
             className={['有差异', '待核实'].includes(r[7]) ? 'warn' : ''}
             key={i}
           >
-            {r[7]}　{format(r.slice(0, 5))}
+            {r[7]} ·{' '}
+            {[
+              r[1],
+              r[4] ? voucherText(r[4]) : periodText(r[0]),
+              r[3],
+              checkText(r[2]),
+            ]
+              .filter(Boolean)
+              .join('　')}
           </span>
         ))}
       </div>
@@ -226,7 +353,7 @@ export function ImportPanel({
   const result = preview?.modes?.[mode]
   const t =
     preview && result
-      ? { ...preview, failed: result.failed, checks: result.checks }
+      ? { ...preview, mode, failed: result.failed, checks: result.checks }
       : preview
   const [edited, setEdited] = useState(false)
   const c = cards[index]
@@ -365,7 +492,9 @@ export function ImportPanel({
                 ?.scrollIntoView({ block: 'start' })
             }
           >
-            {t.failed ? '试算待处理 ' + t.failed + ' 项' : '查看试算结果'}
+            {t.failed
+              ? '试算待处理 ' + countText(t.failed) + ' 项'
+              : '查看试算结果'}
           </button>
         )}
         <button onClick={close}>取消</button>
@@ -831,10 +960,12 @@ export function ImportPanel({
                 {mode}试算 ·{' '}
                 {result &&
                   '拟写入 ' +
-                    result.saved.reduce((n, r) => n + Number(r[3]), 0) +
+                    countText(
+                      result.saved.reduce((n, r) => n + Number(r[3]), 0),
+                    ) +
                     ' 行 · '}
                 {t.failed
-                  ? '已暂停自动导入，请复核差异或待核实事项'
+                  ? '有体检提醒，可在导入后核实'
                   : overlap
                     ? '期间重叠，需手动确认导入方式'
                     : t.direct

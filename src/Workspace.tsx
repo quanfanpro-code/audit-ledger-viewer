@@ -526,12 +526,21 @@ export function Workspace({
   })
   useEffect(() => {
     if (!book) return
-    const refreshBook = () =>
+    const refreshBook = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.pending != null) {
+        const { revision, pending } = event.detail
+        if (revision > book.revision) {
+          count((x) => ({ ...x, checks: pending }))
+          setBook({ ...book, revision })
+        }
+        return
+      }
       void call<Book>('info')
         .then((next) => {
           if (next?.path === book.path) setBook(next)
         })
         .catch((e) => err(String(e)))
+    }
     window.addEventListener('ledger-revision', refreshBook)
     return () => window.removeEventListener('ledger-revision', refreshBook)
   }, [book])

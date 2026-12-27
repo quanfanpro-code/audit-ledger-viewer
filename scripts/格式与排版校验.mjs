@@ -5,6 +5,11 @@ const fmt = await import('../src/format.ts').catch((e) => {
 })
 assert.equal(typeof fmt.amount, 'function', '缺少统一金额格式化工具')
 const { amount, percent, points, uppercase } = fmt
+assert.equal(fmt.voucherText('[202503,"记","10"]'), '2025年3月 记-10')
+assert.equal(fmt.voucherText('["2026-AA","记","10"]'), '2026-AA 记-10')
+assert.equal(fmt.checkText('差额 11234.0050'), '差额 11,234.0050')
+assert.equal(fmt.checkText('客户:1001.01 待核'), '客户:1001.01 待核')
+assert.equal(fmt.checkText('35703 行，保留原记录'), '35,703 行，保留原记录')
 assert.equal(amount(1234567.895).text, '1,234,567.90')
 assert.deepEqual(
   ['元', '万元', '百万元', '亿元'].map(
