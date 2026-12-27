@@ -172,7 +172,13 @@ impl Session {
         }
         let changed = matches!(
             op,
-            "restorePending" | "commit" | "config" | "tags" | "patchMapping" | "partyImport"
+            "restorePending"
+                | "commit"
+                | "config"
+                | "tags"
+                | "patchMapping"
+                | "partyImport"
+                | "manual"
         ) || op == "analysisPrefs" && a["save"] == true
             || op == "reports"
                 && a["readOnly"] != true
@@ -301,7 +307,7 @@ impl Session {
             "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
-            "auditOverview" => audit::overview(c),
+            "auditOverview" | "auditMembers" | "auditPage" => audit_read(c, op, &a, self.revision),
             "tags" => {
                 let tx = c.transaction()?;
                 let result = crate::closing::edit(&tx, &a)?;
@@ -358,7 +364,7 @@ impl Session {
                     audit::refresh_where(&tx, &format!("code={}", query::quote(key)))?;
                 }
                 tx.commit()?;
-                self.summary()
+                Ok(Value::Null)
             }
             "pack" => {
                 if let Some(p) = dialog()
@@ -548,10 +554,43 @@ impl Session {
         }
     }
 }
+fn audit_read(c: &Connection, op: &str, a: &Value, revision: u64) -> Result<Value> {
+    ensure!(
+        op == "auditOverview" || a["revision"].as_u64() == Some(revision),
+        "账套已更新，请重新查询体检事项"
+    );
+    let mut result = match op {
+        "auditOverview" => audit::overview(c)?,
+        "auditPage" => query::audit_page(c, a)?,
+        _ => audit::members(c, a)?,
+    };
+    result["revision"] = json!(revision);
+    Ok(result)
+}
+
 #[tauri::command]
 pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Value, String> {
     let desk = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if matches!(op.as_str(), "auditOverview" | "auditPage" | "auditMembers") {
+            // 在锁内固定只读快照，查询和组装分页结果时不占用账套会话。
+            let read = || -> Result<Value> {
+                let session = desk
+                    .inner
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("账套会话异常"))?;
+                let revision = session.revision;
+                ensure!(session.db.is_some(), "请先打开账套");
+                let c = Connection::open_with_flags(
+                    &session.path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                c.execute_batch("BEGIN;SELECT version FROM schema_version")?;
+                drop(session);
+                audit_read(&c, &op, &a, revision)
+            };
+            return read().map_err(|e| format!("{e:#}"));
+        }
         desk.inner
             .lock()
             .map_err(|_| "账套会话异常".to_string())?
@@ -1007,4 +1046,22 @@ mod stage3 {
         let bytes = selection.render(c, false, |_| Ok(())).unwrap();
         assert!(bytes.starts_with(b"PK"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn g02_保存配置仅在清缓存后生成摘要() {
+    let mut s = Session::default();
+    s.db = Some(
+        db::open(&std::env::temp_dir().join(format!("配置回归-{}.auditbook", std::process::id())))
+            .unwrap(),
+    );
+    let desk = Desk::default();
+    assert!(s
+        .execute("config", json!({"单位":"甲"}), &desk)
+        .unwrap()
+        .is_null());
+    let info = s.act("config", json!({"单位":"乙"}), &desk).unwrap();
+    assert_eq!(info["revision"], 1);
+    assert_eq!(info["org"], "乙");
 }

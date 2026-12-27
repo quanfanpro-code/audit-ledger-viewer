@@ -185,9 +185,7 @@ fn upgrade_data(c: &Connection) -> Checked<()> {
         let Ok((s, mut card)) = importer::raw(c, src) else {
             continue;
         };
-        if matches!(card.kind.as_str(), "J" | "A") {
-            importer::mapping::paired_headers(&mut card);
-        }
+        importer::mapping::paired_headers(&mut card);
         if importer::parse::stage(
             c,
             &s,
@@ -236,8 +234,10 @@ fn upgrade_data(c: &Connection) -> Checked<()> {
         .into_iter()
         .map(|r| r[0].parse())
         .collect::<Result<_, _>>()?;
-    audit::link(c, &periods)?;
-    c.execute_batch("UPDATE entries AS e SET (dims,main,party,link,extra)=(SELECT dims,main,party,link,extra FROM original WHERE id=e.id) WHERE id NOT IN(SELECT id FROM clean)")?;
+    audit::link(c, &periods, true)?;
+    ensure!(sets(c,"SELECT j.id FROM entries j JOIN relink USING(id) WHERE j.k='J' AND j.extra IS NOT coalesce(
+        (SELECT group_concat(a.dims,'；' ORDER BY a.id) FROM entries a WHERE a.k='A' AND a.link=j.id),'') LIMIT 1")?.is_empty(),"主账附加信息与辅助关联不一致");
+    c.execute_batch("DROP TABLE relink")?;
     crate::closing::scan(c, "1")?;
     crate::reclass::upgrade(c)?;
     for r in sets(

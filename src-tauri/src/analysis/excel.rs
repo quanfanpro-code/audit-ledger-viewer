@@ -15,7 +15,11 @@ fn write(s: &mut Worksheet, y: u32, x: u16, n: &Node, refs: Option<Vec<String>>)
         };
         s.write_string(y, x, raw)?;
     } else if let Some(args) = refs.filter(|_| !n.op.is_empty()) {
-        let body = expression(&n.op, &args);
+        let mut body = expression(&n.op, &args);
+        // 按账套金额精度消除浮点尾差，避免零差额在排名和同比中变为非零。
+        if n.name == "平衡差额" && n.op == "sub" {
+            body = format!("ROUND({body},4)");
+        }
         let check = if args.is_empty() {
             body
         } else {
@@ -515,6 +519,13 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
     };
     let rows: Vec<Vec<String>> = serde_json::from_value(a["rows"].clone())?;
 
+    let report_info = |j: usize| {
+        if meta[j]["catalog"].is_object() {
+            &meta[j]
+        } else {
+            arr(&a["metadata"]).get(j - 1).unwrap_or(a)
+        }
+    };
     for (i, row) in rows.iter().enumerate() {
         ensure!(row.len() == headers.len(), "第{}行列数不符", i + 1);
         t.names.push(row[0].clone());
@@ -569,6 +580,16 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
                 g.0[id].percent = true;
                 g.0[id].unsafe_num = false;
                 id
+            } else if report && meta[j]["formulaRole"].is_null() {
+                let info = report_info(j);
+                let point = bs.then(|| {
+                    if h == "年初" || meta[j]["role"] == "opening" {
+                        info["coverage"]["from"].as_i64().unwrap_or_default() - 1
+                    } else {
+                        info["coverage"]["to"].as_i64().unwrap_or_default()
+                    }
+                });
+                g.report_input(info, &row[0], &row[0], &clean, point)
             } else if numeric {
                 g.input(&row[0], &clean)
             } else {
@@ -661,12 +682,7 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
                 .enumerate()
                 .map(|(i, k)| (k.clone(), t.rows[i][j]))
                 .collect::<Map<_, _>>();
-            let m = &meta[j + 1];
-            let info = if m["catalog"].is_object() {
-                m
-            } else {
-                arr(&a["metadata"]).get(j).unwrap_or(a)
-            };
+            let info = report_info(j + 1);
             if let Some(inputs) = info["inputs"].as_object() {
                 for (k, v) in inputs {
                     ids.entry(k.clone()).or_insert_with(|| g.input(k, strv(v)));
@@ -676,7 +692,7 @@ fn table(g: &mut Graph, a: &Value) -> Result<Sheet> {
             if a["metadata"].is_null() && a["forms"].is_object() {
                 r["settings"] = json!({"forms":a["forms"]})
             }
-            connect(g, &ids, &r, true)?;
+            connect(g, &mut ids, &r, true)?;
         }
     } else if monthly {
         for (j, m) in meta.iter().enumerate().skip(1) {

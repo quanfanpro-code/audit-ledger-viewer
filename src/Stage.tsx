@@ -62,6 +62,8 @@ export type Report = {
     dr: string
     cr: string
   }[]
+  missingIncome: string[]
+  reliability: Record<string, Record<string, string>>
   baseRev: string
   coverage: { from: number; to: number; ok: boolean; label: string }
   inputs: Record<string, string>
@@ -93,6 +95,7 @@ type Drill = {
   voucher?: string
   code?: string
   aux?: string
+  exactAux?: boolean
   from?: number
   to?: number
   side?: string

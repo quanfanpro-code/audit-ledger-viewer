@@ -164,6 +164,7 @@ pub fn apply(
     unavailable: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
     let aux = balance::for_reclass(c, q)?.rows;
+    let (aliases, _) = crate::analysis::active_aliases(c)?;
     let mut out = vec![];
     let mut used = BTreeSet::new();
     let mut granularities = BTreeMap::new();
@@ -203,10 +204,11 @@ pub fn apply(
                     "{p} {code} 合同与普通规则重复使用同一来源"
                 )
             }
-            let mut objects = BTreeMap::<String, (i64, Option<i64>, bool, String)>::new();
+            let mut objects = BTreeMap::<String, (i128, Option<i128>, bool, String)>::new();
+            let mut legacy = BTreeMap::<String, BTreeSet<String>>::new();
             let mut has_party = false;
             let mut has_aux = false;
-            let mut sum = 0;
+            let mut sum = 0i128;
             let mut unknown = false;
             for a in aux.iter().filter(|a| a[0] == *code) {
                 if a[13].contains(balance::SOURCE) {
@@ -238,11 +240,37 @@ pub fn apply(
                 }
                 has_party |= !party.is_empty();
                 let id = part(dims, &["合同"]).unwrap_or("");
+                let qualified = dims
+                    .split('；')
+                    .find(|part| {
+                        part.split_once(':').is_some_and(|(k, v)| {
+                            v == party
+                                && (k == main
+                                    || main.is_empty() && crate::importer::parse::party_kind(k))
+                        })
+                    })
+                    .or_else(|| {
+                        dims.split('；').find(|part| {
+                            part.split_once(':').is_some_and(|(k, v)| {
+                                v == party && crate::importer::parse::party_kind(k)
+                            })
+                        })
+                    })
+                    .unwrap_or(party);
                 let obj = if contract {
                     format!("{party} / {id}")
+                } else if let Some((identity, _)) = aliases.get(&format!("{}:{qualified}", p / 100))
+                {
+                    format!("合并:{identity}")
                 } else {
-                    party.to_string()
+                    qualified.to_owned()
                 };
+                if !contract && !party.is_empty() {
+                    legacy
+                        .entry(party.to_owned())
+                        .or_default()
+                        .insert(obj.clone());
+                }
                 let open = p % 100 == 0;
                 let b = signed(a, if open { 4 } else { 8 })?;
                 let Some(n) = b else {
@@ -250,11 +278,11 @@ pub fn apply(
                     continue;
                 };
                 let row = objects.entry(obj).or_default();
-                row.0 += n;
-                sum += n;
+                row.0 += i128::from(n);
+                sum += i128::from(n);
                 row.2 |= contract && (id.is_empty() || party.is_empty());
                 if let Some(tax) = part(dims, &["增值税", "税额"]) {
-                    row.1 = Some(row.1.unwrap_or(0) + val(tax)?)
+                    row.1 = Some(row.1.unwrap_or(0) + i128::from(val(tax)?))
                 }
                 row.3 = if contract {
                     if id.is_empty() {
@@ -263,7 +291,7 @@ pub fn apply(
                         id.into()
                     }
                 } else {
-                    party.to_owned()
+                    qualified.to_owned()
                 };
             }
             let mut missing_aux = false;
@@ -275,24 +303,42 @@ pub fn apply(
                 objects.insert(
                     String::new(),
                     (
-                        raw[code],
+                        i128::from(raw[code]),
                         None,
                         contract || missing_aux || has_aux && (!has_party || unknown),
                         String::new(),
                     ),
                 );
-            } else if sum != raw[code] {
-                objects.entry(String::new()).or_default().0 += raw[code] - sum;
+            } else if sum != i128::from(raw[code]) {
+                objects.entry(String::new()).or_default().0 += i128::from(raw[code]) - sum;
                 unknown = true
             }
-            if (missing_aux || unknown) && !objects.values().any(|(n, _, _, _)| n.signum() == g.dir)
+            if (missing_aux || unknown)
+                && !objects
+                    .values()
+                    .any(|(n, _, _, _)| n.signum() == i128::from(g.dir))
             {
                 block(dest);
             }
             if missing_aux || unknown {
                 warnings.insert(format!("{p} {code} 重分类待核，分户余额缺失或与总账不符"));
             }
+            let mut old_keys = BTreeMap::<String, Vec<String>>::new();
+            let mut ambiguous = BTreeSet::new();
+            for (text, keys) in legacy {
+                if keys.len()==1 {
+                    old_keys.entry(keys.into_iter().next().unwrap()).or_default().push(text);
+                }else if c.query_row("SELECT EXISTS(SELECT 1 FROM adjustments WHERE yr=? AND version=? AND point=? AND code=? AND object=?)",params![p/100,v,p,code,text],|r|r.get::<_,bool>(0))?{
+                    warnings.insert(format!("{p} {code} 旧重分类对象 {text} 对应多个辅助类别，已停用，请复核"));
+                    ambiguous.extend(keys);
+                }
+            }
             for (obj, (n, tax, uncertain, aux_filter)) in objects {
+                let n = i64::try_from(n).context("重分类分户余额超限")?;
+                let tax = tax
+                    .map(i64::try_from)
+                    .transpose()
+                    .context("重分类税额超限")?;
                 if n.signum() != g.dir {
                     continue;
                 }
@@ -301,7 +347,29 @@ pub fn apply(
                     "{p} {code} {obj} 跨组重复转出"
                 );
                 let key = json!([p, code, obj]);
-                let data:Option<String>=c.query_row("SELECT data FROM adjustments WHERE yr=? AND version=? AND point=? AND code=? AND object=?",params![p/100,v,p,code,obj],|r|r.get(0)).optional()?;
+                let load = |k: &str| {
+                    c.query_row("SELECT data FROM adjustments WHERE yr=? AND version=? AND point=? AND code=? AND object=?",params![p/100,v,p,code,k],|r|r.get::<_,String>(0)).optional()
+                };
+                let mut data = load(&obj)?;
+                let mut legacy_id = Value::Null;
+                if data.is_none() {
+                    if let Some(keys) = old_keys.get(&obj) {
+                        for k in keys {
+                            if let Some(old) = load(k)? {
+                                if keys.len() == 1 && !obj.starts_with("合并:") {
+                                    data = Some(old);
+                                    legacy_id = json!([p, code, k]);
+                                } else {
+                                    warnings.insert(format!(
+                                        "{p} {code} 旧重分类对象已归并，已停用，请复核"
+                                    ));
+                                    ambiguous.insert(obj.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let available = n.checked_abs().context("重分类可转金额超限")?;
                 let edit: Value = serde_json::from_str(data.as_deref().unwrap_or("null"))?;
                 let chosen = edit["target"]
                     .as_str()
@@ -320,21 +388,22 @@ pub fn apply(
                     Some(0)
                 };
                 let tax = vat.unwrap_or(0);
-                ensure!(tax >= 0 && tax <= n.abs(), "税额超出可转余额");
+                ensure!(tax >= 0 && tax <= available, "税额超出可转余额");
                 let explicit = edit["amount"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(val)
                     .transpose()?;
                 let pending = (uncertain
+                    || ambiguous.contains(&obj)
                     || unknown
                     || has_party && obj.is_empty()
                     || vat.is_none()
                     || to == "合同负债" && !contract)
                     && explicit.is_none();
-                let amt = explicit.unwrap_or(n.abs() - tax);
+                let amt = explicit.unwrap_or(available - tax);
                 ensure!(
-                    amt >= 0 && amt <= n.abs() - tax,
+                    amt >= 0 && amt <= available - tax,
                     "{code} {obj} 累计转出超过原可转余额"
                 );
                 let included = !pending && edit["include"].as_bool().unwrap_or(true);
@@ -346,14 +415,19 @@ pub fn apply(
                     ));
                 }
                 if included {
-                    *t.entry(r.item.clone()).or_default() -=
-                        (amt + tax) * g.dir * cat[&r.item].side;
-                    *t.entry(to.into()).or_default() += amt;
+                    let from = i64::try_from(
+                        -(i128::from(amt) + i128::from(tax))
+                            * i128::from(g.dir)
+                            * i128::from(cat[&r.item].side),
+                    )
+                    .context("重分类转出金额超限")?;
+                    crate::reports::put(t, &r.item, from)?;
+                    crate::reports::put(t, to, amt)?;
                     if tax != 0 {
-                        *t.entry("其他流动负债".into()).or_default() += tax;
+                        crate::reports::put(t, "其他流动负债", tax)?;
                     }
                 }
-                out.push(json!({"id":key,"point":p,"group":g.group,"code":code,"source":r.item,"object":obj,"aux":aux_filter,"target":chosen,"item":to,"dir":g.dir,"available":money(n.abs()),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
+                out.push(json!({"id":key,"legacyId":legacy_id,"point":p,"group":g.group,"code":code,"source":r.item,"object":obj,"aux":aux_filter,"target":chosen,"item":to,"dir":g.dir,"available":money(available),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
             }
         }
     }

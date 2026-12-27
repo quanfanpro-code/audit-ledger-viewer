@@ -436,6 +436,7 @@ impl Batch {
         if mode == "更新" {
             audit::suspend_duplicates(&tx)?;
         }
+        let before = audit::affected_marks(tx)?;
         crate::closing::before(&tx)?;
         // 只有替换旧分录才使已经覆盖该期的余额失效。新余额随后再写入。
         tx.execute_batch("UPDATE entries AS b SET cover=-1 WHERE k IN ('B','H') AND EXISTS(
@@ -461,9 +462,10 @@ impl Batch {
                 }
             }
         }
-        audit::link(tx, &affected)?;
+        audit::link(tx, &affected, false)?;
         // 人工记录的来源签名含独立辅助明细，必须先恢复主辅关联。
         crate::closing::after(&tx)?;
+        audit::supplement_marks(tx, &before)?;
         if mode == "更新" {
             audit::restore(&tx)?;
         }

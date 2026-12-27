@@ -62,7 +62,7 @@ export const Reclass = withPeriods((p) => {
       live = false
     }
   }, [year, p.revision])
-  if (!data)
+  if (!data || (busy && !edit))
     return (
       <div className="stage">
         <div className="band">{error || '正在读取重分类…'}</div>
@@ -118,10 +118,13 @@ export const Reclass = withPeriods((p) => {
         from,
         to,
         version: saved.version,
+        baseRev: saved.baseRev,
         reclass: enabled,
         save: true,
         edits,
       })
+      // 等待新修订号的数据，避免在旧清单上选户后又被刷新清空。
+      set(undefined)
       reset()
     } catch (e) {
       warn(String(e))
@@ -212,6 +215,13 @@ export const Reclass = withPeriods((p) => {
         {opening ? '年初' : to + ' 期末'} {message}
       </div>
       {error && <div className="fault">{error}</div>}
+      {after.warnings
+        .filter((w) => w.includes('旧重分类'))
+        .map((w) => (
+          <div className="fault" key={w}>
+            {w}
+          </div>
+        ))}
       {!hide && (
         <div style={{ maxHeight: '29vh', overflow: 'auto', flexShrink: 0 }}>
           <table>
@@ -448,11 +458,9 @@ export const Reclass = withPeriods((p) => {
                   <Money v={include ? v.amount : 0} /> 税 <Money v={v.tax} />
                 </div>
               ))}
+              {!saved.settings.enabled && <p>确认应用将同时启用往来重分类。</p>}
               <button onClick={() => review(false)}>返回修改</button>
-              <button
-                disabled={busy}
-                onClick={() => save(saved.settings.enabled, change)}
-              >
+              <button disabled={busy} onClick={() => save(true, change)}>
                 确认应用
               </button>
             </>

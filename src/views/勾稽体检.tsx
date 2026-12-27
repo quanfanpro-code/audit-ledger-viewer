@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Props } from '../Stage'
-import { readAll, type Info } from '../Workspace'
 import { call } from '../Import'
 import { exportSheet } from '../components/报表归属'
 type Source = {
@@ -25,7 +24,10 @@ type Evidence = string[] & {
   rowCount?: number
   proof?: boolean[]
   parent?: string
-  members?: string[][]
+  memberCount?: number
+  prior?: string
+  current?: string
+  possibleRecode?: string
   delta?: string
   cover?: number
   included?: string[]
@@ -66,7 +68,12 @@ type Group = {
   count: number
   rowCount: number
 }
-type Overview = { groups: Group[]; coverage: string[][]; pending: number }
+type Overview = {
+  revision: number
+  groups: Group[]
+  coverage: string[][]
+  pending: number
+}
 const amounts =
   '余额表借方 余额表贷方 序时账借方 序时账贷方 借方差额 贷方差额'.split(' ')
 function OverviewTable({
@@ -171,6 +178,90 @@ function OverviewTable({
     </section>
   )
 }
+const pageSize = 100
+type IssuePage = {
+  revision: number
+  rows: { cells: string[]; [key: string]: unknown }[]
+  hasMore: boolean
+}
+type MemberPage = {
+  revision: number
+  issueId: number
+  members: [number, number | null, number | null, string][]
+  nextAfterId: number
+  hasMore: boolean
+}
+const expired = '账套已更新，请刷新体检后重新展开'
+function Members({
+  issueId,
+  revision,
+  source,
+  refresh,
+}: {
+  issueId: number
+  revision: number
+  source: Props['source']
+  refresh: () => void
+}) {
+  const [pages, move] = useState([0])
+  const [data, set] = useState<MemberPage>()
+  const [error, warn] = useState('')
+  useEffect(() => {
+    let live = true
+    set(undefined)
+    call<MemberPage>('auditMembers', {
+      issueId,
+      revision,
+      afterId: pages.at(-1),
+      limit: pageSize,
+    })
+      .then((v) => {
+        if (!live) return
+        if (v.revision !== revision || v.issueId !== issueId) refresh()
+        else set(v)
+      })
+      .catch((e) => {
+        if (!live) return
+        if (String(e).includes('账套已更新')) refresh()
+        else warn(String(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [issueId, revision, pages])
+  if (!data) return <div>{error || '正在读取分录…'}</div>
+  return (
+    <>
+      <div className="bar">
+        <button
+          disabled={pages.length === 1}
+          onClick={() => move(pages.slice(0, -1))}
+        >
+          上页分录
+        </button>
+        第 {pages.length} 页
+        <button
+          disabled={!data.hasMore}
+          onClick={() => move([...pages, data.nextAfterId])}
+        >
+          下页分录
+        </button>
+      </div>
+      <div style={{ overflow: 'auto', maxHeight: '32vh' }}>
+        {data.members.map(([id, src, line, raw]) => (
+          <div key={id}>
+            {raw} · 分录 {id}{' '}
+            {src != null && line != null && (
+              <button onClick={() => source(String(src), String(line))}>
+                来源 {src} 第 {line} 行
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    </>
+  )
+}
 export function Checks(p: Props) {
   const [overview, summary] = useState<Overview>()
   const [item, open] = useState('')
@@ -180,39 +271,45 @@ export function Checks(p: Props) {
     [msg, say] = useState(''),
     [query, find] = useState(''),
     [offset, skip] = useState(0)
+  const [more, next] = useState(false)
+  const [again, retry] = useState(0)
+  const [busy, wait] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
+  const version = useRef(p.revision)
+  function refresh() {
+    show(undefined)
+    summary(undefined)
+    skip(0)
+    say(expired)
+    retry((v) => v + 1)
+  }
   useEffect(() => {
     let live = true
-    async function load() {
-      if (!item) {
-        const data = await call<Overview>('auditOverview')
-        if (live) summary(data)
-        return
-      }
-      const tabId = p.tabId
-      const info = await call<Info>('query', {
-          tabId,
-          q: { page: '体检', auditItem: item },
-        }),
-        list = await readAll(tabId, info)
-      if (!live) return
-      set(list)
-    }
-    if (p.visible) load().catch((e) => live && say(String(e)))
+    if (version.current !== p.revision)
+      say('账套已更新，体检已刷新，请重新展开事项。')
+    version.current = p.revision
+    summary(undefined)
+    show(undefined)
+    skip(0)
+    if (p.visible)
+      call<Overview>('auditOverview')
+        .then((v) => {
+          if (!live) return
+          if (v.revision !== p.revision) {
+            window.dispatchEvent(new Event('ledger-revision'))
+            say(expired)
+          } else summary(v)
+        })
+        .catch((e) => live && say(String(e)))
     return () => {
       live = false
     }
-  }, [p.visible, p.revision, item])
+  }, [p.visible, p.revision, again])
   useEffect(() => {
     if (selected) dialog.current?.showModal()
   }, [selected])
-  if (!item)
-    return overview ? (
-      <OverviewTable data={overview} estimate={!!p.estimate} open={open} />
-    ) : (
-      <div className="band">{msg || '正在读取体检总览…'}</div>
-    )
   const flow = item === '账表发生核对'
+  const cross = item === '辅助跨年衔接'
   const headers = [
     '核对项目',
     '期间',
@@ -220,6 +317,7 @@ export function Checks(p: Props) {
     ...(flow ? amounts : ['账簿金额', '对照金额', '差额']),
     '状态',
     '结果与依据',
+    ...(cross ? ['上年辅助对象', '本年辅助对象'] : []),
     '涉及行数',
     '编号',
     '来源',
@@ -234,6 +332,7 @@ export function Checks(p: Props) {
       : [r.bookAmount ?? '', r.refAmount ?? '', r.delta ?? '']),
     r.status ?? '',
     r[2],
+    ...(cross ? [r.prior ?? '', r.current ?? ''] : []),
     String(r.rowCount ?? ''),
     String(r.issueId ?? ''),
     r.bookSource
@@ -242,11 +341,72 @@ export function Checks(p: Props) {
         sources(r.refSource, r.refSources)
       : r.slice(7, 9).join(' '),
   ]
-  const list = rows.filter(
-    (r) =>
-      (!filter || r.status === states[filter]) &&
-      (!query || cols(r).join(' ').includes(query)),
+  async function read(start: number, all: boolean, live: () => boolean) {
+    const revision = overview!.revision
+    const result: Evidence[] = []
+    let at = start
+    while (live()) {
+      const page = await call<IssuePage>('auditPage', {
+        revision,
+        auditItem: item,
+        auditStatus: filter ? states[filter] : '',
+        offset: at,
+        limit: all ? 500 : pageSize,
+      })
+      if (!live() || page.revision !== revision) throw Error(expired)
+      for (const { cells, ...meta } of page.rows) {
+        const r = Object.assign(cells, meta) as Evidence
+        if (!query || cols(r).join(' ').includes(query)) result.push(r)
+      }
+      if (!all || !page.hasMore || !page.rows.length)
+        return { result, hasMore: page.hasMore }
+      at += page.rows.length
+    }
+    throw Error(expired)
+  }
+  useEffect(() => {
+    let live = true
+    set([])
+    next(false)
+    show(undefined)
+    if (!item || !p.visible || !overview || overview.revision !== p.revision)
+      return
+    wait(true)
+    const timer = setTimeout(
+      () => {
+        read(query ? 0 : offset, !!query, () => live)
+          .then(({ result, hasMore }) => {
+            if (!live) return
+            set(result)
+            next(hasMore)
+          })
+          .catch((e) => {
+            if (!live) return
+            if (String(e).includes('账套已更新')) refresh()
+            else say(String(e))
+          })
+          .finally(() => live && wait(false))
+      },
+      query ? 300 : 0,
+    )
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+  }, [p.visible, p.revision, overview, item, filter, query, query ? 0 : offset])
+  if (!overview)
+    return (
+      <div className="band">
+        {msg || '正在读取体检总览…'}
+        {msg && <button onClick={() => retry(again + 1)}>刷新体检</button>}
+      </div>
+    )
+  if (!item)
+    return <OverviewTable data={overview} estimate={!!p.estimate} open={open} />
+  const list = (query ? rows.slice(offset, offset + pageSize) : rows).filter(
+    (r) => !filter || r.status === states[filter],
   )
+  const hasMore = query ? offset + pageSize < rows.length : more
   return (
     <section className="stage">
       <div className="bar">
@@ -283,17 +443,22 @@ export function Checks(p: Props) {
             skip(0)
           }}
         />
-        {list.length} 项<div className="spacer" />
+        {busy ? '读取中…' : '本页 ' + list.length + ' 项'}
+        <div className="spacer" />
         <button
+          disabled={busy}
           onClick={() =>
-            exportSheet(p.tabId, {
-              title: '勾稽体检',
-              headers,
-              rows: list.map(cols),
-              colMeta: headers.map((_, j) => ({
-                role: numeric(j) ? 'amount' : 'text',
-              })),
-            })
+            read(0, true, () => version.current === overview.revision)
+              .then(({ result }) =>
+                exportSheet(p.tabId, {
+                  title: '勾稽体检',
+                  headers,
+                  rows: result.map(cols),
+                  colMeta: headers.map((_, j) => ({
+                    role: numeric(j) ? 'amount' : 'text',
+                  })),
+                }),
+              )
               .then(say)
               .catch((e) => say(String(e)))
           }
@@ -304,6 +469,14 @@ export function Checks(p: Props) {
       <div className="band">
         双击查看依据和原账。账表发生差额＝余额表－序时账，跨年差额＝本年期初－上年期末。
         {msg}
+        <button
+          onClick={() => {
+            say('')
+            retry(again + 1)
+          }}
+        >
+          刷新体检
+        </button>
       </div>
       <div className="sheet">
         <table>
@@ -315,7 +488,7 @@ export function Checks(p: Props) {
             </tr>
           </thead>
           <tbody>
-            {list.slice(offset, offset + 200).map((r, i) => (
+            {list.map((r, i) => (
               <tr
                 key={i}
                 tabIndex={0}
@@ -346,15 +519,18 @@ export function Checks(p: Props) {
           </tbody>
         </table>
       </div>
-      {list.length > 200 && (
+      {(offset > 0 || hasMore) && (
         <div className="bar">
-          <button disabled={!offset} onClick={() => skip(offset - 200)}>
+          <button
+            disabled={!offset}
+            onClick={() => skip(Math.max(0, offset - pageSize))}
+          >
             上一页
           </button>
           {offset + 1}
           <button
-            disabled={offset + 200 >= list.length}
-            onClick={() => skip(offset + 200)}
+            disabled={!hasMore || busy}
+            onClick={() => skip(offset + list.length)}
           >
             下一页
           </button>
@@ -423,20 +599,22 @@ export function Checks(p: Props) {
                 .join(' · ')}
             </p>
           )}
-          {!!selected.members?.length && (
-            <details>
-              <summary>涉及分录 {selected.members.length} 行</summary>
-              {selected.members.map((m) => (
-                <p key={m[0]}>
-                  {m[3]} · 分录 {m[0]}{' '}
-                  <button onClick={() => p.source(String(m[1]), String(m[2]))}>
-                    来源 {m[1]} 第 {m[2]} 行
-                  </button>
-                </p>
-              ))}
-            </details>
+          {typeof selected.issueId === 'number' &&
+            (selected.memberCount ?? 0) > 0 &&
+            ['账表发生核对', '红冲归零', '疑似重复'].includes(item) && (
+              <details>
+                <summary>涉及分录 {selected.memberCount} 行</summary>
+                <Members
+                  issueId={selected.issueId}
+                  revision={overview.revision}
+                  source={p.source}
+                  refresh={refresh}
+                />
+              </details>
+            )}
+          {cross && selected.possibleRecode && (
+            <div>可能换码，待核实 · {selected.possibleRecode}</div>
           )}
-
           <div className="bar">
             {+selected[5] > 0 && (
               <button
@@ -448,30 +626,59 @@ export function Checks(p: Props) {
                 原表来源
               </button>
             )}
-            <button
-              onClick={() => {
-                const interval =
-                  selected.from !== selected.to ||
-                  (flow &&
-                    selected.to &&
-                    selected.rawPeriod === String(selected.to) &&
-                    selected.to % 100 <= 12)
-                show(undefined)
-                p.drill({
-                  voucher: selected[4],
-                  code: selected[3],
-                  ...(interval
-                    ? {
-                        from: selected.from,
-                        to: selected.to,
-                        adjustments: selected.adjustments,
-                      }
-                    : { from: 0, to: 0, rawPeriod: selected.rawPeriod }),
-                })
-              }}
-            >
-              查明细
-            </button>
+            {cross ? (
+              (['prior', 'current'] as const).map((k) => {
+                const aux = selected[k]
+                const prior = k === 'prior'
+                const month = prior ? selected.from : selected.to
+                if (!month || !aux) return null
+                return (
+                  <div key={k}>
+                    {aux}{' '}
+                    <button
+                      onClick={() => {
+                        show(undefined)
+                        p.drill({
+                          code: selected[3],
+                          aux,
+                          exactAux: true,
+                          from: month,
+                          to: month,
+                          adjustments: prior ? selected.adjustments : undefined,
+                        })
+                      }}
+                    >
+                      {prior ? '上年查明细' : '本年查明细'}
+                    </button>
+                  </div>
+                )
+              })
+            ) : (
+              <button
+                onClick={() => {
+                  const interval =
+                    selected.from !== selected.to ||
+                    (flow &&
+                      selected.to &&
+                      selected.rawPeriod === String(selected.to) &&
+                      selected.to % 100 <= 12)
+                  show(undefined)
+                  p.drill({
+                    voucher: selected[4],
+                    code: selected[3],
+                    ...(interval
+                      ? {
+                          from: selected.from,
+                          to: selected.to,
+                          adjustments: selected.adjustments,
+                        }
+                      : { from: 0, to: 0, rawPeriod: selected.rawPeriod }),
+                  })
+                }}
+              >
+                查明细
+              </button>
+            )}
             <button onClick={() => show(undefined)}>关闭</button>
           </div>
         </dialog>

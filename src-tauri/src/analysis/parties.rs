@@ -98,7 +98,11 @@ pub fn directory(c: &Connection) -> Result<Value> {
     }
     Ok(json!({"objects":all.values().collect::<Vec<_>>(),"candidates":candidates}))
 }
-pub fn validate(objects: &[Value], rows: &[Value], book: &str) -> Result<Aliases> {
+pub fn validate(
+    objects: &[impl std::borrow::Borrow<Value>],
+    rows: &[Value],
+    book: &str,
+) -> Result<Aliases> {
     let mut result = Aliases::new();
     let mut labels = Map::new();
     for row in rows {
@@ -116,6 +120,7 @@ pub fn validate(objects: &[Value], rows: &[Value], book: &str) -> Result<Aliases
         );
         let found = objects
             .iter()
+            .map(std::borrow::Borrow::borrow)
             .filter(|r| {
                 (row["year"].as_i64().unwrap_or(0) == 0 || row["year"] == r["year"])
                     && (strv(&row["type"]).is_empty() || row["type"] == r["type"])

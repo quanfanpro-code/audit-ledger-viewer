@@ -10,6 +10,7 @@ export async function call<T>(op: string, a: object = {}) {
       'patchMapping',
       'partyImport',
       'restorePending',
+      'manual',
     ].includes(op) ||
     (op === 'analysisPrefs' && write) ||
     (op === 'reports' && (write || 'edits' in a))

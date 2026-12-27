@@ -593,7 +593,31 @@ impl VoucherNav {
         )
     }
 }
+pub fn audit_page(c: &Connection, a: &Value) -> Result<Value> {
+    let q = Query {
+        page: "体检".into(),
+        audit_item: a["auditItem"].as_str().unwrap_or("").into(),
+        audit_status: a["auditStatus"].as_str().unwrap_or("").into(),
+        ..Default::default()
+    };
+    let limit = a["limit"].as_i64().unwrap_or(100);
+    let offset = a["offset"].as_i64().unwrap_or(0);
+    ensure!(
+        !q.audit_item.is_empty() && (1..=500).contains(&limit) && offset >= 0,
+        "请指定检查项目和有效分页范围"
+    );
+    let mut t = query_inner(c, &q, &format!(" LIMIT {} OFFSET {offset}", limit + 1))?;
+    let more = t.len() > limit as usize;
+    t.rows.truncate(limit as usize);
+    let mut page = t.page(c, 0)?;
+    page["hasMore"] = json!(more);
+    page["offset"] = json!(offset);
+    Ok(page)
+}
 pub fn query(c: &Connection, q: &Query) -> Result<Table> {
+    query_inner(c, q, "")
+}
+fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     let mut rules = vec![];
     if q.from > 0 {
         rules.push(format!("p>={}", q.from))
@@ -643,7 +667,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
             .split('|')
             .map(String::from)
             .collect();
-        t.rows=sets(c,&format!("SELECT coalesce(raw_period,rawp),item,result,code,v,src,line,s.file,s.sheet,json_patch(coalesce(evidence,'{{}}'),json_object('issueId',issues.rowid,'status',status,'groupKey',group_key,'rowCount',row_count,'rawPeriod',coalesce(raw_period,rawp),'drDelta',dr_delta,'crDelta',cr_delta)),p FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY status IN ('待核实','有差异') DESC,p,item",if period.is_empty(){"1"}else{&period}))?;
+        t.rows=sets(c,&format!("SELECT coalesce(raw_period,rawp),item,result,code,v,src,line,s.file,s.sheet,json_patch(json_remove(coalesce(evidence,'{{}}'),'$.members'),json_object('memberCount',coalesce(json_extract(evidence,'$.memberCount'),json_array_length(evidence,'$.members')),'issueId',issues.rowid,'status',status,'groupKey',group_key,'rowCount',row_count,'rawPeriod',coalesce(raw_period,rawp),'drDelta',dr_delta,'crDelta',cr_delta)),p FROM issues LEFT JOIN sources s ON s.id=src WHERE {} ORDER BY status IN ('待核实','有差异') DESC,p,item,issues.rowid{audit_limit}",if period.is_empty(){"1"}else{&period}))?;
         let sources = sets(c, "SELECT id,file,sheet FROM sources")?
             .into_iter()
             .map(|r| (r[0].clone(), r))
@@ -751,7 +775,7 @@ pub fn query(c: &Connection, q: &Query) -> Result<Table> {
                 && q.from == 0
                 && q.to == 0
         {
-            for mut r in sets(c,"SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','',rowid FROM pending")?{
+            for mut r in sets(c,&format!("SELECT '',kind||CASE WHEN kind IN ('分录','凭证') THEN '勾选待核' ELSE '待核' END,reason||summary,'','','','','','',rowid FROM pending ORDER BY rowid{audit_limit}"))?{
                 let id=r.pop().unwrap();
                 r.resize(15,String::new());
                 r.push(format!("挂起:{id}"));

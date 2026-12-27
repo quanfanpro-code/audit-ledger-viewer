@@ -2,7 +2,7 @@ use crate::db::{
     balance,
     query::{money, Query},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 pub fn read(c: &Connection, a: &Value) -> Result<Value> {
@@ -64,7 +64,11 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
             let net = if r[6].is_empty() || r[7].is_empty() {
                 String::new()
             } else {
-                money(crate::reports::val(&r[6])? - crate::reports::val(&r[7])?)
+                money(
+                    crate::reports::val(&r[6])?
+                        .checked_sub(crate::reports::val(&r[7])?)
+                        .context("月间净发生额超限")?,
+                )
             };
             rows.push(json!([
                 p, r[0], r[1], r[3], r[4], r[5], r[6], r[7], net, r[8], r[9], r[13]

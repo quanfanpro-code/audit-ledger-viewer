@@ -15,7 +15,7 @@ type Column = Report & {
   year: number
   presentationParts: unknown[]
   missingBalance: Record<string, string[]>
-  missingIncome: string[]
+  inactiveItems: string[]
 }
 type Data = { columns: Column[]; balance: string[][]; income: string[][] }
 function periodsOf(periods: string[]) {
@@ -136,6 +136,11 @@ function sheet(d: Data, bs: boolean) {
       inputs,
       catalog,
       presentationParts: c.presentationParts,
+      coverage: c.coverage,
+      missingBalance: c.missingBalance,
+      missingIncome: c.missingIncome,
+      inactiveItems: c.inactiveItems,
+      warnings: c.warnings,
     })
     rows.forEach((r, j) => r.push(d[bs ? 'balance' : 'income'][j][i + 1] ?? ''))
     if (i) {

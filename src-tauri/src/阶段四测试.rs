@@ -573,19 +573,49 @@ fn 十三版两表() {
                 json!(["项目", "本期"]),
             ),
         ] {
-            tabs.push(json!({"title":title,"headers":headers,"rows":a[k],"catalog":a["catalog"],"accounts":a["accounts"],"settings":a["settings"],"inputs":a["inputs"]}))
+            tabs.push(json!({"title":title,"headers":headers,"rows":a[k],"catalog":a["catalog"],"accounts":a["accounts"],"settings":a["settings"],"inputs":a["inputs"],"missingBalance":a["missingBalance"],"missingIncome":a["missingIncome"],"coverage":a["coverage"],"presentationParts":a["presentationParts"]}))
         }
         let file = out.join(format!("{v}.xlsx"));
         fs::write(&file, reports::workbook(&json!({"tables":tabs})).unwrap()).unwrap();
         let wb = read(&file).unwrap();
         assert_eq!(wb[0].sheet, "资产负债表");
         assert_eq!(wb[1].sheet, a["title"]);
+        use calamine::Reader;
+        let mut book = calamine::open_workbook_auto(&file).unwrap();
+        let formulas = book.worksheet_formula("资产负债表").unwrap();
+        // 期末合计与差额必须能跟随明细修改。
+        for name in ["资产合计", "权益合计", "平衡差额"] {
+            let i = wb[0].rows.iter().position(|r| r[0] == name).unwrap();
+            let f = formulas.get_value((i as u32, 2)).unwrap();
+            assert!(!f.is_empty(), "{v} {name}");
+            if name == "平衡差额" {
+                assert!(f.contains("ROUND("), "按账套四位金额精度消除重算尾差");
+            }
+        }
         assert!(wb[1]
             .rows
             .iter()
             .any(|r| r[0] == subtotal && r[1] == want.to_string()));
         println!("{v} {asset} {subtotal} {want} {net} 80 平衡和勾稽差额均为0");
     }
+}
+
+#[test]
+fn y06_关闭时确认人工调整同步启用并保留对象键() {
+    let mut c = fresh();
+    save(&mut c,vec![
+        sheet("余额","期间,科目编码,科目名称,期初余额,借方,贷方,期末余额\n202501,1221,其他应收款,-100,0,0,-100"),
+        sheet("辅助余额","期间,科目编码,科目名称,期初余额,借方,贷方,期末余额,客户编码,客户名称\n202501,1221,其他应收款,-100,0,0,-100,001,甲")]);
+    let mut a = json!({"from":202501,"to":202501,"reclass":true,"readOnly":true});
+    let preview = reports::run(&mut c, &a).unwrap();
+    let id = &preview["detail"][1]["id"];
+    assert_eq!(id[2], "客户:001 甲");
+    a = json!({"from":202501,"to":202501,"reclass":false,"edits":[{"id":id,"amount":"40","include":true}]});
+    reports::run(&mut c, &a).unwrap();
+    let r = reports::run(&mut c, &json!({"from":202501,"to":202501})).unwrap();
+    assert_eq!(r["settings"]["enabled"], true);
+    assert_eq!(r["detail"][1]["id"], *id);
+    assert_eq!(r["detail"][1]["amount"], "40.00");
 }
 
 #[test]

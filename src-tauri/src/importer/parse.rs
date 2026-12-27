@@ -50,8 +50,8 @@ pub fn amount(v: &str) -> Result<Option<i64>> {
     {
         n = n.checked_add(1).context("金额超限")?
     }
-    ensure!(n <= i64::MAX as i128, "金额超限");
-    Ok(Some(if negative { -(n as i64) } else { n as i64 }))
+    let n = i64::try_from(n).context("金额超限")?;
+    Ok(Some(if negative { -n } else { n }))
 }
 fn date(s: &str) -> Result<String> {
     if s.is_empty() {
@@ -89,7 +89,10 @@ fn date(s: &str) -> Result<String> {
 pub(super) const MISSING: &str =
     "缺少期间，请填写 6 位年月，例如 202512。调整期写 2025-13 或 2025-AA";
 fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String)> {
-    if raw.is_empty() && day.is_empty() {
+    if raw.is_empty()
+        && day.is_empty()
+        && !(matches!(manual, "年末调整" | "调整期") && !year.is_empty())
+    {
         let input = manual.trim();
         ensure!(
             input.len() > 4 && (!input.bytes().all(|b| b.is_ascii_digit()) || input.len() == 6),
@@ -99,6 +102,7 @@ fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String
     let raw = if raw.is_empty() {
         // 常规账表可能跨月，文件名里的普通月份不能覆盖每行实际日期。
         if day.is_empty()
+            || matches!(manual, "年末调整" | "调整期")
             || manual
                 .get(4..)
                 .is_some_and(|s| s.starts_with('-') || s.parse::<i64>().is_ok_and(|n| n > 12))
@@ -221,6 +225,22 @@ pub(super) fn automatic(code: &str, name: &str, dims: &str, types: usize) -> Str
     choose(code, name, &keys, "", types).0
 }
 
+pub(crate) fn party_kind(s: &str) -> bool {
+    [
+        "客户",
+        "供应商",
+        "个人",
+        "员工",
+        "职员",
+        "往来单位",
+        "客商",
+        "往来对象",
+        "往来个人",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}
+
 fn choose(
     code: &str,
     name: &str,
@@ -232,21 +252,7 @@ fn choose(
         return Default::default();
     }
     let spec = &RULES[code];
-    let party = |s: &str| {
-        [
-            "客户",
-            "供应商",
-            "个人",
-            "员工",
-            "职员",
-            "往来单位",
-            "客商",
-            "往来对象",
-            "往来个人",
-        ]
-        .iter()
-        .any(|k| s.contains(k))
-    };
+    let party = party_kind;
     let nature = if !rule.is_empty() {
         rule
     } else if let Some(k) = spec[1].as_str() {
@@ -299,55 +305,72 @@ fn choose(
     (chosen, obj)
 }
 // 同名专栏按来源列配对，通用列只能补全一个没有矛盾的专栏。
+// 每个维度按原列顺序配对，空格只影响这一行的值。两侧列数不一致时分列保留待核。
+fn aux_columns(card: &Card) -> Vec<(String, usize, usize)> {
+    let mut groups = BTreeMap::<&str, [Vec<usize>; 2]>::new();
+    let mut columns = Vec::new();
+    for (j, field) in card.fields.iter().enumerate() {
+        let label = &card.labels[j];
+        let base = label.split('#').next().unwrap_or(label);
+        let code = ["编码", "代码", "编号"].iter().any(|s| base.ends_with(s));
+        let key = if let Some(key) = field.strip_prefix("维度:") {
+            super::mapping::dimension(label, key)
+        } else if field == "辅助" {
+            if !code && !base.ends_with("名称") {
+                columns.push((String::new(), 2, j));
+                continue;
+            }
+            ""
+        } else {
+            continue;
+        };
+        groups.entry(key).or_default()[usize::from(!code)].push(j);
+    }
+    for (key, sides) in groups {
+        let uncertain =
+            !sides[0].is_empty() && !sides[1].is_empty() && sides[0].len() != sides[1].len();
+        for (ix, cols) in sides.iter().enumerate() {
+            for (n, &j) in cols.iter().enumerate() {
+                let name = if uncertain || key.is_empty() && n > 0 {
+                    format!("原文{key}#{}", j + 1)
+                } else if n == 0 {
+                    key.to_owned()
+                } else {
+                    format!("{key}#{}", n + 1)
+                };
+                columns.push((name, ix, j));
+            }
+        }
+    }
+    columns
+}
+
 fn parse_aux<'a>(
-    card: &Card,
-    dims: &[(&str, usize)],
+    columns: &[(String, usize, usize)],
     cell: impl Fn(usize) -> &'a str,
     category: &str,
 ) -> BTreeMap<String, String> {
     let mut pairs = BTreeMap::<String, [&str; 2]>::new();
     let mut generic = vec![];
     let mut common = [""; 2];
-    for (key, j) in dims.iter().copied().chain(
-        card.fields
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| *f == "辅助")
-            .map(|(i, _)| ("", i)),
-    ) {
-        let label = &card.labels[j];
-        let v = cell(j);
+    for (key, ix, j) in columns {
+        let v = cell(*j);
         if v.is_empty() {
             continue;
         }
-        let base = label.split('#').next().unwrap_or(label);
-        let code = base.ends_with("编码") || base.ends_with("代码") || base.ends_with("编号");
-        let ix = usize::from(!code);
-        if key.is_empty() {
-            if (code || base.ends_with("名称")) && common[ix].is_empty() {
-                common[ix] = v;
-            } else {
-                generic.push(v)
-            }
-            continue;
-        }
-        let k = super::mapping::dimension(label, key);
-        let mut n = 1;
-        loop {
-            let name = if n == 1 { k.into() } else { format!("{k}#{n}") };
-            let pair = pairs.entry(name).or_default();
-            if pair[ix].is_empty() {
-                pair[ix] = v;
-                break;
-            }
-            n += 1
+        if *ix == 2 {
+            generic.push(v)
+        } else if key.is_empty() {
+            common[*ix] = v
+        } else {
+            pairs.entry(key.clone()).or_default()[*ix] = v
         }
     }
     let join = |p: [&str; 2]| format!("{} {}", p[0], p[1]).trim().to_owned();
     let mut values = BTreeMap::new();
     if common != ["", ""] {
         let mut hits = pairs.iter_mut().filter(|(k, p)| {
-            (category.is_empty() || *k == category)
+            (category.is_empty() || k.split('#').next() == Some(category))
                 && (0..2).all(|i| common[i].is_empty() || p[i].is_empty() || p[i] == common[i])
                 && (0..2).any(|i| !common[i].is_empty() && p[i] == common[i])
         });
@@ -419,11 +442,11 @@ pub fn stage(
         "原表映射缺失"
     );
     let mut map = HashMap::new();
-    let mut dims = vec![];
+    let dims = aux_columns(card);
     let mut status = vec![];
     for (i, key) in card.fields.iter().enumerate() {
-        if let Some(k) = key.strip_prefix("维度:") {
-            dims.push((k, i))
+        if key.starts_with("维度:") {
+            continue;
         } else if key == "状态" {
             status.push(i)
         } else if !key.is_empty() {
@@ -507,14 +530,21 @@ pub fn stage(
             }
             let mut parse = || -> Result<String> {
                 let mut excluded = None;
-                let values = parse_aux(card, &dims, cell, get("类别"));
+                let values = parse_aux(&dims, cell, get("类别"));
                 if code.is_empty() && !detail && !values.is_empty() {
                     code = &last_code
                 }
                 if code.is_empty()
-                    && ["借", "贷", "金额", "期末金额", "期初金额", "凭证号"]
-                        .iter()
-                        .all(|k| get(k).is_empty())
+                    && get("凭证号").is_empty()
+                    && !map.iter().any(|(k, &j)| {
+                        let field = k
+                            .strip_prefix("期初")
+                            .or_else(|| k.strip_prefix("年初"))
+                            .or_else(|| k.strip_prefix("期末"))
+                            .or_else(|| k.strip_prefix("累计"))
+                            .unwrap_or(k);
+                        matches!(field, "借" | "贷" | "金额") && !matches!(cell(j), "" | "-" | "—")
+                    })
                 {
                     return Ok(Default::default());
                 }
@@ -807,5 +837,7 @@ pub(crate) fn signed_balance<'a>(
     } else {
         1
     };
-    Ok(amt(&format!("{prefix}金额"))?.map(|v| v * sign))
+    amt(&format!("{prefix}金额"))?
+        .map(|v| v.checked_mul(sign).context("余额超限"))
+        .transpose()
 }

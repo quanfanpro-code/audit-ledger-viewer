@@ -512,24 +512,7 @@ fn frame(
             {
                 continue;
             }
-            let id = if strv(&row[1]) == "0.00" && arr(&r["inactiveItems"]).iter().any(|x| x == k) {
-                g.blank(k, State::无业务, "本期无发生额和余额")
-            } else if !strv(&row[1]).is_empty() {
-                g.input(k, strv(&row[1]))
-            } else if arr(&r["missingIncome"]).iter().any(|x| x == k) {
-                g.blank(k, State::缺依据, "发生额或结转待核")
-            } else if !r["settings"]["forms"][k].is_null() {
-                if arr(&r["warnings"])
-                    .iter()
-                    .any(|x| strv(x) == format!("{k} 留空，公式除零"))
-                {
-                    g.blank(k, State::无法计算, "公式除零")
-                } else {
-                    g.blank(k, State::缺依据, "公式引用项目缺失")
-                }
-            } else {
-                g.blank(k, State::无业务, "本期无发生额")
-            };
+            let id = g.report_input(&r, k, k, strv(&row[1]), None);
             g.0[id].sources = source.get(k).cloned().unwrap_or_default();
             flows.entry(k.into()).or_default().push(id);
         }
@@ -581,18 +564,7 @@ fn frame(
                 } else {
                     to
                 };
-                let id = if strv(x) == "0.00" && arr(&r["inactiveItems"]).iter().any(|x| x == k) {
-                    g.blank(&label, State::无业务, "本期无发生额和余额")
-                } else if !strv(x).is_empty() {
-                    g.input(&label, strv(x))
-                } else if arr(&r["missingBalance"][point.to_string()])
-                    .iter()
-                    .any(|x| x == k)
-                {
-                    g.blank(&label, State::缺依据, "余额、映射或重分类依据不完整")
-                } else {
-                    g.blank(&label, State::无业务, "本期无业务或余额")
-                };
+                let id = g.report_input(&r, k, &label, strv(x), Some(point));
                 g.0[id].sources = if label.starts_with("期初") {
                     &opening
                 } else {
@@ -692,14 +664,8 @@ fn frame(
             f.ids.insert(k.clone(), g.input(&k, &money(n)));
         }
     }
-    let debt = g.op(
-        "负债和权益合计",
-        "sum",
-        &[f.id("负债合计"), f.id("权益合计")],
-    );
-    f.ids.insert("负债和权益合计".into(), debt);
     last["presentationParts"] = Value::Array(presentation);
-    connect(g, &f.ids, &last, same_forms && !blocked)?;
+    connect(g, &mut f.ids, &last, same_forms && !blocked)?;
     for k in ["资产合计", "权益合计", "负债合计"] {
         let key = format!("期初{k}");
         let ids = f
@@ -762,7 +728,11 @@ fn bind(g: &mut Graph, id: Id, op: &str, mut ids: Vec<Id>) {
         g.0[id].deps = ids;
     }
 }
-fn connect(g: &mut Graph, ids: &Map<String, Id>, r: &Value, custom: bool) -> Result<()> {
+fn connect(g: &mut Graph, ids: &mut Map<String, Id>, r: &Value, custom: bool) -> Result<()> {
+    if let (Some(&debt), Some(&equity)) = (ids.get("负债合计"), ids.get("权益合计")) {
+        let total = "负债和权益合计";
+        ids.insert(total.into(), g.op(total, "sum", &[debt, equity]));
+    }
     let get = |k: &str| ids.get(k).copied().unwrap_or(0);
     for kind in ["资产", "负债", "权益"] {
         for prefix in ["流动", "非流动", ""] {
@@ -785,7 +755,7 @@ fn connect(g: &mut Graph, ids: &Map<String, Id>, r: &Value, custom: bool) -> Res
             continue;
         }
         let mut dep = vec![];
-        for (item, &id) in ids {
+        for (item, &id) in ids.iter() {
             let rule = &r["catalog"][item];
             if !matches!(rule["kind"].as_str(), Some("收入" | "费用"))
                 || g.0[id].value.is_none()
@@ -1002,17 +972,53 @@ pub fn check_aliases(c: &Connection) -> Result<()> {
         return Ok(());
     }
     let dir = parties::directory(c)?;
-    let objects = arr(&dir["objects"]);
-    let book = db::setting(c, "账簿")?;
-    if parties::validate(objects, aliases, &book).is_ok() {
+    let (_, invalid) = resolved_aliases(arr(&dir["objects"]), aliases, &db::setting(c, "账簿")?);
+    if invalid.is_empty() {
         return Ok(());
+    }
+    c.execute("INSERT INTO pending(kind,original_key,summary,reason) VALUES('客商合并规则','财务分析',?,'来源缺失或归并冲突，受影响规则已停用')",[raw])?;
+    prefs["aliases"] = json!(aliases
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| invalid.binary_search(&(i + 1)).is_err())
+        .map(|(_, r)| r)
+        .collect::<Vec<_>>());
+    db::put(c, "财务分析", &prefs.to_string())?;
+    Ok(())
+}
+
+fn resolved_aliases(
+    objects: &[Value],
+    aliases: &[Value],
+    book: &str,
+) -> (parties::Aliases, Vec<usize>) {
+    if aliases.is_empty() {
+        return Default::default();
+    }
+    let mut index = Map::<_, Vec<&Value>>::new();
+    for obj in objects {
+        for k in ["code", "name"] {
+            let v = strv(&obj[k]);
+            if !v.is_empty() {
+                index.entry((k, v)).or_default().push(obj);
+            }
+        }
     }
     // 只停用无效行及冲突双方，保留其余独立规则和原配置。
     let mut invalid = Set::new();
     let mut owners = Map::new();
     let mut labels = Map::<&str, Set<&str>>::new();
     for (i, row) in aliases.iter().enumerate() {
-        if let Ok(keys) = parties::validate(objects, std::slice::from_ref(row), &book) {
+        let k = if strv(&row["code"]).is_empty() {
+            "name"
+        } else {
+            "code"
+        };
+        let candidates = index
+            .get(&(k, strv(&row[k])))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Ok(keys) = parties::validate(candidates, std::slice::from_ref(row), book) {
             for k in keys.into_keys() {
                 if let Some(j) = owners.insert(k, i) {
                     invalid.extend([j, i]);
@@ -1026,31 +1032,43 @@ pub fn check_aliases(c: &Connection) -> Result<()> {
             invalid.insert(i);
         }
     }
-    let kept = aliases
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| !invalid.contains(i) && labels[strv(&r["id"])].len() == 1)
-        .map(|(_, r)| r)
-        .collect::<Vec<_>>();
-    c.execute("INSERT INTO pending(kind,original_key,summary,reason) VALUES('客商合并规则','财务分析',?,'来源缺失或归并冲突，受影响规则已停用')",[raw])?;
-    prefs["aliases"] = json!(kept);
-    db::put(c, "财务分析", &prefs.to_string())?;
-    Ok(())
+    for (i, r) in aliases.iter().enumerate() {
+        if labels
+            .get(strv(&r["id"]))
+            .is_some_and(|names| names.len() > 1)
+        {
+            invalid.insert(i);
+        }
+    }
+    let valid = owners
+        .into_iter()
+        .filter(|(_, i)| !invalid.contains(i))
+        .map(|(k, i)| {
+            (
+                k,
+                (
+                    strv(&aliases[i]["id"]).to_owned(),
+                    strv(&aliases[i]["label"]).to_owned(),
+                ),
+            )
+        })
+        .collect();
+    (valid, invalid.into_iter().map(|i| i + 1).collect())
 }
 
-pub fn active_aliases(c: &Connection) -> Result<parties::Aliases> {
+pub fn active_aliases(c: &Connection) -> Result<(parties::Aliases, Vec<usize>)> {
     let raw = db::setting(c, "财务分析")?;
     if raw.is_empty() {
-        return Ok(Map::new());
+        return Ok(Default::default());
     }
     let prefs: Value = serde_json::from_str(&raw)?;
-    if arr(&prefs["aliases"]).is_empty() {
-        return Ok(Map::new());
+    let rows = arr(&prefs["aliases"]);
+    if rows.is_empty() {
+        return Ok(Default::default());
     }
-    Ok(parties::validate(
+    Ok(resolved_aliases(
         arr(&parties::directory(c)?["objects"]),
-        arr(&prefs["aliases"]),
+        rows,
         &db::setting(c, "账簿")?,
-    )
-    .unwrap_or_default())
+    ))
 }

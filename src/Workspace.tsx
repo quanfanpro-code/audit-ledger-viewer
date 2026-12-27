@@ -437,7 +437,6 @@ export function Workspace({
   const [badges, count] = useState({ checks: 0, pending: 0, profit: '利润表' })
   const current = tabs.find((t) => t.id === active)
   const [settings, configure] = useState(false)
-  const [rules, setRules] = useState<string[][]>([])
   const [busy, setBusy] = useState(''),
     [error, err] = useState(''),
     [message, msg] = useState('')
@@ -658,13 +657,7 @@ export function Workspace({
               />
               <HelpButton
                 label="单位与辅助维度"
-                onClick={() =>
-                  run(async () => {
-                    const h = await call<History>('history')
-                    setRules(h.rules)
-                    configure(true)
-                  })
-                }
+                onClick={() => configure(true)}
               />
             </>
           )}

@@ -59,6 +59,45 @@ impl Graph {
             ..Default::default()
         })
     }
+    // 报表和分析共用空值口径。无业务可略过，缺依据必须阻断合计。
+    pub fn report_input(
+        &mut self,
+        r: &Value,
+        k: &str,
+        label: &str,
+        x: &str,
+        point: Option<i64>,
+    ) -> Id {
+        if x == "0.00" && arr(&r["inactiveItems"]).iter().any(|v| v == k) {
+            return self.blank(label, State::无业务, "本期无发生额和余额");
+        }
+        if !x.is_empty() {
+            return self.input(label, x);
+        }
+        if let Some(p) = point {
+            if arr(&r["missingBalance"][p.to_string()])
+                .iter()
+                .any(|v| v == k)
+            {
+                return self.blank(label, State::缺依据, "余额、映射或重分类依据不完整");
+            }
+            return self.blank(label, State::无业务, "本期无业务或余额");
+        }
+        if arr(&r["missingIncome"]).iter().any(|v| v == k) {
+            self.blank(k, State::缺依据, "发生额或结转待核")
+        } else if !r["settings"]["forms"][k].is_null() {
+            if arr(&r["warnings"])
+                .iter()
+                .any(|v| strv(v) == format!("{k} 留空，公式除零"))
+            {
+                self.blank(k, State::无法计算, "公式除零")
+            } else {
+                self.blank(k, State::缺依据, "公式引用项目缺失")
+            }
+        } else {
+            self.blank(k, State::无业务, "本期无发生额")
+        }
+    }
     pub fn input(&mut self, name: &str, x: &str) -> Id {
         let value = x.parse::<f64>().ok();
         self.push(Node {

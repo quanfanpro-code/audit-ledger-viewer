@@ -404,7 +404,7 @@ pub fn config(c: &Connection, y: i64, v: &str) -> Result<Settings> {
     }
     Ok(cfg)
 }
-fn put(t: &mut Totals, key: &str, n: i64) -> Result<()> {
+pub(crate) fn put(t: &mut Totals, key: &str, n: i64) -> Result<()> {
     let v = t.entry(key.into()).or_default();
     *v = v.checked_add(n).context("汇总金额超限")?;
     Ok(())
@@ -458,11 +458,14 @@ fn category_totals(t: &mut Totals, m: &Catalog) -> Result<()> {
             .filter(|(item, _)| m.get(*item).is_some_and(|r| r.kind == k))
             .map(|(_, n)| *n as i128)
             .sum::<i128>();
-        t.insert(format!("{k}合计"), n.try_into()?);
+        t.insert(format!("{k}合计"), n.try_into().context("合计金额超限")?);
     }
     t.insert(
         "平衡差额".into(),
-        t["资产合计"] - t["负债合计"] - t["权益合计"],
+        i64::try_from(
+            i128::from(t["资产合计"]) - i128::from(t["负债合计"]) - i128::from(t["权益合计"]),
+        )
+        .context("平衡差额超限")?,
     );
     Ok(())
 }
@@ -639,6 +642,9 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
  }
  }
     if let Some(edits) = a["edits"].as_array().filter(|_| a["readOnly"] != true) {
+        if !edits.is_empty() {
+            cfg.enabled = true;
+        }
         for edit in edits {
             overrides.push(reclass::save(c, y, v, edit)?)
         }
@@ -904,7 +910,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                     "{code} 账表发生额或覆盖区间不一致，请核对分月来源及调整期"
                 ));
             }
-            let shown = (net - removed) * rule.side * rule.show;
+            let movement = i128::from(net) - i128::from(removed);
+            let shown = i64::try_from(movement * i128::from(rule.side) * i128::from(rule.show))
+                .context("报表发生额超限")?;
+            let contribution = shown.checked_mul(rule.add).context("损益金额超限")?;
             let flow_missing = r[6].is_empty() && !idle.contains_key(code);
             let closing_missing =
                 pending_close.contains(code) || rule.profit() && dr != jd && cr != jc;
@@ -990,9 +999,9 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                         continue;
                     }
                     put(&mut income, item, shown)?;
-                    put(&mut income, profit, shown * rule.add)?;
+                    put(&mut income, profit, contribution)?;
                     if v == "一般企业·2026列报" {
-                        put(&mut income, category, shown * rule.add)?;
+                        put(&mut income, category, contribution)?;
                         if matches!(item, "财务费用" | "投资收益" | "公允价值变动收益")
                         {
                             warnings
@@ -1000,10 +1009,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                         }
                     }
                     if !matches!(item, "营业外收入" | "营业外支出" | "所得税费用") {
-                        put(&mut income, "营业利润", shown * rule.add)?
+                        put(&mut income, "营业利润", contribution)?
                     }
                     if !matches!(item, "所得税费用") {
-                        put(&mut income, "利润总额", shown * rule.add)?
+                        put(&mut income, "利润总额", contribution)?
                     }
                     if item == "财务费用" {
                         for sub in ["利息收入", "利息费用"] {
@@ -1017,24 +1026,29 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                                 if v == "一般企业·2026列报" {
                                     let part = parts.last_mut().unwrap();
                                     part["disclosure"] = json!(format!("其中：{sub}"));
-                                    part["disclosureSign"] = json!(rule.side * rule.show * if sub == "利息收入" { -1 } else { 1 });
+                                    part["disclosureSign"] = json!(
+                                        rule.side
+                                            * rule.show
+                                            * if sub == "利息收入" { -1 } else { 1 }
+                                    );
                                 }
                                 put(
                                     &mut income,
                                     &format!("其中：{sub}"),
-                                    if sub == "利息收入" {
-                                        removed - net
+                                    i64::try_from(if sub == "利息收入" {
+                                        -movement
                                     } else {
-                                        net - removed
-                                    },
+                                        movement
+                                    })
+                                    .context("利息金额超限")?,
                                 )?
                             }
                         }
                     }
-                    put(&mut changes, key, shown * rule.add)?;
+                    put(&mut changes, key, contribution)?;
                     income.insert(format!("科目:{code}"), shown);
                     if nonprofit {
-                        put(&mut income, &format!("{key}·收支净额"), shown * rule.add)?
+                        put(&mut income, &format!("{key}·收支净额"), contribution)?
                     }
                 }
                 shown
@@ -1098,7 +1112,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                         })
                         .map(|(_, n)| i128::from(*n))
                         .sum::<i128>();
-                    t.insert(format!("{prefix}{k}合计"), n.try_into()?);
+                    t.insert(
+                        format!("{prefix}{k}合计"),
+                        n.try_into().context("合计金额超限")?,
+                    );
                 }
             }
         }
@@ -1167,7 +1184,9 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     }
     for key in overrides {
         ensure!(
-            detail.iter().any(|r| r["id"] == key),
+            detail
+                .iter()
+                .any(|r| r["id"] == key || r["legacyId"] == key),
             "重分类来源已变或已停用，刷新后重试"
         )
     }
@@ -1182,14 +1201,15 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         let begin = get(initial, key);
         let net = get(&changes, key);
         let delta = get(&direct, key);
-        let calc = begin + net + delta;
+        let calc = i64::try_from(i128::from(begin) + i128::from(net) + i128::from(delta))
+            .context("勾稽金额超限")?;
         let actual = get(closing, key);
         let known =
             initial.contains_key(key) && closing.contains_key(key) && !uncertain && !bad_direct;
         if known && actual != calc {
             warnings.insert(format!(
                 "{key} 勾稽差额 {} 元，请核对损益结转及直接变动",
-                money(actual - calc)
+                money(actual.checked_sub(calc).context("勾稽差额超限")?)
             ));
         }
         checks.push(json!([
@@ -1208,7 +1228,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             },
             closing.get(key).copied().map(money).unwrap_or_default(),
             if known {
-                money(actual - calc)
+                money(actual.checked_sub(calc).context("勾稽差额超限")?)
             } else {
                 "待核".into()
             }
@@ -1217,7 +1237,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             income.insert("年末未分配收益".into(), calc);
         }
         if nonprofit {
-            income.insert(format!("{key}·本期变动"), net + delta);
+            income.insert(
+                format!("{key}·本期变动"),
+                net.checked_add(delta).context("本期变动超限")?,
+            );
             if initial.contains_key(key) {
                 income.insert(format!("{key}·期末"), calc);
             }
@@ -1234,8 +1257,15 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         income.remove("营业利润");
         income.remove("利润总额");
         let op = get(&income, "经营类别");
-        let both = op + get(&income, "投资类别");
-        let cont = both + get(&income, "筹资类别") + get(&income, "所得税费用类");
+        let both = op
+            .checked_add(get(&income, "投资类别"))
+            .context("经营及投资利润超限")?;
+        let cont = i64::try_from(
+            i128::from(both)
+                + i128::from(get(&income, "筹资类别"))
+                + i128::from(get(&income, "所得税费用类")),
+        )
+        .context("持续经营利润超限")?;
         for (k, n) in [
             ("经营利润", op),
             ("经营及投资利润", both),
@@ -1250,7 +1280,12 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             ("手续费及佣金净收入", "手续费及佣金收入", "手续费及佣金支出"),
         ] {
             if income.contains_key(plus) || income.contains_key(minus) {
-                income.insert(k.into(), get(&income, plus) - get(&income, minus));
+                income.insert(
+                    k.into(),
+                    get(&income, plus)
+                        .checked_sub(get(&income, minus))
+                        .context("净收入超限")?,
+                );
             }
         }
     }

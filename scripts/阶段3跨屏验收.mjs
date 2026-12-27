@@ -83,6 +83,8 @@ try {
   const start = performance.now()
   await nav('财务分析')
   await nav('报表结构分析')
+  // 默认页是资产结构，营业收入在损益结构中。
+  await p.getByLabel('结构类别', { exact: true }).selectOption('损益结构')
   await row('营业收入').waitFor()
   console.log('250 万行首次财务分析毫秒', performance.now() - start)
   const times = []

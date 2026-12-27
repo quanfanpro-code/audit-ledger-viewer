@@ -129,6 +129,18 @@ export const MonthlyView = withPeriods((p) => {
       function net(n: number, a: Account) {
         const report = reports.get(n)
         if (!report?.coverage.ok) return ['', '', '']
+        const missing = report.missingIncome.some((key) =>
+          key.startsWith('科目:' + a.code),
+        )
+        if (
+          missing ||
+          Object.entries(report.reliability).some(
+            ([code, state]) =>
+              code.startsWith(a.code) &&
+              (state.movement === '缺依据' || state.closingTransfer === '缺依据'),
+          )
+        )
+          return ['', '', '']
         const entries = report.trace.filter((t) => t[1].startsWith(a.code))
         if (!entries.length) return ['', '', '']
         const sum = (i: number) =>
@@ -155,8 +167,8 @@ export const MonthlyView = withPeriods((p) => {
             raw,
             values: [
               v,
-              rate(v, net(n - 100, a)[0]),
-              rate(v, net(prior(n), a)[0]),
+              v ? rate(v, net(n - 100, a)[0]) : '无法计算',
+              v ? rate(v, net(prior(n), a)[0]) : '无法计算',
               removed,
               pending,
             ],

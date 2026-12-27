@@ -51,19 +51,27 @@ pub fn dimension<'a>(label: &'a str, key: &'a str) -> &'a str {
 
 // 部分旧模板将专栏的两列均留空，仅在明确的成对表头上补齐。
 pub fn paired_headers(card: &mut Card) {
+    let mut groups = BTreeMap::<&str, [Vec<usize>; 2]>::new();
     for (i, label) in card.labels.iter().enumerate() {
-        let Some(kind) = label.strip_suffix("·编码") else {
-            continue;
-        };
-        if kind.is_empty()
-            || kind.contains("辅助")
-            || !card.fields.get(i).is_some_and(String::is_empty)
-        {
+        let base = label.split('#').next().unwrap_or(label);
+        for (side, suffix) in ["·编码", "·名称"].iter().enumerate() {
+            if let Some(kind) = base
+                .strip_suffix(suffix)
+                .filter(|k| !k.is_empty() && !k.contains("辅助"))
+            {
+                groups.entry(kind).or_default()[side].push(i);
+            }
+        }
+    }
+    for (kind, [codes, names]) in groups {
+        if codes.len() != names.len() {
             continue;
         }
-        let name = format!("{kind}·名称");
-        if let Some(j) = card.labels.iter().position(|s| *s == name) {
-            if card.fields.get(j).is_some_and(String::is_empty) {
+        for (i, j) in codes.into_iter().zip(names) {
+            if [i, j]
+                .iter()
+                .all(|&k| card.fields.get(k).is_some_and(String::is_empty))
+            {
                 card.fields[i] = format!("维度:{kind}");
                 card.fields[j] = card.fields[i].clone();
             }
@@ -471,9 +479,11 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     if let Some(m) = period.captures_iter(&title).last() {
         card.period = format!("{}{:0>2}", &m[1], &m[2])
     }
-    // 只采信带年份的期间，避免把文件扩展名或普通标题当成调整期。
-    if let Some(m) = Regex::new(r"((?:19|20|21)\d\d)[- ]?(年末调整|调整期|[A-Za-z][A-Za-z0-9]*|\d{3,}期)(?:期|[^\da-zA-Z]|$)")?.captures_iter(&title).last() {
-        card.period=format!("{}-{}",&m[1],&m[2]);
+    // 普通英文文件名不能覆盖记账日。仅接受明确的调整标识或带“期”的专用编号。
+    if let Some(m) = Regex::new(r"((?:19|20|21)\d\d)[年\- ]?(年末调整|调整期|(?i:ADJ)|[A-Za-z][A-Za-z0-9]*期|\d{3,}期)(?:期|[^\da-zA-Z]|$)")?.captures_iter(&title).last() {
+        card.period = format!("{}-{}", &m[1], &m[2]);
+    } else if let Some(m)=Regex::new(r"(?:^|[｜ -])(年末调整|调整期)(?:[.｜ -]|$)")?.captures(&title) {
+        card.period=if card.year.is_empty(){m[1].to_owned()}else{format!("{}-{}",card.year,&m[1])};
     }
     let range = Regex::new(r"((?:19|20)\d\d)年?\s*0?1[月期]?\s*(?:至|到|~|—|-)\s*(\d{1,2})[月期]")?
         .captures(&title);

@@ -449,6 +449,54 @@ VALUES ('J',{y}01,'{y}01','{y}-01-01','记','1','{y}','6001','主营业务收入
     c
 }
 #[test]
+fn y07_人工拆分后财务分析票据作废() {
+    let c = income();
+    c.execute_batch("UPDATE entries SET code='1122',name='应收账款',dims='客户:乙',party='乙',main='乙' WHERE id=5;
+        DELETE FROM flows; INSERT INTO flows SELECT * FROM monthly;").unwrap();
+    let mut s = session(c);
+    let a = json!({"from":202501,"to":202501,"kind":7,"rank":"销售收入"});
+    let old = ask(&mut s, "finance", a.clone());
+    let pairs = json!({"key":"2025","pairs":[[4,5,"50"],[4,6,"50"]]});
+    ask(&mut s, "manual", pairs);
+    let next = ask(&mut s, "auditOverview", json!({}));
+    assert_eq!(next["revision"], old["revision"].as_u64().unwrap() + 1);
+    assert!(s
+        .act(
+            "explain",
+            json!({"ticket":old["ticket"]}),
+            &crate::workspace::Desk::default()
+        )
+        .is_err());
+    let new = ask(&mut s, "finance", a.clone());
+    assert_ne!(new["ticket"], old["ticket"]);
+    assert_eq!(new["revision"], next["revision"]);
+    assert_ne!(new["rows"], old["rows"]);
+    let export = |s: &mut Session, batch: bool| {
+        let mut req = a.clone();
+        req["exportScope"] = json!("整表");
+        req["batch"] = json!(batch);
+        let suite = crate::analysis::Suite::build(s.db.as_mut().unwrap(), &req).unwrap();
+        let bytes =
+            crate::analysis::excel::render(&suite.graph, &suite.sheets, &req, |_| Ok(())).unwrap();
+        let mut book = Xlsx::new(Cursor::new(bytes)).unwrap();
+        book.worksheet_range("往来及集中度分析").unwrap()
+    };
+    let single = export(&mut s, false);
+    assert_eq!(single, export(&mut s, true));
+    assert_eq!(new["rows"].as_array().unwrap().len(), 2);
+    for (i, row) in new["rows"].as_array().unwrap().iter().enumerate() {
+        let col = new["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|p| p == 1)
+            .unwrap();
+        assert_eq!(row[col][1], 50.0);
+        assert_eq!(single[(i + 2, col + 1)], Data::Float(50.0));
+    }
+}
+
+#[test]
 fn 收入成本按年展月与毛利率百分点() {
     let v = ask(
         &mut session(income()),
@@ -458,7 +506,45 @@ fn 收入成本按年展月与毛利率百分点() {
     let y = &v["options"]["annual"][1];
     assert_eq!(y["months"].as_array().unwrap().len(), 12);
     assert_eq!(y["months"][0]["revenue"], 100.0);
-    assert_eq!(y["marginPp"], 10.0);
+    assert_eq!(y["months"][0]["marginPp"], 10.0);
+    assert_eq!(y["margin"], 0.5);
+    assert!(y["marginPp"].is_null(), "缺月年度不可比");
+}
+
+#[test]
+fn y08_y09_费用摘要列按用途定位且缺年无比较() {
+    let c = income();
+    c.execute_batch(
+        "UPDATE entries SET p=202601 WHERE p=202501;
+        UPDATE entries SET code='6602',name='管理费用' WHERE code='6401';
+        DELETE FROM flows; INSERT INTO flows SELECT * FROM monthly;",
+    )
+    .unwrap();
+    let v = ask(
+        &mut session(c),
+        "finance",
+        json!({"from":202601,"to":202601,"kind":2,"expenseBases":["营业收入","资产合计"]}),
+    );
+    let idx = v["ratioCols"][1].as_u64().unwrap() as usize;
+    assert!(v["headers"][idx].as_str().unwrap().ends_with(" 占营业收入"));
+    let fee = v["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|n| n == "管理费用")
+        .unwrap();
+    assert_eq!(v["rows"][fee][idx][1], 0.5);
+    assert!(v["changeCols"][1].is_null());
+}
+
+#[test]
+fn y10_同范围完整期间可比() {
+    let v = ask(
+        &mut session(income()),
+        "finance",
+        json!({"from":202401,"to":202501,"kind":1,"mode":"自定义期间","ranges":[[202401,202401],[202501,202501]]}),
+    );
+    assert_eq!(v["options"]["annual"][1]["marginPp"], 10.0);
 }
 #[test]
 fn 往来集中度各年独立排名() {

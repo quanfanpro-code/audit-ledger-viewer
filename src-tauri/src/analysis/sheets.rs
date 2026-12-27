@@ -40,11 +40,17 @@ impl Suite {
         let mut aliases = Map::new();
         if a["kind"] == 7 || a["batch"] == true {
             options = parties::directory(c)?;
-            aliases = parties::validate(
+            let (valid, invalid) = resolved_aliases(
                 arr(&options["objects"]),
                 arr(&a["aliases"]),
                 &db::setting(c, "账簿")?,
-            )?;
+            );
+            aliases = valid;
+            if !invalid.is_empty() {
+                options["aliasWarning"] = json!(format!(
+                    "客商合并规则第 {invalid:?} 条来源缺失或冲突，已停用"
+                ));
+            }
         }
         let (months, flows) = coverage(c)?;
         let mut ps = periods(a, &months, &flows)?;
@@ -103,6 +109,11 @@ impl Suite {
                 sheets.push(project(&mut g, &frames, &ps, i, a)?)
             }
         }
+        if let Some(msg) = options["aliasWarning"].as_str() {
+            for sheet in &mut sheets {
+                sheet.note.push_str(msg);
+            }
+        }
         if kind == 0 || a["batch"] == true {
             let (cat, base, options_by_category) = structure(&frames, &ps, a)?;
             options["structure"] = json!({"category":cat,"base":base,"categories":options_by_category,"basis":"产品分析口径","showInactive":a["showInactive"]==true});
@@ -147,6 +158,7 @@ impl Suite {
             };
             let mut annual = vec![];
             let mut margins = Map::new();
+            let mut prior_scope = None;
             let years = ps
                 .iter()
                 .flat_map(|p| p.from / 100..=p.to / 100)
@@ -211,6 +223,15 @@ impl Suite {
                 }
                 let [rev, cost] = totals;
                 let mut y = metric(year * 100, rev, cost);
+                let scope = ranges
+                    .iter()
+                    .map(|(a, b)| (a % 100, b % 100))
+                    .collect::<Vec<_>>();
+                let complete = !coverage.is_empty() && coverage.iter().all(|p| p["ok"] == true);
+                if !complete || prior_scope.as_ref() != Some(&scope) {
+                    y["marginPp"] = Value::Null;
+                }
+                prior_scope = complete.then_some(scope);
                 y["months"] = Value::Array(detail);
                 y["year"] = json!(year);
                 y["ranges"] = json!(ranges);
@@ -534,6 +555,11 @@ pub(super) fn project(
             "金额 / 指标"
         }
         .to_owned()];
+        if kind == 2 {
+            table
+                .changes
+                .push(p.prior.map(|_| table.headers.len() + h.len()));
+        }
         if j > 0 {
             h.extend([
                 format!("{compare}增减 / 百分点"),
@@ -555,6 +581,9 @@ pub(super) fn project(
                 "负债合计" => "负债总额",
                 x => x,
             };
+            if kind == 2 && *b == "营业收入" {
+                table.ratios.push(table.headers.len() + h.len());
+            }
             h.push(format!("占{label}"));
             if j > 0 {
                 h.push(format!("占{label}变化(百分点)"))

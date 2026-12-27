@@ -72,6 +72,7 @@ pub fn abs(v: Option<i64>) -> String {
 struct Point {
     open: Option<i64>,
     close: Option<i64>,
+    conflict: bool,
     first: i64,
     cover: i64,
     included: BTreeSet<String>,
@@ -156,7 +157,12 @@ fn closing(
         if p > end {
             continue;
         }
-        if x.close.is_some() && x.cover >= 0 {
+        if x.conflict {
+            base = None;
+            anchored = true;
+            at = p;
+            label = "同口径期末来源冲突".into();
+        } else if x.close.is_some() && x.cover >= 0 {
             base = x.close;
             anchored = true;
             at = p;
@@ -168,6 +174,9 @@ fn closing(
     // 只给了年内较晚的余额表时，用最近的有效期初或期末倒推，不能从零起算。
     if estimate && !anchored {
         for ((p, _), x) in a.points.range(normal(end + 1)..normal(y + 13)) {
+            if x.conflict {
+                return (None, "同口径期末来源冲突，无法倒推".into());
+            }
             if !x.b || x.cover < 0 {
                 continue;
             }
@@ -832,12 +841,34 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
             x.cr = x.cr.checked_add(t).context("科目汇总金额超限")?;
         }
     }
+    let mut controls = BTreeMap::<(String, String), Vec<(String, i64, i64, Option<i64>)>>::new();
+    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included') FROM issues WHERE p BETWEEN {start} AND {until} AND item IN ('年初冲突','年初依据','期末冲突','红冲归零') AND json_extract(evidence,'$.kind')='{kind}'"))?{
+        let key=(r[0].clone(),r[1].clone());
+        let p=r[3].parse()?;
+        let first=r[4].parse()?;
+        let Some(a)=accounts.get_mut(&key) else {continue};
+        let mut value=r[5].parse().ok();
+        if r[2]=="期末冲突" {
+            let x=a.points.entry(normal(p)).or_default();
+            x.conflict=true;
+            x.close=None;
+            continue;
+        }
+        if r[2]=="红冲归零" && from==first && to==p {
+            let cover:i64=r[6].parse()?;
+            let included:BTreeSet<String>=serde_json::from_str(&r[7])?;
+            let mut net=0i128;
+            for ((m,raw),x) in a.points.range(normal(p+1)..normal(end+1)) {
+                if !included.contains(raw) && !(*m<=cover && *raw==m.to_string()) {
+                    net+=i128::from(x.dr)-i128::from(x.cr);
+                }
+            }
+            value=Some(net.try_into().context("调整期余额超限")?);
+        }
+        controls.entry(key).or_default().push((r[2].clone(),p,first,value));
+    }
     if estimate {
         roll(&mut accounts, &periods, from, to, aux)?;
-    }
-    let mut controls = BTreeMap::<(String, String), Vec<(String, i64, i64, Option<i64>)>>::new();
-    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening') FROM issues WHERE p/100 BETWEEN {from}/100 AND {to}/100 AND item IN ('年初冲突','年初依据','期末冲突','红冲归零') AND json_extract(evidence,'$.kind')='{kind}'"))?{
-        controls.entry((r[0].clone(),r[1].clone())).or_default().push((r[2].clone(),r[3].parse()?,r[4].parse()?,r[5].parse().ok()));
     }
     let mut parents: Vec<(String, String)> = vec![];
     let mut result = vec![];
@@ -903,12 +934,11 @@ fn build_inner(c: &Connection, q: &Query, aux: bool, for_moves: bool) -> Result<
                 match item.as_str() {
                     "红冲归零" if from == *f && to == *p => {
                         open = Some(0);
-                        close = Some(0);
+                        close = *verified;
                         label = "独立上级原表四项核平，红冲归零".into();
-                    }
-                    "期末冲突" if *p == to => {
-                        close = None;
-                        label = "同口径期末来源冲突".into();
+                        if close != Some(0) {
+                            label.push_str("后追加未覆盖调整期");
+                        }
                     }
                     "年初冲突" | "年初依据" if from == *f => {
                         open = *verified;

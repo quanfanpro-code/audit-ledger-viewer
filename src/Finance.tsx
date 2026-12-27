@@ -253,15 +253,18 @@ function values(d: Data, i: number) {
   return d.periods.map((_, p) => d.rows[i]?.[d.columns.indexOf(p)]?.[1] ?? null)
 }
 function increments(d: Data) {
-  const change = (i: number) => {
-    const v = values(d, i),
-      a = v.at(-1),
-      b = v.at(-2)
-    return a == null || b == null ? null : a - b
-  }
+  const delta = d.changeCols.at(-1)
+  const revenue = d.ratioCols.at(-1)
+  const change = (i: number) =>
+    delta == null ? null : (d.rows[i]?.[delta]?.[1] ?? null)
   const total = change(d.names.findIndex((n) => n.startsWith('期间费用合计')))
   return d.names
-    .map((label, i) => ({ i, label, v: change(i) }))
+    .map((label, i) => ({
+      i,
+      label,
+      v: change(i),
+      rate: revenue == null ? undefined : d.rows[i][revenue],
+    }))
     .map((x) => ({ ...x, share: total && x.v != null ? x.v / total : null }))
 }
 const rankHeaders = [
@@ -1585,9 +1588,7 @@ export function Finance({
                           'num ' + ((m.marginPp ?? 0) < 0 ? 'neg' : '')
                         }
                       >
-                        {m.marginPp == null
-                          ? '无法计算'
-                          : f(m.marginPp) + ' 个百分点'}
+                        {m.marginPp == null ? '—' : f(m.marginPp) + ' 个百分点'}
                       </td>
                     </tr>
                   ))}
@@ -1723,12 +1724,7 @@ export function Finance({
                               : percent(changes[i].share!)}
                           </td>
                           <td className="num">
-                            {fmt(
-                              d.rows[i][
-                                d.rows[i].length -
-                                  (d.periods.length > 1 ? 2 : 1)
-                              ],
-                            )}
+                            {changes[i].rate ? fmt(changes[i].rate) : '—'}
                           </td>
                           <td className="num">
                             <Money v={changes[i].v} />
