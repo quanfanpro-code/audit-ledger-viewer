@@ -343,3 +343,40 @@ fn 首波_复合增长率按年度间隔只列一次() {
     let t = sheets::project(&mut g, &fs, &ps, 6, &json!({})).unwrap();
     assert!(!t.headers.iter().any(|h| h.contains("复合增长率")));
 }
+
+#[test]
+fn 图表补充指标不改变原表() {
+    let mut g = Graph::default();
+    g.blank("缺", State::缺依据, "缺资料");
+    let mut fs = vec![];
+    for profit in ["20", "30"] {
+        let mut f = Frame::default();
+        f.plain = true;
+        for (k, v) in [
+            ("营业利润", profit),
+            ("营业收入", "100"),
+            ("货币资金", "40"),
+            ("流动负债合计", "80"),
+        ] {
+            f.ids.insert(k.into(), g.input(k, v));
+        }
+        fs.push(f);
+    }
+    let months = [202501, 202601].into_iter().collect();
+    let mut ps = vec![
+        Period::new(202501, 202501, &months, false).unwrap(),
+        Period::new(202601, 202601, &months, false).unwrap(),
+    ];
+    ps[1].prior = Some(0);
+    for (kind, value) in [(3, 0.3), (4, 0.5), (6, 0.5)] {
+        let series = sheets::chart_metric(&mut g, &fs, &ps, kind);
+        assert_eq!(series[1][1], value);
+        let id = series[1][0].as_u64().unwrap() as usize;
+        assert_eq!(g.0[id].deps.len(), 2);
+        if kind == 6 {
+            assert!(series[0][1].is_null());
+        }
+    }
+    fs[1].ids.remove("流动负债合计");
+    assert!(sheets::chart_metric(&mut g, &fs, &ps, 4)[1][1].is_null());
+}

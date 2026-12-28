@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AuditTag } from './已勾选清单'
 import { call } from '../Import'
-import { amount, uppercase } from '../format'
+import { useAccounts, amount, uppercase } from '../format'
 import { useDisplay } from '../偏好'
 import { Drawer } from '../components/Drawer'
 import { ContextMenu, type Actions } from '../components/ContextMenu'
@@ -438,6 +438,7 @@ export function VoucherPaper({
     k: string
   }>()
   const scroll = useRef<HTMLDivElement>(null)
+  const account = useAccounts()
   const get = (r: RecordRow, k: string) => r[info.colKeys!.indexOf(k)] ?? ''
   const source = rows.find((r) => hit && r.markKey === hit.source)
   const expanded = all ?? rows.length <= 30
@@ -572,6 +573,7 @@ export function VoucherPaper({
                   <td data-key="memo">{get(r, 'memo')}</td>
                   <td
                     className="voucher-account"
+                    title={account.path(code, name)}
                     data-key="name"
                     tabIndex={0}
                     onKeyDown={(e) => {
@@ -579,7 +581,8 @@ export function VoucherPaper({
                     }}
                     onDoubleClick={() => drill(code, name)}
                   >
-                    <span className="digits">{code}</span>　{name}
+                    <span className="digits">{code}</span>　
+                    {account.name(code, name)}
                   </td>
                   <td data-key="dims">
                     {dims.length > 0 && (

@@ -1,3 +1,9 @@
+import {
+  AccountContext,
+  accountDisplay,
+  buildAccountHierarchy,
+  useAccounts,
+} from './format'
 import { Dimensions } from './views/映射规则中心'
 import {
   VoucherTools,
@@ -413,7 +419,10 @@ function makeTab(name: string, view?: View): Sheet {
     zoom: 1,
   }
 }
-function caption({ q, subject }: View) {
+function caption(
+  { q, subject }: View,
+  account: ReturnType<typeof accountDisplay>,
+) {
   if (q.voucher) {
     try {
       return JSON.parse(q.voucher).slice(-2).filter(Boolean).join('-')
@@ -424,7 +433,12 @@ function caption({ q, subject }: View) {
   const aux =
     displayDims(q.aux) || q.dimFilters?.map(([k, v]) => v || k).join('、')
   return (
-    (aux || subject || q.code || q.number || q.search || '') +
+    (aux ||
+      account.name(q.code, subject) ||
+      q.code ||
+      q.number ||
+      q.search ||
+      '') +
     (aux || q.code || q.number || q.search ? ' · ' : '') +
     (pages[q.page] ?? q.page)
   )
@@ -638,6 +652,7 @@ export function Workspace({
   )
   return (
     <Display.Provider value={prefs}>
+      <BookAccounts book={book}>
       <div
         className="shell real"
         data-theme={prefs.主题}
@@ -982,6 +997,7 @@ export function Workspace({
           </div>
         )}
       </div>
+      </BookAccounts>
     </Display.Provider>
   )
 }
@@ -1011,6 +1027,57 @@ export async function readAll(tabId: string, info: Info) {
   for (let i = 0; i < info.count; i += 512)
     rows.push(...(await readPage(tabId, info.epoch, i)))
   return rows
+}
+// 每次换账或重导只加载一次目录，迟到的旧请求不能覆盖新账套。
+function BookAccounts({
+  book,
+  children,
+}: {
+  book?: Book
+  children: React.ReactNode
+}) {
+  const [loaded, setLoaded] = useState<{
+    path: string
+    revision: number
+    account: ReturnType<typeof accountDisplay>
+  }>()
+  const [error, warn] = useState('')
+  const empty = useAccounts()
+  useEffect(() => {
+    let live = true
+    warn('')
+    if (!book) {
+      setLoaded(undefined)
+      return
+    }
+    const { path, revision } = book
+    call<[string, string][]>('accountNames')
+      .then((rows) => {
+        if (!live) return
+        const account = accountDisplay(
+          buildAccountHierarchy(rows.map(([code, name]) => ({ code, name }))),
+        )
+        setLoaded({ path, revision, account })
+      })
+      .catch((e) => {
+        if (live) warn(String(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [book?.path, book?.revision])
+  const current =
+    loaded && loaded.path === book?.path && loaded.revision === book?.revision
+  return (
+    <AccountContext.Provider value={current ? loaded.account : empty}>
+      {children}
+      {error && (
+        <div className="error" role="alert">
+          科目目录读取失败，暂时显示原名。{error}
+        </div>
+      )}
+    </AccountContext.Provider>
+  )
 }
 function Pane({
   templates,
@@ -1071,6 +1138,12 @@ function Pane({
     timer = useRef(0),
     selection = useRef<Rect[]>([])
   const [accounts, setAccounts] = useState<Account[]>([])
+  const catalogRevision = useRef<number | undefined>(undefined)
+  const account = useAccounts()
+  useEffect(() => {
+    setAccounts([])
+    catalogRevision.current = undefined
+  }, [book.path, book.revision])
   const cross = page === '跨科目汇总'
   const auxiliary = page.startsWith('辅助') || cross
   const journal = ['序时账', '明细', '辅助明细'].includes(page)
@@ -1105,7 +1178,9 @@ function Pane({
       ['序时账', '明细', '辅助明细', '辅助余额', '跨科目汇总'].includes(
         query.page,
       ) &&
-      (!accounts.length || (!info && query.page === '明细' && !q.code))
+      (catalogRevision.current !== book.revision ||
+        !accounts.length ||
+        (!info && query.page === '明细' && !q.code))
     ) {
       const id = tabId + '-accounts'
       const catalog = await call<Info>('query', {
@@ -1121,6 +1196,7 @@ function Pane({
         leaf: !r.hasChildren,
       }))
       if (n !== ticket.current) return
+      catalogRevision.current = book.revision
       accountList = list
       setAccounts(list)
     }
@@ -1272,9 +1348,9 @@ function Pane({
       stack,
       zoom,
       range,
-      title: stage ? tab.title : caption(view),
+      title: stage ? tab.title : caption(view, account),
     })
-  }, [view, stack, zoom, range])
+  }, [view, stack, zoom, range, account])
   useEffect(() => {
     if (stage) return
     if (!visible) {
@@ -1286,7 +1362,7 @@ function Pane({
       clearTimeout(timer.current)
       ticket.current++
     }
-  }, [visible, book.revision])
+  }, [visible, book.path, book.revision])
   useEffect(() => {
     if (!active) return
     const key = (e: KeyboardEvent) => {
@@ -1991,7 +2067,7 @@ function Pane({
                 >
                   {stack.map((v, i) => (
                     <button key={i} onClick={() => previous(i)}>
-                      {caption(v)}
+                      {caption(v, account)}
                     </button>
                   ))}
                 </div>
@@ -2387,7 +2463,7 @@ function Pane({
                     : page === '余额'
                       ? balanceWidths
                       : cross
-                        ? { ...auxWidths, code: 86, name: 102, dims: 130 }
+                        ? { ...auxWidths, code: 86, name: 190, dims: 130 }
                         : auxiliary
                           ? auxWidths
                           : undefined,
@@ -2406,7 +2482,7 @@ function Pane({
                           )
                         ) : undefined
                     : page === '余额'
-                      ? (r, k) => accountCell(q, info, r, k, update)
+                      ? (r, k) => accountCell(q, info, r, k, update, account)
                       : undefined,
                   totals,
                   actions: context,

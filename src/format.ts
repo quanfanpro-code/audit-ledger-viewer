@@ -1,3 +1,4 @@
+import { createContext, useContext } from 'react'
 // 前端展开、趋势取数与后端 is_child_code 使用相同的层级边界。
 export function isChildCode(parent: string, code: string) {
   if (!parent || code === parent || !code.startsWith(parent)) return false
@@ -5,6 +6,90 @@ export function isChildCode(parent: string, code: string) {
     return /[.-]/.test(code[parent.length]) && code.split(/[.-]/).every(Boolean)
   return parent.length >= 3 && (code.length - parent.length) % 2 === 0 && /^[0-9]+$/.test(code)
 }
+
+type AccountName = { code: string; name: string }
+type AccountPath = {
+  name: string
+  rootName: string
+  fullPath: string
+  rootCode: string
+}
+type Hierarchy = Map<string, AccountPath>
+function prefixed(name: string, root: string) {
+  return (
+    name === root ||
+    (name.startsWith(root) && /^\s*[/·-]/.test(name.slice(root.length)))
+  )
+}
+function fullPath(parent: AccountPath | undefined, name: string) {
+  return !parent || prefixed(name, parent.rootName) || parent.fullPath === name
+    ? name
+    : parent.fullPath + ' / ' + name
+}
+// 只枚举已有的合法前缀，不按四位截断，也不对科目表做两两比较。
+function parentCode(code: string, hierarchy: Hierarchy) {
+  for (let i = code.length - 1; i > 0; i--) {
+    const parent = code.slice(0, i)
+    if (hierarchy.has(parent) && isChildCode(parent, code)) return parent
+  }
+}
+export function buildAccountHierarchy(accounts: AccountName[]): Hierarchy {
+  const hierarchy: Hierarchy = new Map()
+  for (const { code, name } of [...accounts].sort(
+    (a, b) => a.code.length - b.code.length,
+  )) {
+    if (!code || !name) continue
+    const parent = hierarchy.get(parentCode(code, hierarchy) ?? '')
+    const rootName = parent?.rootName ?? name
+    hierarchy.set(code, {
+      name,
+      rootName,
+      rootCode: parent?.rootCode ?? code,
+      fullPath: fullPath(parent, name),
+    })
+  }
+  return hierarchy
+}
+export function formatAccountName(
+  code: string,
+  name: string,
+  hierarchy: Hierarchy,
+) {
+  if (!code || !name) return name
+  const item =
+    hierarchy.get(code) ?? hierarchy.get(parentCode(code, hierarchy) ?? '')
+  return !item || item.rootCode === code || prefixed(name, item.rootName)
+    ? name
+    : item.rootName + ' / ' + name
+}
+export function formatAccountLabel(
+  code: string,
+  name: string,
+  hierarchy: Hierarchy,
+) {
+  return [code, formatAccountName(code, name, hierarchy)]
+    .filter(Boolean)
+    .join(' ')
+}
+export function accountDisplay(h: Hierarchy) {
+  const raw = (code: string) => h.get(code)?.name ?? ''
+  return {
+    raw,
+    root: (code: string) => {
+      const item = h.get(code) ?? h.get(parentCode(code, h) ?? '')
+      return item?.rootCode !== code ? item?.rootName : undefined
+    },
+    name: (code: string, name = raw(code)) => formatAccountName(code, name, h),
+    label: (code: string, name = raw(code)) =>
+      formatAccountLabel(code, name, h),
+    path: (code: string, name = raw(code)) =>
+      name === raw(code)
+        ? h.get(code)?.fullPath ?? name
+        : fullPath(h.get(parentCode(code, h) ?? ''), name),
+  }
+}
+export const AccountContext = createContext(accountDisplay(new Map()))
+export const useAccounts = () => useContext(AccountContext)
 
 type Options = Partial<
   Record<'金额单位' | '小数位' | '负数' | '零值' | '负数红字', string>

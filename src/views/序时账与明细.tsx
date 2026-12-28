@@ -1,3 +1,4 @@
+import { useAccounts } from '../format'
 import { useState, useId } from 'react'
 import { Drawer } from '../components/Drawer'
 import type { Filter, Info } from '../Workspace'
@@ -46,7 +47,7 @@ export function journalWidths(fields: string[]): Record<string, number> {
       day: 98,
       no: 82,
       code: 88,
-      name: 96,
+      name: 184,
       memo: 106,
       dims: 104,
       dr: 124,
@@ -55,12 +56,12 @@ export function journalWidths(fields: string[]): Record<string, number> {
       running: 134,
     }
   return {
-    account: 210,
+    account: 256,
     entryMark: 48,
     day: 102,
     no: 94,
     code: 99,
-    name: 132,
+    name: 184,
     memo: !fields.includes('dims') ? 380 : single ? 228 : 188,
     dims: single ? 167 : 158,
     dr: 128,
@@ -175,7 +176,12 @@ export function JournalTools({
   toggle: () => void
 }) {
   const [money, show] = useState(false)
+  const account = useAccounts()
   const list = useId()
+  const current = account.label(q.code)
+  const findCode = (s: string) =>
+    accounts.find((a) => a.code === s || account.label(a.code, a.name) === s)
+      ?.code
   const index = accounts.findIndex((a) => a.code === q.code)
   const step = (by: number) =>
     update({
@@ -196,32 +202,47 @@ export function JournalTools({
             </button>
           )}
           <input
-            key={q.code}
+            key={current}
             aria-label="科目速切"
+            title={account.path(q.code)}
             list={list}
-            defaultValue={q.code}
+            defaultValue={current}
             placeholder="科目编码或名称"
             onFocus={(e) => e.target.select()}
             onChange={(e) => {
-              const code = e.target.value
-              if (!code || accounts.some((a) => a.code === code))
-                update({ code })
+              const s = e.target.value
+              const code = findCode(s)
+              // 输入父级编码时，继续等待明细编码。选中下拉项或按回车可直接切换。
+              if (
+                !s ||
+                (code &&
+                  (s !== code ||
+                    !accounts.some(
+                      (a) => a.code !== code && a.code.startsWith(code),
+                    )))
+              )
+                update({ code: code ?? '' })
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                const s = e.currentTarget.value
+                const s = e.currentTarget.value.trim()
+                if (s === current) return
+                const prefix = s.split(/\s+/, 1)[0]
                 update({
                   code:
-                    accounts.find((a) => a.name.includes(s) && s)?.code ?? s,
+                    findCode(s) ??
+                    accounts.find((a) => a.code === prefix)?.code ??
+                    accounts.find(
+                      (a) => s && account.path(a.code, a.name).includes(s),
+                    )?.code ??
+                    (s === prefix ? s : q.code),
                 })
               }
             }}
           />
           <datalist id={list}>
             {accounts.map((a) => (
-              <option key={a.code} value={a.code}>
-                {a.name}
-              </option>
+              <option key={a.code} value={account.label(a.code, a.name)} />
             ))}
           </datalist>
           {q.page === '明细' && (
@@ -283,17 +304,18 @@ export function AccountTree({
   q: Filter
   update: Change
 }) {
+  const account = useAccounts()
   return (
     <div className="account-tree">
       {accounts.map((a) => (
         <button
           key={a.code}
-          title={a.name}
+          title={account.path(a.code, a.name)}
           aria-pressed={q.code === a.code}
           style={{ paddingLeft: a.level * 12 }}
           onClick={() => update({ code: a.code })}
         >
-          {a.code} {a.name}
+          {account.label(a.code, a.name)}
         </button>
       ))}
     </div>

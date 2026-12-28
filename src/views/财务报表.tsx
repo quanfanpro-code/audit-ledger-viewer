@@ -9,7 +9,7 @@ import { Drawer } from '../components/Drawer'
 import { Mapping, Money, useMapping, exportSheet } from '../components/报表归属'
 import { call } from '../Import'
 import { useDisplay } from '../偏好'
-import { percent } from '../format'
+import { useAccounts, percent } from '../format'
 import type { Report, Props } from '../Stage'
 type Column = Report & {
   year: number
@@ -205,6 +205,7 @@ function components(c: Column, n: string) {
   })
 }
 export const Statements = withPeriods((p) => {
+  const account = useAccounts()
   const display = useDisplay(),
     bs = p.initialTab === '资产负债表',
     all = p.years,
@@ -596,7 +597,8 @@ export const Statements = withPeriods((p) => {
                   {x.pending.map((a) => (
                     <div className="pair" key={a.code}>
                       <span>
-                        {a.code} {a.name}　期末 <Money v={a.closing} />
+                        {account.label(a.code, a.name)}　期末{' '}
+                        <Money v={a.closing} />
                         　借 <Money v={a.dr} />
                         　贷 <Money v={a.cr} />
                       </span>
@@ -635,7 +637,7 @@ export const Statements = withPeriods((p) => {
               {trace.map((r, i) => (
                 <details key={i}>
                   <summary>
-                    {r[1]} {r[2]} ·{' '}
+                    {account.label(r[1], r[2])} ·{' '}
                     {c.accounts[r[1]]?.side === -1 ? '贷' : '借'}
                     <Money v={r[3]} />
                   </summary>

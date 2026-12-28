@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Props } from '../Stage'
 import {
+  useAccounts,
   auditAmount,
   checkText,
   countText,
@@ -375,6 +376,7 @@ function Members({
   )
 }
 export function Checks(p: Props) {
+  const account = useAccounts()
   const [overview, summary] = useState<Overview>()
   const [item, open] = useState('')
   const [rows, set] = useState<Evidence[]>([]),
@@ -472,8 +474,14 @@ export function Checks(p: Props) {
       '重复行数',
       '涉及行数',
     ].includes(h)
-  const displayCell = (s: string, h: string) =>
-    numeric(h) && s ? (h.endsWith('行数') ? countText(+s) : auditAmount(s)) : s
+  const displayCell = (r: Evidence, s: string, h: string) => {
+    if (h === '科目') return subject(r)
+    return numeric(h) && s
+      ? h.endsWith('行数')
+        ? countText(+s)
+        : auditAmount(s)
+      : s
+  }
   const cols = (r: Evidence) => {
     const period =
       r.from && r.to && r.from !== r.to ? r.from + '–' + r.to : r[0]
@@ -507,6 +515,11 @@ export function Checks(p: Props) {
       checkText(r[2]),
     ]
   }
+  const subject = (r: Evidence) =>
+    account.label(
+      r[3],
+      cross && !aux ? r.current || r.prior || undefined : undefined,
+    )
   function drill(r: Evidence, prior = false) {
     show(undefined)
     const code = r[3]
@@ -597,7 +610,7 @@ export function Checks(p: Props) {
         const r = Object.assign(cells, meta)
         if (
           !query ||
-          [...cols(r), r[2], r.ackNote, r.ackAt, r[7], r[8]]
+          [...cols(r), subject(r), r[2], r.ackNote, r.ackAt, r[7], r[8]]
             .join(' ')
             .includes(query)
         )
@@ -639,7 +652,16 @@ export function Checks(p: Props) {
       live = false
       clearTimeout(timer)
     }
-  }, [p.visible, p.revision, overview, item, filter, query, query ? 0 : offset])
+  }, [
+    p.visible,
+    p.revision,
+    overview,
+    item,
+    filter,
+    account,
+    query,
+    query ? 0 : offset,
+  ])
   if (!overview)
     return (
       <div className="band">
@@ -827,7 +849,7 @@ export function Checks(p: Props) {
                   {selectable(r) && (
                     <input
                       type="checkbox"
-                      aria-label={'选择 ' + r[3]}
+                      aria-label={'选择 ' + subject(r)}
                       checked={checked.includes(r.groupKey)}
                       onChange={(e) =>
                         mark(
@@ -843,7 +865,7 @@ export function Checks(p: Props) {
                   const h = headers[j],
                     num = numeric(h)
                   const diff = h.includes('差额') && !!Number(s)
-                  const text = displayCell(s, h)
+                  const text = displayCell(r, s, h)
                   return (
                     <td
                       key={h}
@@ -942,7 +964,7 @@ export function Checks(p: Props) {
               {confirming.length > 1
                 ? countText(confirming.length) + ' 项'
                 : cols(confirming[0])
-                    .map((s, i) => displayCell(s, headers[i]))
+                    .map((s, i) => displayCell(confirming[0], s, headers[i]))
                     .filter(Boolean)
                     .join(' · ')}
             </div>
@@ -978,7 +1000,7 @@ export function Checks(p: Props) {
           onClose={() => show(undefined)}
         >
           <h3>
-            {selected[1]} · {selected[3]} {voucherText(selected[4])}
+            {selected[1]} · {subject(selected)} {voucherText(selected[4])}
           </h3>
           <p>
             {selected.from !== selected.to

@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useMemo } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import {
+  accountDisplay,
+  buildAccountHierarchy,
   amount,
   auditAmount,
   checkText,
@@ -62,6 +64,7 @@ export type MappingChoice = {
 }
 type Mode = '更新' | '补新'
 export interface Trial {
+  accountNames?: [string, string][]
   mode?: Mode
   modes?: Partial<
     Record<
@@ -405,6 +408,15 @@ export function ImportPanel({
   const [rules, setRules] = useState<Record<string, string>>({})
   const [selection, setSelection] = useState<Record<string, string>>({})
   const [defer, setDefer] = useState(false)
+  const account = useMemo(
+    () =>
+      accountDisplay(
+        buildAccountHierarchy(
+          (t?.accountNames ?? []).map(([code, name]) => ({ code, name })),
+        ),
+      ),
+    [t],
+  )
   const reviews = t?.mapping ?? []
   const mappingRef = useRef<HTMLDetailsElement>(null)
   const choices: MappingChoice[] = []
@@ -630,9 +642,7 @@ export function ImportPanel({
                             const value = selection[key] ?? item
                             return (
                               <tr key={code}>
-                                <td>
-                                  {code}　{name}
-                                </td>
+                                <td>{account.label(code, name)}</td>
                                 <td>
                                   <select
                                     aria-label={
@@ -910,9 +920,7 @@ export function ImportPanel({
                         const selected = rules[code]
                         return (
                           <tr key={code}>
-                            <td>
-                              {code}　{d.name}
-                            </td>
+                            <td>{account.label(code, d.name)}</td>
                             <td>{d.dims.join('、')}</td>
                             <td>
                               {d.auto === '待核' ? (

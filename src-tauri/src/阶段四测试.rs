@@ -19,7 +19,7 @@ fn 假表合并() {
 #[test]
 fn 资源与版本() {
     let version = env!("CARGO_PKG_VERSION");
-    assert_eq!(version, "1.3.0");
+    assert_eq!(version, "1.5.0");
     for config in [
         include_str!("../../package.json"),
         include_str!("../tauri.conf.json"),

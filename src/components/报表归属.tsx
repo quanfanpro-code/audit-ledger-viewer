@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { allowedItems, call } from '../Import'
-import { amount } from '../format'
+import { useAccounts, amount } from '../format'
 import { useDisplay } from '../偏好'
 import type { Report } from '../Stage'
 export async function exportSheet(tabId: string, snapshot: object) {
@@ -106,6 +106,7 @@ export function Mapping({
   const [item, choose] = useState(''),
     [preview, set] = useState<Preview>(),
     [error, warn] = useState('')
+  const account = useAccounts()
   const choices = optionsFor(r, codes)
   const key = codes.join(',')
   type Rule = Report['accounts'][string]
@@ -160,9 +161,7 @@ export function Mapping({
       <h3>修改归属 · 仅影响 {year} 年</h3>
       {codes.map((c) => (
         <div key={c} className="pair">
-          <span>
-            {c} {r.names[c]}
-          </span>
+          <span>{account.label(c, r.names[c])}</span>
           {r.accounts[c]?.item || '待映射'}
         </div>
       ))}

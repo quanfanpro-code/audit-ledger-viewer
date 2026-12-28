@@ -49,6 +49,7 @@ pub struct Frame {
     pub warnings: Set<String>,
     pub details: Set<String>,
     pub business: Set<String>,
+    detail_codes: Map<String, Set<String>>,
     incomplete_dims: Set<String>,
     pub plain: bool,
     pub dupont_mismatch: bool,
@@ -402,6 +403,10 @@ fn frame(
                         }
                     )
                 };
+                f.detail_codes
+                    .entry(label.clone())
+                    .or_default()
+                    .insert(code.into());
                 businesses.insert(label.clone(), item.to_string());
                 local.entry(label).or_default().push(id)
             }

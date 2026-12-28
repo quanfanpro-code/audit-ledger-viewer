@@ -7,12 +7,13 @@ import { Chart } from '../components/Charts'
 import { Drawer } from '../components/Drawer'
 import { Money, exportSheet } from '../components/报表归属'
 import { withPeriods } from './财务报表'
-import { percent, isChildCode } from '../format'
+import { useAccounts, percent, isChildCode } from '../format'
 type Account = { code: string; name: string; aux: string }
 type Monthly = { periods: number[]; rows: (string | string[])[][] }
 type Row = { raw: string[]; values: string[]; auxKeys?: string[] }
 const key = (a: Account) => JSON.stringify([a.code, a.aux])
-const label = (a: Account) => a.name + (a.aux ? ' · ' + displayDims(a.aux) : '')
+const rawLabel = (a: Account) =>
+  a.name + (a.aux ? ' · ' + displayDims(a.aux) : '')
 const signed = (r: string[], i: number) =>
   r[i - 1] === '贷' && Number(r[i]) ? '-' + r[i] : r[i]
 const prior = (p: number) => (p % 100 === 1 ? p - 89 : p - 1)
@@ -23,6 +24,9 @@ const rate = (s: string, t?: string) =>
       ? '上期为零'
       : '无法计算'
 export const MonthlyView = withPeriods((p) => {
+  const account = useAccounts()
+  const label = (a: Account) =>
+    rawLabel({ ...a, name: account.name(a.code, a.name) })
   const years = p.years,
     last = p.latest.year
   const [mode, time] = useState('single'),
@@ -216,6 +220,9 @@ export const MonthlyView = withPeriods((p) => {
     })
   }
   function output() {
+    const headers = items.flatMap((a) =>
+      fields.map((i) => rawLabel(a) + ' · ' + heads[i]),
+    )
     const roles = trend
       ? ['amount', 'yoy', 'mom', 'amount', 'amount']
       : ['opening', 'dr', 'cr', 'closing', 'net']

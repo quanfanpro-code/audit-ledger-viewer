@@ -342,6 +342,7 @@ impl Session {
                     .explain(index)
             }
             "auxDirectory" => self.aux_cache.page(c, &a, self.revision),
+            "accountNames" => query::account_names(c, false),
             "multiDimAccounts" => db::balance::multi_dim_accounts(c),
             "balanceAuxChildren" => db::balance::aux_children(
                 c,
@@ -382,7 +383,7 @@ impl Session {
             "manual" => crate::counterpart::jobs::manual(c, &a),
             "original" => Ok(json!(crate::counterpart::lines(c, key)?
                 .into_iter()
-                .map(|r| json!([r.id, r.name, query::money(r.net())]))
+                .map(|r| json!([r.id, r.name, query::money(r.net()), r.code]))
                 .collect::<Vec<_>>())),
             "split" => {
                 if let Some(auto) = a["auto"].as_bool() {
@@ -1097,6 +1098,7 @@ mod stage3 {
             let preview = s
                 .act("preview", json!({"cards":s.batch.cards}), &job)
                 .unwrap();
+            assert_eq!(preview["accountNames"][0], json!(["1122", "应收账款"]));
             assert_eq!(
                 preview["dimensions"],
                 json!({"1122":{
@@ -1116,6 +1118,8 @@ mod stage3 {
             );
             s.act("commit", json!({"key":"补新","rules":{"1122":rule}}), &job)
                 .unwrap();
+            let directory = s.act("accountNames", json!({}), &job).unwrap();
+            assert_eq!(directory, preview["accountNames"]);
             let c = s.db.as_ref().unwrap();
             assert_eq!(db::setting(c, "rule:1122").unwrap(), rule);
             assert_eq!(

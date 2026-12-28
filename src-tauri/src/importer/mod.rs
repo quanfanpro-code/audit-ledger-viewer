@@ -416,6 +416,7 @@ impl Batch {
             )
         }
         self.mapping = 导入映射::review(&tx)?;
+        let account_names = db::query::account_names(&tx, true)?;
         let direct = known
             && self.mapping.is_empty()
             && !self.org.is_empty()
@@ -427,6 +428,7 @@ impl Batch {
         tx.commit()?;
         self.summary = json!({"modes":modes,"org":self.org,"book":self.book,"overlap":overlap,"changes":changes,"cumulative":cumulative,"totals":totals,"checks":issues,"failed":failed,"excluded":excluded,"direct":direct,"uncertain":uncertain});
         let mut preview = self.summary.clone();
+        preview["accountNames"] = account_names;
         preview["mapping"] = json!(self.mapping);
         preview["dimensions"] = json!(self.dimensions);
         Ok(preview)

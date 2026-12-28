@@ -1,3 +1,4 @@
+import { useAccounts } from '../format'
 import { useEffect, useState } from 'react'
 import type { Filter, Info } from '../Workspace'
 import type { Account, Change } from './序时账与明细'
@@ -28,7 +29,7 @@ export const crossNames = [
 ]
 export const auxWidths = {
   code: 106,
-  name: 134,
+  name: 190,
   dims: 196,
   openDir: 74,
   dir: 74,
@@ -108,6 +109,7 @@ export function AuxTools({
   const cross = q.page === '跨科目汇总'
   const [active, select] = useState('')
   const dim = cross ? q.crossDim || '@party' : active
+  const account = useAccounts()
   const [keyword, search] = useState('')
   const [cursor, move] = useState({ scope: '', offset: 0 })
   const [data, show] = useState<Directory>({ dims: [], items: [], total: 0 })
@@ -213,7 +215,7 @@ export function AuxTools({
           <option value="">全部科目</option>
           {accounts.map((a) => (
             <option key={a.code} value={a.code}>
-              {a.code} {a.name}
+              {account.label(a.code, a.name)}
             </option>
           ))}
         </select>

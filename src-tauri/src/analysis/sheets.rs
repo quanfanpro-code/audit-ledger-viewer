@@ -47,6 +47,41 @@ pub(super) fn coverage(c: &Connection) -> Result<(Set<i64>, Set<i64>)> {
  }
     Ok((months, flows))
 }
+// 总览补充指标仅返回节点和数值，保留原分析表的行序及导出公式。
+pub(super) fn chart_metric(g: &mut Graph, fs: &[Frame], ps: &[Period], kind: usize) -> Value {
+    Value::Array(
+        fs.iter()
+            .zip(ps)
+            .map(|(f, p)| {
+                let id = match kind {
+                    3 => g.op("营业利润率", "ratio", &[f.id("营业利润"), f.id("营业收入")]),
+                    4 if f.plain => {
+                        let id = g.op(
+                            "现金比率",
+                            "ratio",
+                            &[f.id("货币资金"), f.id("流动负债合计")],
+                        );
+                        g.0[id].percent = false;
+                        id
+                    }
+                    6 => {
+                        let prior = p.prior.filter(|&i| {
+                            fs[i].meaning.get("营业利润") == f.meaning.get("营业利润")
+                        });
+                        g.op(
+                            "营业利润增长率",
+                            "rate",
+                            &[f.id("营业利润"), prior.map_or(0, |i| fs[i].id("营业利润"))],
+                        )
+                    }
+                    _ => 0,
+                };
+                json!([id, g.0[id].value])
+            })
+            .collect(),
+    )
+}
+
 impl Suite {
     pub fn build(c: &mut Connection, a: &Value) -> Result<Self> {
         let align = group_accounts(a)?;
@@ -140,7 +175,22 @@ impl Suite {
         }
         if kind == 0 || a["batch"] == true {
             let (cat, base, options_by_category) = structure(&frames, &ps, a)?;
-            options["structure"] = json!({"category":cat,"base":base,"value":g.0[frames.last().unwrap().id(&base)].value,"categories":options_by_category,"basis":"产品分析口径","showInactive":a["showInactive"]==true});
+            options["structure"] = json!({"category":cat,"base":base,"value":g.0[frames.last().unwrap().id(&base)].value,"values":frames.iter().map(|f|g.0[f.id(&base)].value).collect::<Vec<_>>(),"categories":options_by_category,"basis":"产品分析口径","showInactive":a["showInactive"]==true});
+        }
+        if a["batch"] != true && matches!(kind, 3 | 4 | 6) {
+            options["chartMetric"] = chart_metric(&mut g, &frames, &ps, kind);
+        }
+        if a["batch"] != true && matches!(kind, 1 | 2) {
+            let mut codes = Map::<_, Set<_>>::new();
+            for f in &frames {
+                for (label, members) in &f.detail_codes {
+                    codes
+                        .entry(label)
+                        .or_default()
+                        .extend(members.iter().cloned());
+                }
+            }
+            options["detailCodes"] = json!(codes);
         }
         if kind == 9 {
             options["dupontWarnings"] = json!(frames

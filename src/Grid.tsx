@@ -1,6 +1,6 @@
 import { useDisplay, density, monetary } from './偏好'
 import { ContextMenu, type Actions } from './components/ContextMenu'
-import { amount } from './format'
+import { amount, useAccounts } from './format'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent as Pointer, CSSProperties } from 'react'
 import { invoke } from '@tauri-apps/api/core'
@@ -94,6 +94,7 @@ const Row = memo(function Row({
   rects: Rect[]
 }) {
   const p = useDisplay()
+  const account = useAccounts()
   return (
     <div
       className={reading ? 'row reading' : 'row'}
@@ -107,6 +108,24 @@ const Row = memo(function Row({
       </span>
       {columns.map((name, j) => {
         const raw = data?.[j]
+        const combined = fields[j] === 'account'
+        const code = combined
+          ? raw?.split(' ', 1)[0]
+          : fields[j] === 'name'
+            ? data?.[fields.indexOf('code')]
+            : undefined
+        const subject =
+          code && raw && (!data?.raw || data.index != null)
+            ? combined
+              ? raw.slice(code.length + 1)
+              : raw
+            : undefined
+        const label =
+          code && subject
+            ? combined
+              ? account.label(code, subject)
+              : account.name(code, subject)
+            : undefined
         const money =
           raw !== undefined && monetary.test(name)
             ? amount(
@@ -141,9 +160,17 @@ const Row = memo(function Row({
                     ? 'direction'
                     : ''
             }
-            title={money?.title ?? raw}
+            title={
+              code && subject
+                ? account.path(code, subject)
+                : (money?.title ?? raw)
+            }
           >
-            {(data && render?.(data, fields[j])) ?? money?.text ?? raw ?? '…'}
+            {(data && render?.(data, fields[j])) ??
+              money?.text ??
+              label ??
+              raw ??
+              '…'}
           </span>
         )
       })}

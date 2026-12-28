@@ -1,3 +1,4 @@
+import { useAccounts } from '../format'
 import { useState, useEffect, useRef } from 'react'
 import { readPage, readAll, type Info } from '../Workspace'
 import { call } from '../Import'
@@ -55,6 +56,7 @@ function PendingRow({
   tabId: string
   say: (s: string) => void
 }) {
+  const account = useAccounts()
   const [number, find] = useState(''),
     [choices, list] = useState<Map<string, string>>(new Map()),
     [key, pick] = useState('')
@@ -76,9 +78,15 @@ function PendingRow({
         if (target && !next.has(target))
           next.set(
             target,
-            [r[0], r[1], r[2], r[3], r[4], r[6], r[7], '来源行 ' + r[19]].join(
-              ' ',
-            ),
+            [
+              r[0],
+              r[1],
+              account.label(r[2], r[3]),
+              r[4],
+              r[6],
+              r[7],
+              '来源行 ' + r[19],
+            ].join(' '),
           )
       }
       skip(index)
@@ -153,6 +161,7 @@ function PendingRow({
   )
 }
 export function Marked(p: Props) {
+  const account = useAccounts()
   const [whole, choose] = useState(p.initialTab === '凭证清单'),
     [direct, only] = useState(false),
     [version, refresh] = useState(0),
@@ -335,6 +344,7 @@ export function Marked(p: Props) {
               {headers.map((h) => (
                 <th key={h}>{h}</th>
               ))}
+              {!whole && <th>会计科目</th>}
               <th>操作</th>
             </tr>
           </thead>
@@ -373,6 +383,11 @@ export function Marked(p: Props) {
                     }}
                   />
                 </td>
+                {!whole && (
+                  <td title={account.path(r[2], r[3])}>
+                    {account.label(r[2], r[3])}
+                  </td>
+                )}
                 <td>
                   {source(r) === '直接勾选' && (
                     <button onClick={() => save(r)}>取消勾选</button>

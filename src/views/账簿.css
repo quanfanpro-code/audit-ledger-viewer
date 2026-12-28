@@ -115,8 +115,11 @@
   color: var(--accent);
   border-color: var(--accent);
 }
-.core .aux-code {
-  width: 114px;
+.real .filters.core .aux-code,
+.real .filters.core input[aria-label='科目速切'] {
+  width: min(260px, 26vw);
+  flex: 0 1 auto;
+  max-width: 260px;
 }
 .compact-grid .row[data-row-kind='subtotal'] {
   color: var(--accent);

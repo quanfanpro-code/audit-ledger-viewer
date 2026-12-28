@@ -1,3 +1,4 @@
+import { useAccounts } from '../format'
 import { useState, useEffect } from 'react'
 import type { Report } from '../Stage'
 import { call, type History } from '../Import'
@@ -6,6 +7,7 @@ import { readAll, type Info } from '../Workspace'
 import { Drawer } from '../components/Drawer'
 import { withPeriods } from './财务报表'
 export function Dimensions({ inline = false }: { inline?: boolean }) {
+  const account = useAccounts()
   type Item = {
     code: string
     name: string
@@ -71,7 +73,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
             <option value="">选择明细科目</option>
             {list.map((a) => (
               <option key={a.code} value={a.code}>
-                {a.code} {a.name}
+                {account.label(a.code, a.name)}
               </option>
             ))}
           </select>
@@ -81,7 +83,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
         list.map((a) => (
           <div className="pair" key={a.code}>
             <span>
-              {a.code} {a.name}　{a.status} · {a.dims.join(' / ')}
+              {account.label(a.code, a.name)}　{a.status} · {a.dims.join(' / ')}
             </span>
             {select(a)}
           </div>
@@ -93,6 +95,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
   )
 }
 export const RulesCenter = withPeriods((p) => {
+  const account = useAccounts()
   const groups = ['原账与导入', '财务报表', '辅助与往来', '跨年与分析']
   const years = p.years,
     [year, choose] = useState(p.latest.year),
@@ -194,7 +197,11 @@ export const RulesCenter = withPeriods((p) => {
       : 0
   }
   const names = Object.keys(r.names)
-    .filter((c) => (c + r.names[c]).includes(q))
+    .filter(
+      (c) =>
+        (c + r.names[c]).includes(q) ||
+        account.label(c, r.names[c]).includes(q),
+    )
     .sort(
       (a, b) =>
         Number(amounts.has(b)) - Number(amounts.has(a)) ||
@@ -279,6 +286,8 @@ export const RulesCenter = withPeriods((p) => {
       ...v,
     })),
   ].filter((x) => ['资产', '负债'].includes(x.kind))
+  const pairLabel = (id: string) =>
+    id.startsWith('@') ? id.slice(1) : account.label(id, r.names[id])
   const destinations = pairs.filter(
     (x) =>
       x.side === dir &&
@@ -430,7 +439,7 @@ export const RulesCenter = withPeriods((p) => {
                   ))}
                   {Object.keys(r.names).map((c) => (
                     <option key={c} value={'科目:' + c}>
-                      {c} {r.names[c]}
+                      {account.label(c, r.names[c])}
                     </option>
                   ))}
                 </select>
@@ -507,7 +516,9 @@ export const RulesCenter = withPeriods((p) => {
                         />
                       </td>
                       <td>{k}</td>
-                      <td title={r.names[k]}>{r.names[k]}</td>
+                      <td title={account.path(k, r.names[k])}>
+                        {account.name(k, r.names[k])}
+                      </td>
                       {(a
                         ? [a.opening, a.dr, a.cr, a.closing]
                         : (balances.get(k) ?? Array(4).fill(null))
@@ -554,7 +565,7 @@ export const RulesCenter = withPeriods((p) => {
                 <option value="">转出项目或科目</option>
                 {pairs.map((x) => (
                   <option key={x.id} value={x.id}>
-                    {x.label}
+                    {pairLabel(x.id)}
                   </option>
                 ))}
               </select>
@@ -577,7 +588,7 @@ export const RulesCenter = withPeriods((p) => {
                 <option value="">转入项目或科目</option>
                 {destinations.map((x) => (
                   <option key={x.id} value={x.id}>
-                    {x.label}
+                    {pairLabel(x.id)}
                   </option>
                 ))}
               </select>
@@ -610,7 +621,7 @@ export const RulesCenter = withPeriods((p) => {
                   />
                   {x.group}
                 </label>
-                {x.source.replace('@', '')} · {x.dir === 1 ? '借方' : '贷方'} →
+                {pairLabel(x.source)} · {x.dir === 1 ? '借方' : '贷方'} →
                 <select
                   value={x.target}
                   onChange={(e) =>
@@ -626,7 +637,7 @@ export const RulesCenter = withPeriods((p) => {
                     .filter((v) => v.side === x.dir || v.id === x.target)
                     .map((v) => (
                       <option key={v.id} value={v.id}>
-                        {v.label}
+                        {pairLabel(v.id)}
                       </option>
                     ))}
                 </select>
@@ -753,7 +764,7 @@ export const RulesCenter = withPeriods((p) => {
                       </td>
                       <td>{a.year}</td>
                       <td>{a.code}</td>
-                      <td>{a.title}</td>
+                      <td>{account.name(a.code, a.title)}</td>
                       <td className="num">
                         <Money v={a.amount} />
                       </td>

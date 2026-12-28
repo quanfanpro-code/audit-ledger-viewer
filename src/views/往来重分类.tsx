@@ -1,3 +1,4 @@
+import { useAccounts } from '../format'
 import { writeTable } from '../ledger'
 import { useEffect, useState } from 'react'
 import { call } from '../Import'
@@ -18,6 +19,7 @@ function sum(rows: Move[], tax = false) {
   )
 }
 export const Reclass = withPeriods((p) => {
+  const account = useAccounts()
   const years = p.years
   const [only, restrict] = useState(false),
     [offset, skip] = useState(0)
@@ -424,7 +426,10 @@ export const Reclass = withPeriods((p) => {
                 </td>
                 <td>{r.object || '未指定'}</td>
                 <td>
-                  {r.code} {r.source}
+                  {account.label(
+                    r.code,
+                    after.names?.[r.code] || account.raw(r.code) || r.source,
+                  )}
                 </td>
                 <td>{r.item}</td>
                 {[r.available, r.amount, r.tax].map((v, j) => (
@@ -456,7 +461,10 @@ export const Reclass = withPeriods((p) => {
               {change.map((v, i) => (
                 <div className="pair" key={i}>
                   <span>
-                    {batch[i].object} → {v.target.replace('@', '')}
+                    {batch[i].object} →{' '}
+                    {v.target.startsWith('@')
+                      ? v.target.slice(1)
+                      : account.label(v.target, after.names?.[v.target])}
                   </span>
                   <Money v={batch[i].include ? batch[i].amount : 0} /> →{' '}
                   <Money v={include ? v.amount : 0} /> 税 <Money v={v.tax} />

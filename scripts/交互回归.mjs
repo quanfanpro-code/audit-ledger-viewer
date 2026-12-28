@@ -16,7 +16,7 @@ before(async () => {
           api.onLoad({ filter: /Workspace[.]tsx$/ }, async ({ path }) => ({
             contents:
               (await readFile(path, 'utf8')) +
-              '\nexport {Pane,blank,fresh,makeTab}',
+              '\nexport {Pane,BookAccounts,blank,fresh,makeTab}',
             loader: 'tsx',
           }))
         },
@@ -41,7 +41,10 @@ before(async () => {
           window.updateBook = updateBook
           return <Component visible active revision={1} initialTab={types[props.kind]} {...props} {...book} range={range} setRange={setRange}/>
         }
-        root.render(<View/>)
+        if (props.accounts) {
+          const h = format.buildAccountHierarchy(props.accounts.map(([code, name]) => ({code, name})))
+          root.render(<format.AccountContext.Provider value={format.accountDisplay(h)}><View/></format.AccountContext.Provider>)
+        } else root.render(<View/>)
       }
       window.years = (queries,book) => {
         function Pane({initial,i}) {
@@ -52,7 +55,8 @@ before(async () => {
         window.queries=queries
         root.render(<>{queries.map((q,i)=><Pane key={i} i={i} initial={q}/>)}</>)
       }
-      import {Pane,blank,fresh,makeTab} from './src/Workspace'
+      import {Pane as LedgerPane,BookAccounts,blank,fresh,makeTab} from './src/Workspace'
+      function Pane(props){return <BookAccounts book={props.book}><LedgerPane {...props}/></BookAccounts>}
       window.stageView=(name,periods,years)=>{
         window.calls=[]
         window.link=null
@@ -66,9 +70,15 @@ before(async () => {
         window.saved=null
         const tab={id:'test',view:fresh({...blank,page:'辅助余额',code:'1122',...patch}),stack:[],zoom:1}
         const years=Object.fromEntries([2025,2026].map(y=>[y,{from:y*100+1,to:y*100+1,missing:[],adjustments:[],cumulative:[]}]))
-        return new Promise(ready=>root.render(<Pane key={Math.random()} visible active tab={tab} book={{start:202501,end:202601,periods:['202501','202601'],years,revision:1}} updateTab={x=>{window.view=x.view;ready()}}/>))
+        return new Promise(ready=>root.render(<Pane key={Math.random()} visible active tab={tab} book={{org:'示例单位',start:202501,end:202601,periods:['202501','202601'],years,revision:1}} updateTab={x=>{window.tabTitle=x.title;window.view=x.view;ready()}}/>))
       }
+      import * as format from './src/format'
+      window.accountFormat = format
       window.writeTable = writeTable
+      window.reloadLedger=(book,code)=>{
+        const tab={id:'reload',view:fresh({...blank,page:'明细',code}),stack:[],zoom:1}
+        root.render(<Pane visible active tab={tab} book={book} updateTab={x=>window.tabTitle=x.title}/>)
+      }
     `,
     },
     jsx: 'automatic',
@@ -104,8 +114,18 @@ before(async () => {
           if (op === 'reportsMultiYear')
             return { columns: [], balance: [], income: [] }
           if (a.tabId?.endsWith('-list')) {
+            if (window.subjects && op === 'page')
+              return {
+                rows: [subjects[0], subject].map((cells) => ({
+                  cells,
+                  rowId: JSON.stringify([cells[0], '']),
+                })),
+              }
             if (op === 'query')
-              return { count: a.q.page === '辅助余额' ? 2 : 0, epoch: 1 }
+              return {
+                count: window.subjects || a.q.page === '辅助余额' ? 2 : 0,
+                epoch: 1,
+              }
             if (op === 'page')
               return {
                 rows: (window.monthKeys ?? ['客户:甲', '客户:甲；项目:乙']).map(
@@ -203,6 +223,15 @@ before(async () => {
               unassigned: { pending: false },
               diff: {},
             }
+          if (op === 'accountNames') return window.directory ?? window.subjects ?? []
+          if (op === 'voucherCatalog')
+            return {
+              years: [2026],
+              periods: ['202601'],
+              words: ['记'],
+              count: 1,
+              numbers: [{ v: '["202601","记","1"]', no: '1' }],
+            }
           if (op === 'query') {
             const colKeys = [
               'code',
@@ -219,6 +248,8 @@ before(async () => {
               'memo',
               'running',
               'entryMark',
+              'level',
+              'source',
             ]
             return {
               count: a.q.from === 202501 ? 0 : 1,
@@ -229,6 +260,34 @@ before(async () => {
               debit: 60,
               credit: 0,
               lines: a.q.page === '辅助明细',
+            }
+          }
+          if (op === 'page' && window.subjects) {
+            const list = a.tabId.endsWith('-accounts')
+              ? window.subjects
+              : [window.subject]
+            return {
+              rows: list.map(([code, name]) => ({
+                rowId: JSON.stringify([code, '']),
+                cells: [
+                  code,
+                  name,
+                  '',
+                  '借',
+                  '0',
+                  '60',
+                  '0',
+                  '借',
+                  '60',
+                  '2026-01-01',
+                  '1',
+                  '摘要',
+                  '',
+                  '',
+                  '2',
+                  '原表',
+                ],
+              })),
             }
           }
           if (op === 'page')
@@ -517,6 +576,7 @@ test('年度下拉只在适用的比较方式显示', async () => {
 
 test('增长折线联查增长率，柱子查本期', async () => {
   await finance(6)
+  await page.locator('.sheet tbody tr td').first().click()
   await page.locator('[data-series="1"] g circle').first().click()
   assert.match(await page.locator('.trace').innerText(), /计算节点4/)
   await page.locator('[data-series="0"] rect').last().click()
@@ -1516,5 +1576,687 @@ test('三轮09和10 财务分析取数联查保留全部精确条件', async () 
     assert.equal(q.businessOnly, source.businessOnly)
     assert.deepEqual([q.aux, q.auxKeys, q.exactAux, q.dimFilters],
       [source.auxKey, source.auxKeys, true, source.dimFilters])
+  }
+})
+
+const chartRows = (rows) =>
+  rows.map((values, i) =>
+    values.map((n, j) => [
+      10 * i + j + 1,
+      n,
+      false,
+      '',
+      '',
+      n == null ? '无法计算' : '有效数值',
+    ]),
+  )
+const press = (name) => page.getByRole('button', { name, exact: true }).click()
+test('升级 结构主分母、合并、排除减项、比较与损益', async () => {
+  const amounts = [19, 18, 17, 16, 15, 14, 13, 12, 11, 10, -5]
+  const names = [...amounts.map((_, i) => '项目' + i), '资产合计']
+  await finance(0, names, {
+    columns: [0, 0, 1, 1, 1],
+    headers: ['上期', '占比', '本期', '占比', '百分点'],
+    roles: ['value', 'ratio', 'value', 'ratio', 'pp'],
+    ratioCols: [1, 3],
+    changeCols: [null, 4],
+    rows: chartRows(
+      [...amounts, 140].map((n) => [n * 2, n / 140, n, n / 140, 0]),
+    ),
+    detailRows: amounts.map((_, i) => i),
+    options: {
+      notices: [],
+      structure: {
+        category: '资产结构',
+        base: '资产合计',
+        categories: { 资产结构: ['资产合计'], 损益结构: ['营业收入'] },
+      },
+    },
+  })
+  assert.match(
+    await page.locator('.donut-center').innerText(),
+    /资产合计[\s\S]*140/,
+  )
+  const legend = page.locator('.donut-legend')
+  assert.match(await legend.innerText(), /其他（2 项）/)
+  const slices = [19, 18, 17, 16, 15, 14, 13, 12, 21]
+  const shares = await legend.locator('button b').allTextContents()
+  assert.deepEqual(shares, slices.map((n) => ((n / 140) * 100).toFixed(2) + '%'))
+  const total = shares.reduce((s, x) => s + parseFloat(x), 0)
+  assert.ok(Math.abs(total - (145 / 140) * 100) < 0.05)
+  // 从实际扇区周长扣除两条径向边，按内外半径之和还原圆心角。
+  const angles = await page.locator('.donut path').evaluateAll((paths) =>
+    paths.map((p) => ((p.getTotalLength() - 2 * (96 - 70)) / (96 + 70)) * 180 / Math.PI),
+  )
+  assert.equal(angles.length, slices.length)
+  angles.forEach((angle, i) =>
+    assert.ok(Math.abs(angle - (360 * slices[i]) / 145) < 0.1, String(angle)),
+  )
+  assert.ok(Math.abs(angles.reduce((a, b) => a + b) - 360) < 0.2)
+  assert.doesNotMatch(await legend.innerText(), /项目10/)
+  assert.match(await page.locator('.donut').innerText(), /1 项负值/)
+  await legend.locator('button').first().click()
+  assert.match(await page.locator('.trace').innerText(), /计算节点4/)
+  await page.getByLabel('结构图期间').selectOption('0')
+  assert.match(await page.locator('.donut-center').innerText(), /280/)
+  await press('两期双饼对比')
+  assert.equal(await page.locator('.donut-center').count(), 2)
+  await press('占比变动图（百分点）')
+  assert.match(
+    await page.locator('.chart svg').getAttribute('aria-label'),
+    /百分点/,
+  )
+  await press('占比条形图')
+  assert.equal(await page.locator('.chart rect').count(), 22)
+  await page.evaluate(() =>
+    Object.assign(data.options.structure, {
+      category: '损益结构',
+      base: '营业收入',
+    }),
+  )
+  await page.getByLabel('结构类别').selectOption({ label: '损益结构' })
+  await page.locator('.chart rect').first().waitFor()
+  assert.match(
+    await page.locator('.finance').innerText(),
+    /损益各项目含正负抵消/,
+  )
+})
+test('复核 农村集体收益及收益分配结构只按基准绘制条形图', async () => {
+  const category = '收益及收益分配结构'
+  await finance(0, ['经营收入', '经营支出'], {
+    columns: [0, 0, 1, 1],
+    roles: ['value', 'ratio', 'value', 'ratio'],
+    ratioCols: [1, 3],
+    rows: chartRows([[80, 1, 100, 1], [20, 0.25, 40, 0.4]]),
+    detailRows: [0, 1],
+    options: {
+      notices: [],
+      structure: { category, base: '经营收入', categories: { [category]: ['经营收入'] } },
+    },
+  })
+  assert.equal(await page.locator('.donut, button:text-is("饼图"), button:text-is("两期双饼对比")').count(), 0)
+  assert.equal(await page.locator('.chart rect').count(), 4)
+  assert.match(await page.locator('.chart svg').getAttribute('aria-label'), /占经营收入/)
+  assert.match(await page.locator('.finance').innerText(), /正负抵消.*占经营收入/)
+})
+test('升级 集中度尾部补足、负余额、切片追溯和无分母', async () => {
+  const names = Array.from({ length: 13 }, (_, i) => '客商' + i)
+  const rows = chartRows(
+    names.map((_, i) =>
+      i === 12 ? [0, null, -20, null] : [10, 1 / 12, 10, 1 / 12],
+    ),
+  )
+  const config = {
+    columns: [0, 0, 1, 1],
+    roles: ['value', 'ratio', 'value', 'ratio'],
+    rows,
+    options: {
+      notices: [],
+      concentration: [
+        [5 / 12, 10 / 12],
+        [5 / 12, 10 / 12],
+      ],
+    },
+  }
+  await finance(7, names, config)
+  assert.match(
+    await page.locator('.donut-center').innerText(),
+    /CR5[\s\S]*CR10/,
+  )
+  assert.match(
+    await page.locator('.donut').innerText(),
+    /其余客商（4 家）[\s\S]*33.33%[\s\S]*40.00[\s\S]*剔除 1 家负余额/,
+  )
+  await page.locator('.donut svg path').first().click()
+  assert.match(await page.locator('.trace').innerText(), /计算节点3/)
+  assert.match(await page.locator('.sheet tr.picked').innerText(), /客商0/)
+  await page.locator('select:has(option:text-is("前十名"))').selectOption('10')
+  assert.match(
+    await page.locator('.donut-center').innerText(),
+    /CR10[\s\S]*CR5/,
+  )
+  await page.locator('.donut-legend button').last().click()
+  await page.locator('.donut-member').first().click()
+  assert.match(await page.locator('.trace').innerText(), /计算节点103/)
+  await page.locator('select:has(option:text-is("前十名"))').selectOption('10')
+  await press('金额排行条形图')
+  assert.equal(await page.locator('.chart rect').count(), 10)
+  await page.locator('select:has(option:text-is("全部排名"))').selectOption('0')
+  assert.equal(await page.locator('.chart rect').count(), 13)
+  assert.match(await page.locator('.chart g').last().textContent(), /客商12.*-20/)
+  await page.locator('.chart rect').last().click()
+  assert.match(await page.locator('.trace').innerText(), /计算节点123/)
+  await finance(7, ['空'], { ...config, rows: chartRows([[0, null, 0, null]]) })
+  assert.match(await page.locator('.finance').innerText(), /无可用占比/)
+})
+test('复核 历史集中度先筛正数，固定前五前十可全部落入其余客商', async () => {
+  const names = Array.from({ length: 11 }, (_, i) => '客户' + (i + 1))
+  await finance(7, names, {
+    columns: [0, 0, 1, 1],
+    roles: ['value', 'ratio', 'value', 'ratio'],
+    rows: chartRows(names.map((_, i) => [i === 10 ? 100 : 0, i === 10 ? 1 : null, 10, 1 / 11])),
+  })
+  await page.getByLabel('分析期间').selectOption('0')
+  const donut = page.locator('.donut')
+  assert.match(await donut.innerText(), /客户11[\s\S]*100\.00%/)
+  for (const k of ['5', '10']) {
+    await page.locator('select:has(option:text-is("前十名"))').selectOption(k)
+    assert.equal(await donut.locator('path').count(), 1)
+    assert.match(await donut.innerText(), /其余客商（1 家）[\s\S]*100\.00%/)
+  }
+  await donut.locator('.donut-legend button').click()
+  await donut.locator('.donut-member').click()
+  assert.match(await page.locator('.trace').innerText(), /计算节点101/)
+  assert.match(await page.locator('.sheet tr.picked').innerText(), /客户11/)
+})
+test('升级 年度展开只绘月度并能收起', async () => {
+  await finance(
+    1,
+    ['营业收入', '营业成本', '毛利', '毛利率'],
+    {
+      options: {
+        notices: [],
+        annual: [
+          {
+            period: 202600,
+            months: [
+              { period: 202601, revenue: 1, cost: 1, gross: 0, margin: 0 },
+            ],
+          },
+        ],
+      },
+    },
+    [202601, 202612],
+  )
+  await page.getByLabel('展开 2026 年').click()
+  assert.equal(await page.locator('.chart rect').count(), 3)
+  assert.doesNotMatch(
+    await page.locator('.chart svg').textContent(),
+    /202[56]年/,
+  )
+  await press('收起至年度')
+  assert.equal(await page.locator('.chart rect').count(), 6)
+})
+test('复核 费用缺依据或无法计算时列出缺项，无业务不阻止绘图', async () => {
+  const names = ['销售费用', '管理费用', '研发费用', '财务费用', '期间费用合计']
+  const rows = chartRows(names.map((_, i) => [10, i ? null : 100, null, null]))
+  rows[1][1][5] = '缺依据'
+  rows[3][1][5] = '无业务'
+  await finance(2, names, { rows })
+  await press('费用结构饼图')
+  assert.equal(await page.locator('.donut path').count(), 0)
+  const note = await page.locator('.finance [role=alert]').innerText()
+  assert.match(note, /管理费用.*缺依据.*研发费用.*无法计算/)
+  assert.doesNotMatch(note, /财务费用/)
+  await page.getByLabel('分析期间').selectOption('0')
+  assert.equal(await page.locator('.donut path').count(), 4)
+  rows[1][1][5] = rows[2][1][5] = '无业务'
+  await finance(2, names, { rows })
+  await press('费用结构饼图')
+  assert.equal(await page.locator('.donut path').count(), 1)
+})
+test('复核 仅末级同名费用保留分组，费用对照名保留内部中点', async () => {
+  const names = ['销售费用 · 招待费', '管理费用 · 招待费', '财务费用 · 华东 · 上海']
+  const accounts = [['660101', '招待费'], ['660201', '招待费'], ['660301', '上海'], ['6603', '财务费用']]
+  const detailCodes = Object.fromEntries(names.map((name, i) => [name, [accounts[i][0]]]))
+  await finance(2, [...names, '销售费用', '管理费用', '财务费用'], {
+    options: { notices: [], expenseBases: [], detailCodes },
+  }, undefined, { accounts })
+  await page.getByPlaceholder('筛选项目').fill('招待费')
+  const rows = page.locator('.sheet tbody tr')
+  const labels = await rows.locator('td:first-child').allInnerTexts()
+  assert.deepEqual(labels.map((s) => s.trim()), names.slice(0, 2))
+  await rows.nth(1).locator('td.num').first().dblclick()
+  assert.match(await page.locator('.trace strong').innerText(), /管理费用 · 招待费/)
+  await page.getByPlaceholder('筛选项目').fill('上海')
+  assert.match(await rows.innerText(), /财务费用 \/ 华东 · 上海/)
+})
+test('复核 收入成本对照名取末尾指标，兼容带空格和紧邻中点', async () => {
+  const names = ['科目：华东 · 上海·收入', '科目：华东 · 杭州 · 成本']
+  const accounts = [['6001', '主营业务收入'], ['600101', '上海'], ['6401', '主营业务成本'], ['640101', '杭州']]
+  const detailCodes = { [names[0]]: ['600101'], [names[1]]: ['640101'] }
+  await finance(1, names, {
+    categories: ['科目', '科目'], options: { notices: [], detailCodes },
+  }, undefined, { accounts })
+  const rows = page.locator('.sheet tr:not(.summary):has(td[data-state])')
+  assert.match(await rows.first().innerText(), /主营业务收入 \/ 华东 · 上海·收入/)
+  await rows.last().locator('td.num').first().dblclick()
+  assert.match(await page.locator('.trace strong').innerText(), /主营业务成本 \/ 华东 · 杭州 · 成本/)
+})
+test('升级 费用堆叠、分组、饼图、负数自动回退', async () => {
+  const names = ['销售费用', '管理费用', '期间费用合计']
+  await finance(2, names)
+  const xs = () =>
+    page
+      .locator('.chart [data-series] rect:first-of-type')
+      .evaluateAll((ns) => ns.map((n) => n.getAttribute('x')))
+  let x = await xs()
+  assert.equal(x[0], x[2])
+  await press('分组柱')
+  x = await xs()
+  assert.notEqual(x[0], x[2])
+  await press('费用结构饼图')
+  assert.equal(await page.locator('.donut svg path').count(), 2)
+  await finance(2, names, {
+    rows: chartRows([
+      [10, 20, 10, 1],
+      [5, -5, -10, -2],
+      [15, 15, 0, 0],
+    ]),
+  })
+  x = await xs()
+  assert.notEqual(x[0], x[2])
+  await press('费用结构饼图')
+  assert.match(await page.locator('.donut').innerText(), /1 项负值/)
+})
+for (const [kind, overview, names] of [
+  [3, '核心指标', ['毛利率', '销售净利率', '净资产收益率']],
+  [4, '短期偿债', ['资产负债率', '流动比率', '速动比率']],
+  [5, '周转天数', ['存货周转天数', '应收账款周转天数', '应付账款周转天数']],
+  [6, '增长率', ['营业收入', '净利润', '资产合计']],
+])
+  test('升级 ' + overview + '总览、选行及返回', async () => {
+    await finance(kind, names, {
+      options: {
+        notices: [],
+        chartMetric: [
+          [81, 0.3],
+          [82, 0.4],
+        ],
+      },
+    })
+    const count = kind === 3 ? 4 : kind === 6 ? 4 : 3
+    const legend = page.locator('.chart-legend > span')
+    assert.equal(await legend.count(), count)
+    if (kind === 4) assert.equal(await page.locator('.chart-guide').count(), 2)
+    if (kind === 3) assert.equal(await page.locator('.chart rect').count(), 0)
+    await page.locator('.sheet tbody tr td').first().click()
+    assert.equal(await legend.count(), kind === 6 ? 2 : 1)
+    if (kind === 4)
+      assert.match(
+        await page.locator('.chart').textContent(),
+        /70%.*经验参考线/,
+      )
+    await press('返回' + overview + '总览')
+    assert.equal(await legend.count(), count)
+  })
+test('升级 首条预警及两期红柱、三期红点', async () => {
+  const names = ['正常', '预警']
+  const hits = { '1:1': '超出' }
+  await finance(8, names, { hits, categories: ['资产', '资产'] })
+  assert.match(await page.locator('tr[aria-current=true]').innerText(), /预警/)
+  assert.equal(
+    await page.locator('.chart rect[fill="var(--danger)"]').count(),
+    1,
+  )
+  await finance(8, names, {
+    hits,
+    categories: ['资产', '资产'],
+    columns: [0, 1, 2, 2],
+    periods: [202401, 202501, 202601].map((to) => ({
+      from: to,
+      to,
+      label: String(to),
+    })),
+  })
+  assert.equal(
+    await page.locator('.chart circle[fill="var(--danger)"]').count(),
+    1,
+  )
+})
+test('升级 实际样式窄窗图例换行、大额刻度不越界', async () => {
+  const css = await page.addStyleTag({ path: 'src/stage.css' })
+  try {
+    await page.evaluate(() => {
+      document.querySelector('#app').className = 'stage'
+      document.querySelector('#app').style.width = '630px'
+      show('Chart', {
+        labels: ['本期'],
+        series: Array.from({ length: 6 }, (_, i) => ({
+          name: '管理费用 / 很长的科目名称' + i,
+          values: [i === 5 ? 0.5 : 200000000],
+          right: i === 5,
+          line: i === 5,
+        })),
+      })
+    })
+    await page.locator('.chart-legend').waitFor()
+    assert.ok(
+      await page.evaluate(() => {
+        const el = document.querySelector('.chart-legend')
+        const boxes = Array.from(el.children, (n) => n.getBoundingClientRect())
+        const svg = document.querySelector('.chart svg')
+        return (
+          el.scrollWidth <= el.clientWidth &&
+          boxes.at(-1).top > boxes[0].top &&
+          boxes.every((b, i) =>
+            boxes
+              .slice(i + 1)
+              .every((c) => b.right <= c.left || b.bottom <= c.top),
+          ) &&
+          [...svg.querySelectorAll('text.num')].every((n) => n.getBBox().x >= 0)
+        )
+      }),
+    )
+    const ticks = page.locator('.chart svg text[x="122"]')
+    assert.deepEqual(await ticks.allTextContents(), ['亿元', '0', '0.5', '1', '1.5', '2'])
+    assert.equal(await page.locator('.chart svg text[x="963"]').last().textContent(), '50%')
+    assert.match(await page.locator('.chart-legend').innerText(), /右轴/)
+    for (const [unit, top] of [['万元', '20000'], ['百万元', '200']]) {
+      await page.evaluate((unit) => show('Chart', {
+        unit, labels: ['本期'], series: [{ name: '金额', values: [200000000] }],
+      }), unit)
+      await page.locator('.chart svg > text').filter({ hasText: unit }).waitFor()
+      assert.equal(await ticks.first().textContent(), unit)
+      assert.equal(await ticks.last().textContent(), top)
+    }
+  } finally {
+    await css.evaluate((el) => (el.disabled = true))
+    await page.locator('#app').evaluate((el) => {
+      el.className = ''
+      el.style.width = ''
+    })
+  }
+})
+
+test('复核 表内元与图表纵轴自动缩放分别说明', async () => {
+  await finance(2, ['管理费用'], { rows: chartRows([[100, 200000000, 0, 0]]) })
+  assert.equal(await page.locator('.chart svg > text').first().textContent(), '亿元')
+  assert.match(await page.locator('.band').innerText(), /表内元.*图表金额自动缩放，单位见纵轴/)
+})
+test('升级 账簿一级名、页签、凭证、余额树及编码保持原样', async () => {
+  const subjects = [
+    ['2221', '应交税费'],
+    ['2221.17', '待认证进项税'],
+    ['2241', '其他应付款'],
+    ['2241.04', '其他'],
+    ['2241.05', '借款'],
+  ]
+  await page.evaluate((rows) => (window.subjects = rows), subjects)
+  const showLedger = async (name, i, extra = {}) => {
+    await page.evaluate(
+      ([name, i, extra]) => {
+        window.subject = subjects[i]
+        return ledger({ page: name, code: subjects[i][0], ...extra })
+      },
+      [name, i, extra],
+    )
+    if (name !== '凭证' && name !== '明细')
+      await page.waitForFunction(() =>
+        [...document.querySelectorAll('.row [role=gridcell]')].some((el) =>
+          el.textContent.includes(subject[1]),
+        ),
+      )
+  }
+  const field = (k) =>
+    page.locator('.row [role=gridcell][data-field="' + k + '"]').first()
+  try {
+    await showLedger('序时账', 1)
+    assert.equal(
+      await field('account').innerText(),
+      '2221.17 应交税费 / 待认证进项税',
+    )
+    assert.equal(
+      await field('account').getAttribute('title'),
+      '应交税费 / 待认证进项税',
+    )
+    await showLedger('辅助余额', 3)
+    assert.equal(await field('name').innerText(), '其他应付款 / 其他')
+    assert.match(
+      await page.locator('option[value="2241.04"]').first().textContent(),
+      /2241.04 其他应付款 \/ 其他/,
+    )
+    await showLedger('明细', 4)
+    await page.waitForFunction(
+      () => tabTitle === '其他应付款 / 借款 · 科目明细账',
+    )
+    assert.equal(await page.evaluate(() => view.q.code), '2241.05')
+    const quick = page.getByLabel('科目速切')
+    await quick.focus()
+    await quick.pressSequentially('2221.17')
+    await quick.press('Enter')
+    assert.equal(await page.evaluate(() => view.q.code), '2221.17')
+    assert.equal(await quick.inputValue(), '2221.17 应交税费 / 待认证进项税')
+    await showLedger('凭证', 1, { voucher: '["202601","记","1"]' })
+    assert.match(
+      await page.locator('.voucher-account').first().innerText(),
+      /应交税费 \/ 待认证进项税/,
+    )
+    for (const [i, extra, expected] of [
+      [1, { levelMode: 'leaf' }, '应交税费 / 待认证进项税'],
+      [1, { search: '待认证' }, '应交税费 / 待认证进项税'],
+      [1, { level: 2 }, '待认证进项税'],
+      [0, { search: '应交' }, '应交税费'],
+    ]) {
+      await showLedger('余额', i, { code: '', ...extra })
+      assert.equal((await field('name').innerText()).trim(), expected)
+    }
+  } finally {
+    await page.evaluate(() => (window.subjects = undefined))
+  }
+})
+test('复核 同码异名速切回车保留编码，旧标签也不能作为编码查询', async () => {
+  try {
+    await page.evaluate(() => {
+      window.directory = [['1122', '应收账款']]
+      window.subject = ['1122', '科目名称冲突待核']
+      window.subjects = [subject]
+      return ledger({ page: '明细', code: '1122' })
+    })
+    const quick = page.getByLabel('科目速切')
+    await page.locator('datalist option[value="1122 科目名称冲突待核"]').waitFor({ state: 'attached' })
+    assert.equal(await quick.inputValue(), '1122 应收账款')
+    await quick.press('Enter')
+    assert.equal(await page.evaluate(() => view.q.code), '1122')
+    await quick.fill('1122 原应收款')
+    await quick.press('Enter')
+    assert.equal(await page.evaluate(() => view.q.code), '1122')
+    await quick.fill('1122 科目名称冲突待核')
+    await quick.press('Enter')
+    assert.equal(await page.evaluate(() => view.q.code), '1122')
+  } finally {
+    await page.evaluate(() => { window.subjects = window.directory = undefined })
+  }
+})
+test('升级 多级路径、无上级和已带前缀不重复', async () => {
+  const result = await page.evaluate(() => {
+    const { buildAccountHierarchy, formatAccountName } = accountFormat
+    const h = buildAccountHierarchy(
+      [
+        ['6602', '管理费用'],
+        ['6602.19', '业务管理费'],
+        ['6602.19.01', '职工薪酬'],
+        ['660201', '差旅费'],
+      ].map(([code, name]) => ({ code, name })),
+    )
+    return [
+      h.get('6602.19.01').fullPath,
+      accountFormat.accountDisplay(h).path('6602.19.01', '历史工资'),
+      accountFormat.accountDisplay(h).path('6602', '原管理费用'),
+      formatAccountName('660201', '差旅费', h),
+      formatAccountName('1122.01', '其他', h),
+      ...[
+        '管理费用',
+        '管理费用/工资',
+        '管理费用-工资',
+        '管理费用 / 工资',
+        '管理费用 · 工资',
+      ].map((n) => formatAccountName('6602.19', n, h)),
+    ]
+  })
+  assert.deepEqual(result, [
+    '管理费用 / 业务管理费 / 职工薪酬',
+    '管理费用 / 业务管理费 / 历史工资',
+    '原管理费用',
+    '管理费用 / 差旅费',
+    '其他',
+    '管理费用',
+    '管理费用/工资',
+    '管理费用-工资',
+    '管理费用 / 工资',
+    '管理费用 · 工资',
+  ])
+})
+
+test('升级 重导目录刷新和月度明细按一级名称搜索', async () => {
+  try {
+    await page.evaluate(() => {
+      window.calls = []
+      window.subject = ['6602.01', '差旅费']
+      window.subjects = [['6602', '管理费用'], subject]
+      window.sampleBook = {
+        org: '示例单位',
+        path: '示例',
+        revision: 1,
+        start: 202601,
+        end: 202601,
+        periods: ['202601'],
+        years: {
+          2026: {
+            from: 202601,
+            to: 202601,
+            missing: [],
+            adjustments: [],
+            cumulative: [],
+          },
+        },
+      }
+      reloadLedger(sampleBook, subject[0])
+    })
+    await page.waitForFunction(() => tabTitle.includes('管理费用 / 差旅费'))
+    await page.evaluate(() => {
+      subjects[0][1] = '销售费用'
+      reloadLedger({ ...sampleBook, revision: 2 }, subject[0])
+    })
+    await page.waitForFunction(() => tabTitle.includes('销售费用 / 差旅费'))
+    await page.evaluate(() =>
+      stageView('月间分析', sampleBook.periods, sampleBook.years),
+    )
+    await press('添加对比项目')
+    await page.getByPlaceholder('搜索科目或辅助').fill('销售费用')
+    assert.match(
+      await page.locator('button[data-code="6602.01"]').innerText(),
+      /销售费用 \/ 差旅费/,
+    )
+    await page.locator('button[data-code="6602.01"]').click()
+    assert.match(
+      await page.locator('.monthly th').last().innerText(),
+      /销售费用 \/ 差旅费/,
+    )
+    assert.match(
+      await page.locator('.chart-legend').innerText(),
+      /销售费用 \/ 差旅费/,
+    )
+  } finally {
+    await page.evaluate(() => (window.subjects = undefined))
+  }
+})
+test('升级 客商独立排名按当期节点联动，区分相同名称', async () => {
+  const row = (id, v) => [
+    [id, v],
+    [id + 1, v / 100],
+    [id + 2, v / 100],
+  ]
+  const names = ['同名', '同名']
+  await finance(7, ['甲公司', '乙公司'], {
+    options: {
+      notices: [],
+      rankings: [0, 1].map((k) => ({
+        period: { to: k ? 202606 : 202506 },
+        headers: ['余额', '占比', '累计占比'],
+        names: k ? ['甲公司', '乙公司'] : names,
+        concentration: [1, 1],
+        rows: [row(101 + k, 60), row(201 + k, 40)],
+      })),
+    },
+  })
+  await page.getByLabel('分析期间').selectOption('0')
+  await page.locator('.donut-legend button').nth(1).click()
+  assert.match(await page.locator('.trace').innerText(), /计算节点201/)
+  assert.match(
+    await page.locator('.ranking tr.picked').innerText(),
+    /202506.*2/,
+  )
+  const summary = page.locator('.band > b.num')
+  assert.equal(await summary.innerText(), '同名 · 40.00')
+  await page.getByLabel('分析期间').selectOption('1')
+  assert.equal(await page.locator('.ranking tr.picked').count(), 0)
+  assert.equal(await summary.innerText(), '甲公司 · 60.00')
+  await page.locator('.donut-legend button').nth(1).click()
+  assert.equal(await summary.innerText(), '乙公司 · 40.00')
+  assert.match(await page.locator('.trace').innerText(), /计算节点202/)
+})
+
+test('升级 首条预警在第二页也能定位', async () => {
+  const names = Array.from({ length: 83 }, (_, i) => '项目' + i)
+  await finance(8, names, {
+    categories: names.map(() => '资产'),
+    hits: { '81:1': '异常' },
+  })
+  await page.locator('.sheet tr[aria-current=true]').waitFor()
+  assert.match(
+    await page.locator('.sheet tr[aria-current=true]').innerText(),
+    /项目81/,
+  )
+})
+
+test('升级 勾稽体检的明细、核对依据和核实窗口使用同一科目名', async () => {
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__
+    const invoke = api.invoke
+    window.restoreAudit = () => (api.invoke = invoke)
+    api.invoke = async (cmd, args) => {
+      const item = '科目余额变动'
+      if (args.op === 'accountNames')
+        return [
+          ['2241', '其他应付款'],
+          ['2241.04', '其他'],
+        ]
+      if (args.op === 'auditOverview')
+        return {
+          revision: 1,
+          coverage: [],
+          pending: 1,
+          acked: 0,
+          groups: [
+            {
+              item,
+              status: '有差异',
+              pending: 1,
+              acked: 0,
+              count: 1,
+              rowCount: 1,
+            },
+          ],
+        }
+      if (args.op === 'auditPage')
+        return {
+          revision: 1,
+          rows: [
+            {
+              cells: ['202601', item, '有差异', '2241.04', '', '', '', '', ''],
+              groupKey: '1',
+              ackStatus: '待核实',
+              rowCount: 1,
+            },
+          ],
+        }
+      return invoke(cmd, args)
+    }
+    stageView('体检', ['202601'], { 2026: { from: 202601, to: 202601 } })
+  })
+  try {
+    const label = '2241.04 其他应付款 / 其他'
+    await page.getByText('去核实').click()
+    await page.getByText(label, { exact: true }).waitFor()
+    await page.getByText('核对依据', { exact: true }).click()
+    const dialog = page.locator('dialog[open]')
+    assert.ok((await dialog.innerText()).includes(label))
+    await page.keyboard.press('Escape')
+    await page.getByText('标为已核实', { exact: true }).click()
+    assert.ok((await dialog.innerText()).includes(label))
+    await page.keyboard.press('Escape')
+  } finally {
+    await page.evaluate(() => restoreAudit())
   }
 })

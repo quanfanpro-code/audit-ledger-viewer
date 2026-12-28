@@ -133,6 +133,42 @@ pub fn clean_dims_display(s: &str) -> String {
         .collect::<Vec<_>>()
         .join("；")
 }
+// 每期优先余额表，名称从该期起生效，直到同编码出现下一期记录。
+fn account_history(table: &str) -> String {
+    let conflict = balance::NAME_CONFLICT;
+    format!(
+        "SELECT code,p,
+                CASE WHEN coalesce(min(b),min(j),min(name))=coalesce(max(b),max(j),max(name))
+                     THEN coalesce(min(b),min(j),min(name)) ELSE '{conflict}' END name,
+                lead(p) OVER (PARTITION BY code ORDER BY p) next_p
+         FROM (SELECT code,p,name,CASE WHEN k='B' THEN name END b,CASE WHEN k='J' THEN name END j
+               FROM {table} WHERE code<>'' AND trim(name)<>''
+                 AND (k NOT IN ('B','H') OR cover != -1))
+         GROUP BY code,p"
+    )
+}
+
+pub(crate) fn account_names(c: &Connection, preview: bool) -> Result<Value> {
+    let history = account_history(if preview { "stage" } else { "entries" });
+    Ok(json!(sets(
+        c,
+        &format!("SELECT code,name FROM ({history}) WHERE next_p IS NULL")
+    )?))
+}
+
+// 按编码和期间去重，跨年查询中每笔分录只匹配当时有效的上级名称。
+pub(crate) fn account_search(alias: &str, expr: &str, term: &str) -> String {
+    let word = quote(term);
+    let history = account_history("entries");
+    format!(
+        "(instr({expr},{word})>0 OR ({alias}.code,{alias}.p) IN (
+        SELECT j.code,j.p FROM ({history}) b
+        JOIN (SELECT DISTINCT code,p FROM entries WHERE k IN ('J','A')) j ON {}
+        WHERE instr(b.name,{word})>0 AND j.p>=b.p AND (b.next_p IS NULL OR j.p<b.next_p)))",
+        balance::CHILD_SQL
+    )
+}
+
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''").replace('\0', ""))
 }
@@ -1312,12 +1348,14 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     }
     for (col, s) in [
         ("word||'-'||no", &q.number),
-        ("code||' '||name", &q.search),
         ("memo", &q.include),
     ] {
         if !s.is_empty() {
             rules.push(format!("instr({col},{})>0", quote(s)))
         }
+    }
+    if !q.search.is_empty() {
+        rules.push(account_search("entries", "code||' '||name", &q.search));
     }
     for term in q
         .excludes
@@ -1657,6 +1695,143 @@ mod 十二轮04联查 {
     const 客户: &str = "客户:甲";
     const 项目一: &str = "客户:甲；项目:A";
     const 项目二: &str = "客户:甲；项目:B";
+
+    #[test]
+    fn 图表配套_按上级检索不更改原科目() {
+        let c = 客户月表();
+        c.execute_batch("INSERT INTO sources(id,file,sheet) VALUES(1,'测试','表一'); UPDATE entries SET code='1122.01',name='明细甲' WHERE k='J'; UPDATE entries SET k='B' WHERE k='H';").unwrap();
+        for word in ["应收账款", "明细甲", "1122.01"] {
+            let t = query(
+                &c,
+                &Query {
+                    page: "序时账".into(),
+                    search: word.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(t.len(), 2);
+            assert_eq!(t.read(&c, 0, 1).unwrap()[0][3], "明细甲");
+        }
+    }
+
+    #[test]
+    fn 上级同码跨年改名只匹配分录当期名称() {
+        let c = 客户月表();
+        c.execute_batch("INSERT INTO sources(id,file,sheet) VALUES(1,'测试','表一');
+            UPDATE entries SET p=202601,rawp='202601' WHERE p=202502;
+            UPDATE entries SET k='B',code='2202',name=CASE p WHEN 202501 THEN '应付账款' ELSE '其他应付款' END WHERE k='H';
+            UPDATE entries SET code='220201',name='借款' WHERE k='J';
+            INSERT INTO allocation SELECT v,id,id,dr,0,'测试',0 FROM entries WHERE k='J';").unwrap();
+        let count = |from, to, word: &str| {
+            query(
+                &c,
+                &Query {
+                    page: "序时账".into(),
+                    from,
+                    to,
+                    search: word.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(count(202601, 202601, "应付账款"), 0);
+        assert_eq!(count(202501, 202601, "应付账款"), 1);
+        assert_eq!(count(202501, 202501, "其他应付款"), 0);
+        for word in ["其他应付款", "借款", "220201"] {
+            assert_eq!(count(202601, 202601, word), 1);
+        }
+        assert!(account_names(&c, false)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .contains(&json!(["2202", "其他应付款"])));
+        use crate::counterpart::jobs;
+        let mut a = json!({"from":202601,"to":202601,"code":"应付账款"});
+        assert_eq!(jobs::list(&c, &a).unwrap()["total"], "0");
+        a["code"] = json!("借款");
+        a["other"] = json!("应付账款");
+        assert_eq!(jobs::export_table(&c, &a).unwrap().len(), 0);
+        a["other"] = json!("其他应付款");
+        assert_eq!(jobs::list(&c, &a).unwrap()["debit"], "40.00");
+        c.execute_batch("UPDATE entries SET p=202602 WHERE k='J' AND p=202601")
+            .unwrap();
+        assert_eq!(count(202602, 202602, "其他应付款"), 1);
+        assert_eq!(count(202602, 202602, "应付账款"), 0);
+    }
+
+    #[test]
+    fn 辅助明细按一级名称检索包含独立辅助和主账挂辅助() {
+        let c = 客户月表();
+        c.execute_batch(
+            "UPDATE entries SET k='A',code='112201',name='甲户' WHERE k='J' AND p=202501;
+             UPDATE entries SET code='112202',name='乙户',p=202501,rawp='202501',day='2025-01-01'
+             WHERE k='J' AND p=202502;",
+        )
+        .unwrap();
+        let t = query(
+            &c,
+            &Query {
+                page: "辅助明细".into(),
+                from: 202501,
+                to: 202501,
+                search: "应收账款".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((t.len(), t.dr), (2, 100 * 10000));
+    }
+
+    #[test]
+    fn 重导后失效余额表不覆盖新凭证科目名称() {
+        let c = 客户月表();
+        c.execute_batch(
+            "UPDATE entries SET code='2202',name='应付账款',cover=-1 WHERE k='H';
+             UPDATE entries SET k='B' WHERE k='H' AND p=202501;
+             UPDATE entries SET code='220201',name='借款' WHERE k='J' AND p=202501;
+             UPDATE entries SET code='2202',name='其他应付款',dr=100000,p=202501,rawp='202501',day='2025-01-01'
+             WHERE k='J' AND p=202502;",
+        )
+        .unwrap();
+        let debit = |word: &str| {
+            query(
+                &c,
+                &Query {
+                    page: "序时账".into(),
+                    search: word.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .dr
+        };
+        assert_eq!((debit("应付账款"), debit("其他应付款")), (0, 70 * 10000));
+        assert!(account_names(&c, false)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .contains(&json!(["2202", "其他应付款"])));
+    }
+
+    #[test]
+    fn 目录同期凭证异名标记冲突且优先余额表() {
+        let c = 客户月表();
+        c.execute_batch("UPDATE entries SET k='J',name='异名' WHERE k='H'")
+            .unwrap();
+        assert_eq!(
+            account_names(&c, false).unwrap(),
+            json!([["1122", "科目名称冲突待核"]])
+        );
+        c.execute_batch("UPDATE entries SET k='B',name='应收款' WHERE name='异名' AND p=202502")
+            .unwrap();
+        assert_eq!(
+            account_names(&c, false).unwrap(),
+            json!([["1122", "应收款"]])
+        );
+    }
 
     fn 客户月表() -> Connection {
         let mut c = Connection::open_in_memory().unwrap();

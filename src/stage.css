@@ -615,3 +615,199 @@
 .finance tr.summary td.num {
   cursor: pointer;
 }
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 18px;
+  padding: 3px 6px;
+  max-height: 5.5em;
+  overflow: auto;
+}
+.chart-legend > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chart-legend small {
+  color: var(--muted);
+}
+.chart-legend small::before {
+  content: '';
+  display: inline-block;
+  width: 22px;
+  border-top: 1px dashed;
+  margin: 0 6px 3px 0;
+}
+.chart-legend i,
+.donut-legend i {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.stage .cartesian svg {
+  height: clamp(140px, 28vh, 270px);
+}
+.stage .donut-pair {
+  display: flex;
+  flex: none;
+  background: var(--surface);
+  overflow: auto;
+  max-height: 42vh;
+}
+.donut-pair .donut {
+  flex: 1 0 300px;
+  border-right: 1px solid var(--line);
+}
+.donut {
+  flex: none;
+  min-width: 0;
+  background: var(--surface);
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  container-type: inline-size;
+}
+.donut > strong {
+  display: block;
+  text-align: center;
+  font-weight: 500;
+  color: var(--muted);
+}
+.donut-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(10px, 3cqw, 40px);
+}
+.donut-ring {
+  position: relative;
+  width: clamp(156px, 28vh, 255px);
+  flex: none;
+}
+.donut-ring svg {
+  width: 100%;
+  display: block;
+}
+.donut-ring path {
+  stroke: var(--surface);
+  stroke-width: 1;
+  cursor: pointer;
+  transition: opacity 0.12s;
+}
+.donut-ring path.active-slice {
+  opacity: 0.78;
+  stroke: var(--text);
+}
+.donut-center {
+  position: absolute;
+  inset: 22% 16%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  gap: 4px;
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.donut-center b {
+  font-size: clamp(14px, 2.1vh, 19px);
+  color: var(--text);
+}
+.donut-center span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.donut-legend {
+  flex: 1;
+  min-width: 0;
+  max-width: 560px;
+  max-height: clamp(168px, 31vh, 270px);
+  overflow: auto;
+}
+.donut-legend button {
+  display: grid;
+  grid-template-columns: 10px minmax(4em, 1fr) auto auto;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: auto;
+  padding: 3px 7px;
+  min-height: 24px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  color: var(--text);
+}
+.donut-legend button span:first-of-type {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.donut-legend button .num {
+  text-align: right;
+  min-width: 5em;
+  white-space: nowrap;
+}
+.donut-legend button span.num {
+  min-width: 10em;
+}
+.donut-legend button:hover,
+.donut-legend button.active-slice {
+  background: var(--selected);
+}
+.donut-legend button.donut-member {
+  background: var(--raised);
+  font-size: 12px;
+}
+.chart-note {
+  padding: 4px 9px;
+  color: var(--muted);
+  background: var(--raised);
+  font-size: 12px;
+  text-align: center;
+}
+.finance button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--selected);
+  border-color: var(--accent);
+}
+@container (width < 640px) {
+  .donut-body {
+    gap: 4px;
+  }
+  .donut-ring {
+    width: clamp(134px, 36cqw, 190px);
+  }
+  .donut-legend button {
+    grid-template-columns: 9px minmax(4em, 1fr) auto auto;
+    gap: 5px;
+    font-size: 12px;
+    padding: 3px;
+  }
+  .donut-legend button span.num {
+    min-width: 7em;
+  }
+  .donut-center b {
+    font-size: 15px;
+  }
+}
+@container (width < 505px) {
+  .donut-legend button {
+    grid-template-columns: 9px 1fr auto;
+    gap: 2px 5px;
+  }
+  .donut-legend button span.num {
+    grid-column: 2/4;
+  }
+  .donut-center b {
+    font-size: 14px;
+  }
+  .donut-center span {
+    font-size: 12px;
+  }
+}

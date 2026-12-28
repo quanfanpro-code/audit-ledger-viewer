@@ -308,12 +308,17 @@ fn pair_sql(a: &Value) -> (String, String, String) {
         ("aux", "e.dims||e.extra"),
     ] {
         if let Some(q) = a[k].as_str().filter(|s| !s.is_empty()) {
-            let expr = if k == "aux" {
-                crate::importer::dims::sql_text(expr)
+            sql.push_str(" AND ");
+            if k == "aux" {
+                sql.push_str(&format!(
+                    "instr({},{})>0",
+                    crate::importer::dims::sql_text(expr),
+                    quote(q)
+                ));
             } else {
-                expr.into()
-            };
-            sql.push_str(&format!(" AND instr({expr},{})>0", quote(q)))
+                let alias = if k == "code" { "e" } else { "f" };
+                sql.push_str(&db::query::account_search(alias, expr, q));
+            }
         }
     }
     if let Some(code) = a["peerCode"].as_str() {

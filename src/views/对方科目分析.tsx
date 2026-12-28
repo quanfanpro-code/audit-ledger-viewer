@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { call } from '../Import'
 import type { Props } from '../Stage'
 import { Money, exportSheet } from '../components/报表归属'
-import { percent, isChildCode } from '../format'
+import { useAccounts, percent, isChildCode } from '../format'
 import { readAll, type Info } from '../Workspace'
 import { writeTable } from '../ledger'
 type Page = { total: string; rows: string[][]; auto: boolean }
@@ -26,6 +26,7 @@ const type = (r: string[]) =>
         ? '直接对应'
         : '按规则分配'
 export function Opponent(p: Props) {
+  const account = useAccounts()
   const [accounts, set] = useState<string[][]>([]),
     [code, choose] = useState(''),
     [groups, load] = useState<Group[]>([]),
@@ -192,7 +193,7 @@ export function Opponent(p: Props) {
         >
           {accounts.map((r) => (
             <option key={r[0]} value={r[0]}>
-              {r[0]} {r[1]}
+              {account.label(r[0], r[1])}
             </option>
           ))}
         </select>
@@ -256,17 +257,28 @@ export function Opponent(p: Props) {
                   if (e.key === 'Enter') open(i + offset)
                 }}
               >
-                {r.map((v, j) => (
-                  <td
-                    title={v}
-                    key={j}
-                    className={
-                      /流入|流出|金额|占比|数/.test(headers[j]) ? 'num' : ''
-                    }
-                  >
-                    {/流入|流出|金额/.test(headers[j]) ? <Money v={v} /> : v}
-                  </td>
-                ))}
+                {r.map((raw, j) => {
+                  const g = groups[i + offset]
+                  const v =
+                    focus && j === 3
+                      ? account.label(detail[i][16], detail[i][8])
+                      : !focus && j === 0
+                        ? account.label(g.code, g.name)
+                        : !focus && j === 1 && g.peerCode
+                          ? account.label(g.peerCode, g.peer)
+                          : raw
+                  return (
+                    <td
+                      title={v}
+                      key={j}
+                      className={
+                        /流入|流出|金额|占比|数/.test(headers[j]) ? 'num' : ''
+                      }
+                    >
+                      {/流入|流出|金额/.test(headers[j]) ? <Money v={v} /> : v}
+                    </td>
+                  )
+                })}
               </tr>
             ))}
           </tbody>

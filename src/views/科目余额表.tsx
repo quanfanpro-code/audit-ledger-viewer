@@ -3,7 +3,7 @@ import { Drawer } from '../components/Drawer'
 import { call } from '../Import'
 import type { Filter, Info } from '../Workspace'
 import type { RecordRow, Total } from '../Grid'
-import { amount, isChildCode } from '../format'
+import { amount, isChildCode, type accountDisplay } from '../format'
 import { useDisplay } from '../偏好'
 import { dimParts, dimText } from './辅助账'
 import './账簿.css'
@@ -343,10 +343,14 @@ export function accountCell(
   r: RecordRow,
   k: string,
   change: Change,
+  account: ReturnType<typeof accountDisplay>,
 ) {
   if (k !== 'name' || !r.raw) return
   const code = r.raw[info.colKeys!.indexOf('code')],
-    name = r[1],
+    name =
+      r.index != null && (q.levelMode !== 'upto' || q.search || q.code)
+        ? account.name(code, r[1])
+        : r[1],
     group = info.children?.get(code)
   if (r.index == null)
     return (
@@ -391,7 +395,11 @@ export function accountCell(
   return (
     <span
       style={{ paddingLeft: (q.levelMode === 'upto' ? level - 1 : 0) * 14 }}
-      title={name + ' · ' + r.raw[info.colKeys!.indexOf('source')]}
+      title={
+        account.path(code, name) +
+        ' · ' +
+        r.raw[info.colKeys!.indexOf('source')]
+      }
     >
       {hasChildren || hasAux ? (
         <button

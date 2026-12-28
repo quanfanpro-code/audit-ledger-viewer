@@ -1,4 +1,5 @@
 import { RulesCenter } from './views/映射规则中心'
+import { useAccounts } from './format'
 import { Opponent } from './views/对方科目分析'
 import { Checks } from './views/勾稽体检'
 import { Marked } from './views/已勾选清单'
@@ -162,6 +163,7 @@ function StageView({
   range,
   setRange,
 }: Props) {
+  const subjects = useAccounts()
   const prefs = useDisplay()
   const [from, begin] = useState(
       range?.[0] ?? Math.max(start, Math.floor(end / 100) * 100 + 1),
@@ -185,7 +187,7 @@ function StageView({
     [other, opposite] = useState(''),
     [pending, review] = useState(false)
   const [key, voucher] = useState(''),
-    [lines, original] = useState<[number, string, string][]>([]),
+    [lines, original] = useState<[number, string, string, string][]>([]),
     [alloc, allocate] = useState<[number, number, string][]>([])
   const ticket = useRef(0)
 
@@ -480,9 +482,9 @@ function StageView({
                     allocate(next)
                   }}
                 >
-                  {lines.map(([id, n, v]) => (
+                  {lines.map(([id, n, v, code]) => (
                     <option key={id} value={id}>
-                      {id} {n} {v}
+                      {id} {subjects.label(code, n)} {v}
                     </option>
                   ))}
                 </select>
@@ -555,7 +557,13 @@ function StageView({
                     onChange={() => select(r[2])}
                   />
                 </td>
-                {r.slice(0, headers.length).map((x, j) => {
+                {r.slice(0, headers.length).map((raw, j) => {
+                  const x =
+                    j === 5
+                      ? subjects.name(r[4], raw)
+                      : j === 8
+                        ? subjects.name(page!.rows[i][16], raw)
+                        : raw
                   if (j === 2 || j === 9) return null
                   const value = monetary.test(headers[j])
                     ? formatAmount(x, prefs)
