@@ -430,7 +430,9 @@ export function VoucherPaper({
   const [extra, show] = useState(false),
     [all, expand] = useState<boolean | undefined>(),
     [folds, fold] = useState<string[]>([]),
-    [edit, remark] = useState(false)
+    [edit, remark] = useState(false),
+    [order, setOrder] = useState<string[]>([]),
+    [drag, setDrag] = useState<{ from: number; to: number }>()
   const [menu, setMenu] = useState<{
     r: RecordRow
     x: number
@@ -438,14 +440,96 @@ export function VoucherPaper({
     k: string
   }>()
   const scroll = useRef<HTMLDivElement>(null)
+  const tbody = useRef<HTMLTableSectionElement>(null)
+  const stopDrag = useRef<() => void>(undefined)
   const account = useAccounts()
   const get = (r: RecordRow, k: string) => r[info.colKeys!.indexOf(k)] ?? ''
+  const ordered = order.length
+    ? [
+        ...order
+          .map((id) => rows.find((r) => r.rowId === id))
+          .filter((r): r is RecordRow => Boolean(r)),
+        ...rows.filter((r) => !order.includes(r.rowId!)),
+      ]
+    : rows
+  const reordered = ordered.some((r, i) => r !== rows[i])
   const source = rows.find((r) => hit && r.markKey === hit.source)
   const expanded = all ?? rows.length <= 30
   const total = (key: string) =>
     rows.reduce((s, r) => s + units4(get(r, key)), 0n)
   const dr = total('dr'),
     cr = total('cr')
+  useEffect(() => () => stopDrag.current?.(), [])
+  function moveRow(from: number, to: number) {
+    const target = to > from ? to - 1 : to
+    if (target === from || target < 0 || target >= ordered.length) return
+    const next = ordered.map((r) => r.rowId!)
+    const [moved] = next.splice(from, 1)
+    next.splice(target, 0, moved)
+    setOrder(next.every((id, i) => id === rows[i].rowId) ? [] : next)
+  }
+  function startDrag(from: number, e: React.PointerEvent<HTMLTableRowElement>) {
+    if (ordered.length <= 1 || e.button !== 0) return
+    const target = e.target as HTMLElement
+    if (target.closest('button, input, textarea, select, a')) return
+    const fromGrip = Boolean(target.closest('.drag-grip'))
+    if (fromGrip) e.preventDefault()
+    const startX = e.clientX,
+      startY = e.clientY
+    let started = false,
+      latestTo = from
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onEnd)
+      window.removeEventListener('pointercancel', onEnd)
+      document.body.classList.remove('voucher-reordering')
+      stopDrag.current = undefined
+      setDrag(undefined)
+    }
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX,
+        dy = ev.clientY - startY
+      if (!started) {
+        const hit = fromGrip
+          ? Math.abs(dy) >= 4 || Math.abs(dx) >= 4
+          : Math.abs(dy) >= 6 && Math.abs(dy) >= Math.abs(dx) * 0.6
+        if (!hit) return
+        started = true
+        window.getSelection()?.removeAllRanges()
+        document.body.classList.add('voucher-reordering')
+      }
+      const box = scroll.current?.getBoundingClientRect()
+      if (scroll.current && box) {
+        if (ev.clientY < box.top + 36) scroll.current.scrollTop -= 14
+        else if (ev.clientY > box.bottom - 36) scroll.current.scrollTop += 14
+      }
+      const trs = tbody.current?.querySelectorAll(':scope > tr')
+      let to = ordered.length
+      trs?.forEach((tr, i) => {
+        if (to === ordered.length) {
+          const r = tr.getBoundingClientRect()
+          if (ev.clientY < r.top + r.height / 2) to = i
+        }
+      })
+      latestTo = to
+      setDrag({ from, to })
+    }
+    const onEnd = (ev: PointerEvent) => {
+      cleanup()
+      if (
+        ev.type === 'pointerup' &&
+        started &&
+        latestTo !== from &&
+        latestTo !== from + 1
+      )
+        moveRow(from, latestTo)
+    }
+    stopDrag.current?.()
+    stopDrag.current = cleanup
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onEnd)
+  }
   function cell(value: string, Tag: 'td' | 'th' = 'td', field?: string) {
     const a = amount(value, prefs)
     return (
@@ -490,6 +574,9 @@ export function VoucherPaper({
         >
           {expanded ? '收起全部辅助' : '展开全部辅助'}
         </button>
+        {reordered && (
+          <button onClick={() => setOrder([])}>恢复原序</button>
+        )}
       </div>
       <h2>记账凭证</h2>
       <div className="paper-caption">
@@ -541,8 +628,8 @@ export function VoucherPaper({
               <th>贷方金额</th>
             </tr>
           </thead>
-          <tbody>
-            {rows.map((r) => {
+          <tbody ref={tbody}>
+            {ordered.map((r, rowIndex) => {
               const code = get(r, 'code'),
                 name = get(r, 'name'),
                 id = r.rowId!,
@@ -554,10 +641,26 @@ export function VoucherPaper({
               const visible =
                 folds.includes(id) !==
                 (expanded || (all === undefined && source === r))
+              const dropActive =
+                drag && drag.to !== drag.from && drag.to !== drag.from + 1
+              const rowClass = [
+                source === r ? 'source' : '',
+                drag?.from === rowIndex ? 'dragging' : '',
+                dropActive && drag.to === rowIndex ? 'drop-before' : '',
+                dropActive &&
+                rowIndex === ordered.length - 1 &&
+                drag.to === ordered.length
+                  ? 'drop-after'
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' ')
               return (
                 <tr
                   key={id}
-                  className={source === r ? 'source' : ''}
+                  data-row-id={id}
+                  className={rowClass}
+                  onPointerDown={(e) => startDrag(rowIndex, e)}
                   onContextMenu={(e) => {
                     e.preventDefault()
                     setMenu({
@@ -570,7 +673,46 @@ export function VoucherPaper({
                     })
                   }}
                 >
-                  <td data-key="memo">{get(r, 'memo')}</td>
+                  <td data-key="memo">
+                    <div className="memo-cell">
+                      {ordered.length > 1 && (
+                        <span
+                          className="drag-grip"
+                          role="button"
+                          tabIndex={0}
+                          aria-label="拖动调整分录顺序"
+                          title="上下拖动整行调整分录顺序（仅当前查看有效，聚焦后可用上下方向键移动）"
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowUp' && rowIndex > 0) {
+                              e.preventDefault()
+                              moveRow(rowIndex, rowIndex - 1)
+                            } else if (
+                              e.key === 'ArrowDown' &&
+                              rowIndex < ordered.length - 1
+                            ) {
+                              e.preventDefault()
+                              moveRow(rowIndex, rowIndex + 2)
+                            }
+                          }}
+                        >
+                          <svg
+                            width="10"
+                            height="14"
+                            viewBox="0 0 10 14"
+                            aria-hidden="true"
+                          >
+                            <circle cx="3" cy="3" r="1.2" />
+                            <circle cx="7" cy="3" r="1.2" />
+                            <circle cx="3" cy="7" r="1.2" />
+                            <circle cx="7" cy="7" r="1.2" />
+                            <circle cx="3" cy="11" r="1.2" />
+                            <circle cx="7" cy="11" r="1.2" />
+                          </svg>
+                        </span>
+                      )}
+                      <span>{get(r, 'memo')}</span>
+                    </div>
+                  </td>
                   <td
                     className="voucher-account"
                     title={account.path(code, name)}

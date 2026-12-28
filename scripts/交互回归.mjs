@@ -32,9 +32,10 @@ before(async () => {
       import { writeTable } from './src/ledger'
       import { Chart, Dupont } from './src/components/Charts'
       import { PeriodPicker } from './src/components/PeriodPicker'
+      import { VoucherPaper } from './src/views/凭证查阅'
       const root = createRoot(document.getElementById('app'))
       window.show = (view, props) => {
-        const Component = {Finance, Chart, Dupont, PeriodPicker}[view]
+        const Component = {Finance, Chart, Dupont, PeriodPicker, VoucherPaper}[view]
         function View() {
           const [range,setRange] = useState(props.range)
           const [book,updateBook] = useState({})
@@ -2297,4 +2298,101 @@ test('升级 勾稽体检的明细、核对依据和核实窗口使用同一科�
   } finally {
     await page.evaluate(() => restoreAudit())
   }
+})
+
+test('升级 凭证查阅支持整行拖拽重排分录与恢复原序', async () => {
+  await page.evaluate(() => {
+    window.drilled = []
+    const colKeys = ['memo', 'code', 'name', 'dims', 'dr', 'cr', 'day', 'voucherMark']
+    const makeRow = (id, memo, code, name, dims, dr, cr) =>
+      Object.assign([memo, code, name, dims, dr, cr, '2025-02-10', ''], {
+        rowId: id,
+        markKey: 'm-' + id,
+      })
+    const rows = [
+      makeRow('r1', '甲业务借方', '1122', '应收账款', '客户:甲公司', '366775.00', ''),
+      makeRow('r2', '乙业务贷方', '2205', '合同负债', '客户:乙公司', '', '23694.69'),
+      makeRow('r3', '甲业务销项', '2221.01.02', '销项税额', '', '', '42171.58'),
+      makeRow('r4', '乙业务借方', '1122', '应收账款', '客户:乙公司', '26775.00', ''),
+    ]
+    const info = {
+      epoch: 1,
+      count: rows.length,
+      cols: ['摘要', '科目编码', '科目名称', '辅助核算', '借方金额', '贷方金额', '日期', '勾选'],
+      colKeys,
+      rows,
+      directory: {
+        years: [2025],
+        periods: ['202502'],
+        words: ['记'],
+        path: { year: 2025, rawp: '202502', word: '记' },
+        current: { v: '["202502","记","10"]', no: '10' },
+        index: 0,
+        count: 1,
+        numbers: [{ v: '["202502","记","10"]', no: '10' }],
+      },
+    }
+    show('VoucherPaper', {
+      info,
+      hit: { v: '["202502","记","10"]', source: 'm-r3', count: 1 },
+      org: '示例账套',
+      position: { top: 0, left: 0 },
+      accounts: [
+        ['1122', '应收账款'],
+        ['2205', '合同负债'],
+        ['2221', '应交税费'],
+        ['2221.01.02', '销项税额'],
+      ],
+      drill: (code, name, aux) => window.drilled.push([code, name, aux ?? '']),
+      save: () => {},
+      actions: () => ({}),
+      error: () => {},
+    })
+  })
+  await page.locator('.voucher-paper tbody tr').first().waitFor()
+  const order = () =>
+    page
+      .locator('.voucher-paper tbody tr')
+      .evaluateAll((trs) => trs.map((tr) => tr.dataset.rowId))
+  assert.deepEqual(await order(), ['r1', 'r2', 'r3', 'r4'])
+  assert.equal(await page.getByRole('button', { name: '恢复原序' }).count(), 0)
+
+  // 横向划选文字不触发整行拖拽
+  const r1Memo = await page.locator('.voucher-paper tbody tr[data-row-id="r1"] td[data-key="memo"]').boundingBox()
+  await page.mouse.move(r1Memo.x + 25, r1Memo.y + r1Memo.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(r1Memo.x + 95, r1Memo.y + r1Memo.height / 2 + 1)
+  await page.mouse.up()
+  assert.deepEqual(await order(), ['r1', 'r2', 'r3', 'r4'])
+
+  // 纵向拖拽第 4 行到第 2 行之前（与乙业务贷方紧邻）
+  const r4Box = await page.locator('.voucher-paper tbody tr[data-row-id="r4"]').boundingBox()
+  const r2Box = await page.locator('.voucher-paper tbody tr[data-row-id="r2"]').boundingBox()
+  await page.mouse.move(r4Box.x + 120, r4Box.y + r4Box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(r2Box.x + 120, r2Box.y + 4, { steps: 6 })
+  await page.mouse.up()
+  assert.deepEqual(await order(), ['r1', 'r4', 'r2', 'r3'])
+  assert.equal(await page.getByRole('button', { name: '恢复原序' }).count(), 1)
+  // 命中行高亮随分录移动，借贷合计不变
+  assert.equal(
+    await page.locator('.voucher-paper tbody tr.source').getAttribute('data-row-id'),
+    'r3',
+  )
+  // 双击科目下钻与点击辅助折叠按钮仍正常
+  await page.locator('.voucher-paper tbody tr[data-row-id="r4"] td.voucher-account').dblclick()
+  assert.deepEqual(await page.evaluate(() => window.drilled), [['1122', '应收账款', '']])
+  await page.locator('.voucher-paper tbody tr[data-row-id="r4"] .branch-toggle').click()
+  assert.match(
+    await page.locator('.voucher-paper tbody tr[data-row-id="r4"] td[data-key="dims"]').innerText(),
+    /1 项辅助/,
+  )
+  // 把手键盘上下移动
+  await page.locator('.voucher-paper tbody tr[data-row-id="r3"] .drag-grip').focus()
+  await page.keyboard.press('ArrowUp')
+  assert.deepEqual(await order(), ['r1', 'r4', 'r3', 'r2'])
+  // 一键恢复原序
+  await page.getByRole('button', { name: '恢复原序' }).click()
+  assert.deepEqual(await order(), ['r1', 'r2', 'r3', 'r4'])
+  assert.equal(await page.getByRole('button', { name: '恢复原序' }).count(), 0)
 })
