@@ -3,8 +3,9 @@ import { Drawer } from '../components/Drawer'
 import { call } from '../Import'
 import type { Filter, Info } from '../Workspace'
 import type { RecordRow, Total } from '../Grid'
-import { amount } from '../format'
+import { amount, isChildCode } from '../format'
 import { useDisplay } from '../偏好'
+import { dimParts, dimText } from './辅助账'
 import './账簿.css'
 
 export type Totals = {
@@ -20,6 +21,10 @@ export type Totals = {
   balanced: boolean | null
 }
 export type Amounts = {
+  displayAux?: string
+  auxiliary?: string
+  auxKeys?: string[]
+  auxPeriodKeys?: [number, string][]
   name: string
   opening: string | null
   closing: string | null
@@ -58,10 +63,13 @@ export const balanceWidths = {
   closing: 134,
 }
 // 只消除已由同一维度“编码 名称”完整表达的重复片段。原始键仍用于联查。
-export function displayDims(raw: string) {
-  const parts = raw
-    .replace(/(^|；|【辅助信息不一致，(?:主账|辅助账) )(?:原文)?未拆分:/g, '$1')
-    .split('；')
+export function displayParts(raw: string) {
+  const parts = dimParts(
+    raw.replace(
+      /(^|；|【辅助信息不一致，(?:主账|辅助账) )(?:原文)?未拆分:/g,
+      '$1',
+    ),
+  )
   const duplicate = new Set<string>()
   for (const part of parts) {
     const match = /^[^:]+:([^ ]+) (.+)$/.exec(part)
@@ -70,7 +78,10 @@ export function displayDims(raw: string) {
       duplicate.add(match[2])
     }
   }
-  return parts.filter((s) => !duplicate.has(s)).join('；')
+  return parts.filter((s) => !duplicate.has(s))
+}
+export function displayDims(raw: string) {
+  return displayParts(raw).map(dimText).join('；')
 }
 export function project(
   r: RecordRow,
@@ -84,7 +95,10 @@ export function project(
     fields.map((k) => {
       if (k === 'account') return [get('code'), get('name')].join(' ')
       const value = get(k)
-      if (k === 'dims') return displayDims(value)
+      if (k === 'dims')
+        return r.auxiliary?.includes('\uE000') || value.includes('\uE000')
+          ? value
+          : displayDims(value)
       if (
         net &&
         value &&
@@ -144,7 +158,10 @@ export async function balanceRows(
     function add(item: Amounts, kind: string) {
       const vals: Record<string, string> = {
         code: '',
-        name: group.dimBy === '原始组合' ? displayDims(item.name) : item.name,
+        name:
+          group.dimBy === '原始组合'
+            ? displayDims(item.displayAux ?? item.name)
+            : item.name,
         dr: item.dr ?? '',
         cr: item.cr ?? '',
       }
@@ -158,11 +175,16 @@ export async function balanceRows(
       }
       const child: RecordRow = fields.map((k) => vals[k] ?? '')
       child.raw = r
+      child.auxKeys = item.auxKeys
+      child.auxPeriodKeys = item.auxPeriodKeys
       child.rowKind = kind
       child.rowId = JSON.stringify([code, group.dimBy, kind, item.name])
       if (kind === 'aux')
         child.auxiliary =
-          group.dimBy === '原始组合' ? item.name : group.dimBy + ':' + item.name
+          item.auxiliary ??
+          (group.dimBy === '原始组合'
+            ? item.name
+            : group.dimBy + ':' + item.name)
       child.note =
         kind === 'gap'
           ? '与科目金额的差异，仅作核对，不计合计'
@@ -349,7 +371,7 @@ export function accountCell(
       if (item.index == null) continue
       const key = item[0]
       if (
-        (code.startsWith(key) && key !== code) ||
+        isChildCode(key, code) ||
         (q.levelMode === 'upto' &&
           +item.raw![info.colKeys!.indexOf('level')] < q.level)
       )

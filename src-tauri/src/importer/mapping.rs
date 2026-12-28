@@ -375,6 +375,13 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     if depth == 0 {
         while n < 4
             && s.rows.get(head + n).is_some_and(|r| {
+                // 期初、期末方向列都写“贷方”或“借方”时，首行数据不能吞作表头。
+                if s.rows[head].iter().zip(r).any(|(label, v)| {
+                    matches!(v.trim(), "借" | "贷" | "借方" | "贷方")
+                        && field(&clean(label)).ends_with("方向")
+                }) {
+                    return false;
+                }
                 r.iter()
                     .filter(|v| {
                         matches!(

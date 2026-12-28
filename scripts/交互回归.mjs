@@ -15,7 +15,8 @@ before(async () => {
         setup(api) {
           api.onLoad({ filter: /Workspace[.]tsx$/ }, async ({ path }) => ({
             contents:
-              (await readFile(path, 'utf8')) + '\nexport {Pane,blank,fresh}',
+              (await readFile(path, 'utf8')) +
+              '\nexport {Pane,blank,fresh,makeTab}',
             loader: 'tsx',
           }))
         },
@@ -36,7 +37,9 @@ before(async () => {
         const Component = {Finance, Chart, Dupont, PeriodPicker}[view]
         function View() {
           const [range,setRange] = useState(props.range)
-          return <Component visible active revision={1} initialTab={types[props.kind]} {...props} range={range} setRange={setRange}/>
+          const [book,updateBook] = useState({})
+          window.updateBook = updateBook
+          return <Component visible active revision={1} initialTab={types[props.kind]} {...props} {...book} range={range} setRange={setRange}/>
         }
         root.render(<View/>)
       }
@@ -49,7 +52,14 @@ before(async () => {
         window.queries=queries
         root.render(<>{queries.map((q,i)=><Pane key={i} i={i} initial={q}/>)}</>)
       }
-      import {Pane,blank,fresh} from './src/Workspace'
+      import {Pane,blank,fresh,makeTab} from './src/Workspace'
+      window.stageView=(name,periods,years)=>{
+        window.calls=[]
+        window.link=null
+        const tab=makeTab(name)
+        const book={periods,years,start:Object.values(years)[0].from,end:Object.values(years).at(-1).to,revision:1}
+        root.render(<Pane key={tab.id} visible active tab={tab} book={book} updateTab={()=>{}} add={next=>window.link=next.view.q}/>)
+      }
       window.ledger=(patch={})=>{
         window.clip=null
         window.calls=[]
@@ -68,7 +78,14 @@ before(async () => {
   browser = await chromium.launch({ channel: 'msedge', headless: true })
   page = await browser.newPage()
   page.setDefaultTimeout(2200)
-  await page.setContent('<main class="front"><div id="app"></div></main>')
+  // 报表需要按账套保存年度选择，给浏览器一个本地模拟来源。
+  await page.route('https://ledger.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<main class="front"><div id="app"></div></main>',
+    }),
+  )
+  await page.goto('https://ledger.test/')
   await page.evaluate(() => {
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
@@ -76,6 +93,70 @@ before(async () => {
         if (cmd === 'save_table') window.saved = a
         if (window.calls) {
           window.calls.push({ op, a })
+          if (op === 'reports' && window.moveRow)
+            return {
+              settings: { enabled: false },
+              warnings: [],
+              detail: [window.moveRow],
+              balance: [],
+              points: [202601],
+            }
+          if (op === 'reportsMultiYear')
+            return { columns: [], balance: [], income: [] }
+          if (a.tabId?.endsWith('-list')) {
+            if (op === 'query')
+              return { count: a.q.page === '辅助余额' ? 2 : 0, epoch: 1 }
+            if (op === 'page')
+              return {
+                rows: (window.monthKeys ?? ['客户:甲', '客户:甲；项目:乙']).map(
+                  (ds) => ({
+                    rowId: JSON.stringify(['1122', ds]),
+                    cells: ['1122', '应收账款'],
+                  }),
+                ),
+              }
+          }
+          if (op === 'months' && window.monthKeys)
+            return {
+              periods: [202601, 202602],
+              rows: window.monthKeys.map((key, i) => [
+                202601 + i,
+                '1122',
+                '应收账款',
+                '客户:甲；项目:乙',
+                '平',
+                '0',
+                i ? '200' : '100',
+                '0',
+                '0',
+                '借',
+                '0',
+                '',
+                key,
+                window.monthMembers?.[i],
+              ]),
+            }
+          if (op === 'months')
+            return {
+              periods: [202601],
+              rows: [
+                [
+                  202601,
+                  '1122',
+                  '应收账款',
+                  '客户:甲',
+                  '平',
+                  '0',
+                  '100',
+                  '0',
+                  '100',
+                  '借',
+                  '100',
+                  '',
+                  '客户:甲',
+                ],
+              ],
+            }
           if (op === 'auxDirectory') {
             if (a.dim === '项目' && a.keyword === '翻页')
               return {
@@ -114,6 +195,14 @@ before(async () => {
               totalCr: '0.00',
               complete: false,
             }
+          if (op === 'balanceAuxChildren' && window.branchRows)
+            return {
+              dims: ['客户', '项目'],
+              dimBy: a.dimBy || '客户',
+              rows: a.dimBy === '原始组合' ? window.branchRows : [],
+              unassigned: { pending: false },
+              diff: {},
+            }
           if (op === 'query') {
             const colKeys = [
               'code',
@@ -146,15 +235,21 @@ before(async () => {
             return {
               rows: [
                 {
-                  rowId: JSON.stringify(['1122', '客户:甲；项目:P1']),
+                  rowId: JSON.stringify([
+                    '1122',
+                    window.testDims ?? '客户:甲；项目:P1',
+                  ]),
+                  auxiliary: window.testDims,
+                  hasAux: !!window.branchRows,
+                  ...window.periodMembers,
                   cells: [
                     '1122',
                     '应收',
-                    '客户:甲；项目:P1',
+                    window.testDims ?? '客户:甲；项目:P1',
                     '借',
                     '40',
                     '60',
-                    '0',
+                    window.testCredit ?? '0',
                     '借',
                     '100',
                     '',
@@ -175,7 +270,7 @@ before(async () => {
           return window.data
         }
         if (op === 'explain')
-          return { forms: ['计算节点' + a.index], sources: [] }
+          return { forms: ['计算节点' + a.index], sources: window.sources ?? [] }
       },
     }
     window.ClipboardItem = class {
@@ -196,11 +291,65 @@ before(async () => {
 })
 after(async () => browser?.close())
 
+for (const [periods, year, hi, adjustments] of [
+  [['202609'], 2026, 9, []],
+  [['202501', '2025-A1'], 2025, 12, ['2025-A1']],
+]) {
+  test('波A05 年度报表取数范围 ' + periods.join('、'), async () => {
+    const years = {
+      [year]: { from: year * 100 + 1, to: year * 100 + hi, adjustments },
+    }
+    await page.evaluate(
+      ([ps, ys]) => stageView('利润表', ps, ys),
+      [periods, years],
+    )
+    await page.waitForFunction(() =>
+      calls.some((c) => c.op === 'reportsMultiYear'),
+    )
+    const req = await page.evaluate(
+      () => calls.find((c) => c.op === 'reportsMultiYear').a,
+    )
+    assert.deepEqual([req.years, req.fromMonth, req.toMonth], [[year], 1, hi])
+  })
+}
+
+test('波A06 月间分析双击甲的借方只联查甲', async () => {
+  await page.evaluate(() =>
+    stageView('月间分析', ['202601'], {
+      2026: { from: 202601, to: 202601, adjustments: [] },
+    }),
+  )
+  await page.getByRole('button', { name: '添加对比项目' }).click()
+  await page.getByLabel('辅助对象').check()
+  await page.locator('button[data-code="1122"]').waitFor()
+  await page.keyboard.press('Escape')
+  const cell = page.locator('.monthly tbody td').nth(2)
+  assert.equal(await cell.getAttribute('data-value'), '100')
+  await cell.dblclick()
+  const q = await page.evaluate(() => link)
+  assert.deepEqual(
+    [q.page, q.from, q.to, q.code, q.side],
+    ['辅助明细', 202601, 202601, '1122', '借'],
+  )
+  assert.equal(q.exactAux, true)
+  assert.equal(q.aux, '客户:甲')
+  assert.deepEqual(q.dimFilters ?? [], [])
+  const req = await page.evaluate(() => calls.find((c) => c.op === 'months').a)
+  assert.deepEqual([req.aux, req.exactAux], ['客户:甲', true])
+  await page.getByRole('button', { name: '横排矩阵' }).click()
+  await page.evaluate(() => {
+    window.link = null
+  })
+  await page.locator('.monthly td[data-value="100"]').first().press('Enter')
+  assert.deepEqual(await page.evaluate(() => link), q)
+})
+
 async function finance(
   kind,
   names = ['营业收入', '营业成本'],
   extra = {},
   range = [202601, 202606],
+  book = {},
 ) {
   const periods = [202506, 202606].map((to, i) => ({
     from: to - 5,
@@ -238,13 +387,13 @@ async function finance(
     ...extra,
   }
   await page.evaluate(
-    ({ data, kind, range }) => {
+    ({ data, kind, range, book }) => {
       window.request = null
       window.saved = null
       window.data = data
-      show('Finance', { kind, range, start: 202501, end: 202612 })
+      show('Finance', { drill: q => window.link = q, kind, range, start: 202501, end: 202612, ...book })
     },
-    { data, kind, range },
+    { data, kind, range, book },
   )
   await page.waitForFunction(
     () =>
@@ -253,6 +402,119 @@ async function finance(
         +document.querySelector('[aria-label="分析类别"]').selectedIndex,
   )
 }
+const yearSelect = (label) => page.getByLabel(label, { exact: true })
+async function checkYears(first, last) {
+  await page.waitForFunction(
+    ([a, b]) => window.request?.first === a && window.request?.last === b,
+    [first, last],
+    { timeout: 4000 },
+  )
+  assert.equal(await yearSelect('起始年度').inputValue(), String(first))
+  assert.equal(await yearSelect('截止年度').inputValue(), String(last))
+}
+
+test('年度下拉单年隐藏，空期间仅回退至首尾年度', async () => {
+  await finance(1, undefined, {}, undefined, { periods: ['202601', '2026-AA'] })
+  assert.equal(
+    await page
+      .locator(
+        '.finance > .line:first-child input[type=number], .finance > .line:first-child details',
+      )
+      .count(),
+    0,
+  )
+  assert.equal(await yearSelect('起始年度').count(), 0)
+  assert.equal(await yearSelect('截止年度').count(), 0)
+  await finance(3, undefined, {}, undefined, { periods: [], start: 202301 })
+  assert.deepEqual(
+    await yearSelect('起始年度').locator('option').allTextContents(),
+    ['全部年度', '2023年', '2026年'],
+  )
+})
+
+test('年度下拉仅取实际年份、双向防倒挂、恢复全部并随重导更新', async () => {
+  await finance(1, undefined, {}, undefined, {
+    start: 202401,
+    periods: ['202606', '2024-AA', '202601', '202412'],
+  })
+  assert.equal(
+    await page
+      .locator(
+        '.finance > .line:first-child input[type=number], .finance > .line:first-child details',
+      )
+      .count(),
+    0,
+  )
+  const start = yearSelect('起始年度'),
+    end = yearSelect('截止年度')
+  for (const select of [start, end]) {
+    assert.deepEqual(await select.locator('option').allTextContents(), [
+      '全部年度',
+      '2024年',
+      '2026年',
+    ])
+  }
+  await checkYears(0, 9999)
+  await end.selectOption('2024')
+  await checkYears(0, 2024)
+  await start.selectOption('2026')
+  await checkYears(2026, 2026)
+  await end.selectOption('2024')
+  await checkYears(2024, 2024)
+  await start.selectOption('0')
+  await checkYears(0, 2024)
+  await end.selectOption('9999')
+  await checkYears(0, 9999)
+  await start.selectOption('2024')
+  await end.selectOption('2026')
+  await checkYears(2024, 2026)
+  await page.evaluate(() =>
+    updateBook({ revision: 2, periods: ['202501', '202601'] }),
+  )
+  await checkYears(0, 2026)
+  await page.evaluate(() =>
+    updateBook({ revision: 3, periods: ['202501', '202401'] }),
+  )
+  await checkYears(0, 9999)
+})
+
+test('年度下拉在常用窗口宽度下与刷新按钮同排', async () => {
+  const viewport = page.viewportSize()
+  const styles = []
+  try {
+    for (const name of ['style', 'stage', 'workspace'])
+      styles.push(await page.addStyleTag({ path: 'src/' + name + '.css' }))
+    await page.setViewportSize({ width: 1200, height: 768 })
+    await finance(8)
+    const bar = page.locator('.finance > .line:first-child')
+    assert.ok(
+      await bar.evaluate((el) => {
+        const y = el.querySelector('select').getBoundingClientRect().top
+        const bottom = el.lastElementChild.getBoundingClientRect().bottom
+        return el.scrollWidth <= el.clientWidth && bottom - y <= 36
+      }),
+    )
+  } finally {
+    for (const style of styles) await style.evaluate((el) => el.remove())
+    await page.setViewportSize(viewport)
+  }
+})
+
+test('年度下拉只在适用的比较方式显示', async () => {
+  await finance(1, undefined, {}, [202501, 202612])
+  const mode = page.getByLabel('比较方式')
+  const start = yearSelect('起始年度')
+  assert.equal(await start.count(), 0)
+  await mode.selectOption('多年度比较')
+  assert.equal(await start.count(), 1)
+  await mode.selectOption('自定义期间')
+  assert.equal(await start.count(), 0)
+  await mode.selectOption('分月分季度')
+  assert.equal(await start.count(), 0)
+  await page.getByText('同月 / 季度并排').click()
+  assert.equal(await start.count(), 1)
+})
+
 test('增长折线联查增长率，柱子查本期', async () => {
   await finance(6)
   await page.locator('[data-series="1"] g circle').first().click()
@@ -788,6 +1050,24 @@ test('F11 加载下一页后切年丢弃旧目录', async () => {
   assert.equal(req.offset, 0)
 })
 
+test('波B10 专栏项目名内分号不新增联查维度', async () => {
+  for (const value of ['一期；部门:研发', '一期；二期', '原文\uE0001；二期']) {
+    await page.evaluate((v) => {
+      window.testDims =
+        '项目:' + v.replaceAll('\uE000', '\uE0000').replaceAll('；', '\uE0001')
+      ledger({ page: '序时账' })
+    }, value)
+    await page.locator('[data-row="0"] [data-field="dims"]').dblclick()
+    await page.waitForFunction(() => view.q.page === '辅助明细')
+    assert.deepEqual(await page.evaluate(() => view.q.dimFilters), [
+      ['项目', value],
+    ])
+  }
+  await page.evaluate(() => {
+    window.testDims = undefined
+  })
+})
+
 test('F11 原始多专栏联查保留同笔条件并可单独移除', async () => {
   await page.evaluate(() => ledger({ page: '序时账' }))
   await page.locator('[data-row="0"] [data-field="dims"]').dblclick()
@@ -1055,4 +1335,186 @@ test('三波再次选择当前分析表仍保留已加载结果', async () => {
   await finance(1)
   await page.getByLabel('分析类别').selectOption({ index: 1 })
   assert.equal(await page.locator('.sheet tbody tr').count(), 2)
+})
+
+test('二轮09 重分类双击带转义键并可解除精确条件', async () => {
+  const key = '客户:甲\uE0001项目:乙'
+  await page.evaluate((key) => {
+    window.moveRow = {
+      point: 202601,
+      code: '1122',
+      object: '客户:甲；项目:乙',
+      aux: '客户:甲；项目:乙',
+      auxKey: key,
+      auxKeys: [key],
+      id: [202601, '1122', key],
+      source: '应收账款',
+      item: '预收账款',
+      available: '100.00',
+      amount: '100.00',
+      dir: -1,
+      include: true,
+    }
+    stageView('往来重分类', ['202601'], {
+      2026: { from: 202601, to: 202601, adjustments: [] },
+    })
+  }, key)
+  await page
+    .locator('tr[data-point="202601"]')
+    .getByText('客户:甲；项目:乙')
+    .dblclick()
+  const q = await page.evaluate(() => link)
+  assert.deepEqual([q.page, q.aux, q.exactAux], ['辅助明细', key, true])
+  await page.evaluate((q) => ledger(q), q)
+  await page.getByRole('button', { name: /精确.*客户:甲；项目:乙.*×/ }).click()
+  await page.waitForFunction(
+    () => !view.q.aux && !view.q.exactAux && !view.q.auxKeys?.length,
+  )
+})
+
+test('二轮05 月间同文专栏与组合分开选择和联查', async () => {
+  const keys = ['客户:甲；项目:乙', '客户:甲\uE0001项目:乙']
+  await page.evaluate((keys) => {
+    window.monthKeys = keys
+    stageView('月间分析', ['202601', '202602'], {
+      2026: { from: 202601, to: 202602, adjustments: [] },
+    })
+  }, keys)
+  await page.getByRole('button', { name: '添加对比项目' }).click()
+  await page.getByLabel('辅助对象').check()
+  const other = page.locator('button[data-code="1122"]')
+  await other.waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('.monthly td[data-value="100"]').first().dblclick()
+  assert.equal(await page.locator('.monthly td[data-value="200"]').count(), 0)
+  assert.deepEqual(await page.evaluate(() => [link.aux, link.exactAux]), [
+    keys[0],
+    true,
+  ])
+})
+
+test('五轮04 科目余额展开1122按原始组合双击贷方只查对应年度', async () => {
+  const key = '客户:甲；项目:A'
+  try {
+    for (const [i, year, amount] of [[1, 2025, 100], [2, 2026, 200]]) {
+      await page.evaluate(async (key) => {
+        window.branchRows = [2025, 2026].map((y, i) => ({
+          name: i ? key : '客户:甲',
+          opening: '0', closing: null, dr: '0', cr: i ? '200.00' : '100.00',
+          auxKeys: [key], auxPeriodKeys: [[y, key]],
+        }))
+        await ledger({ page: '余额', from: 202512, to: 202601 })
+      }, key)
+      await page.getByLabel('展开 1122').click()
+      await page.getByLabel('辅助维度').selectOption('原始组合')
+      const cell = page.locator(`[data-row="${i}"] [data-field="cr"]`)
+      await cell.filter({ hasText: String(amount) }).waitFor()
+      await cell.dblclick()
+      await page.waitForFunction(() => view.q.page === '辅助明细')
+      const q = await page.evaluate(() => view.q)
+      assert.deepEqual([q.code, q.side, q.exactAux, q.auxKeys, q.auxPeriodKeys],
+        ['1122', '贷', true, [key], [[year, key]]])
+    }
+  } finally {
+    await page.evaluate(() => { window.branchRows = undefined })
+  }
+})
+
+test('七轮07 项目筛选后双击按二月原凭证联查并可返回和清除', async () => {
+  try {
+    await page.evaluate(async () => {
+      window.testDims = '客户:甲；项目:A'
+      window.testCredit = '200.00'
+      window.periodMembers = {
+        auxiliary: '客户:甲', auxKeys: ['客户:甲'], auxPeriodKeys: [[202502, '客户:甲']],
+      }
+      await ledger({ from: 202502, to: 202502, dimFilters: [['项目', 'A']] })
+    })
+    const cell = page.locator('[data-row="0"] [data-field="cr"]').filter({ hasText: '200' })
+    await cell.dblclick()
+    await page.waitForFunction(() => view.q.page === '辅助明细')
+    const q = await page.evaluate(() => calls.findLast(x => x.op === 'query' && x.a.q.page === '辅助明细').a.q)
+    assert.deepEqual([q.dimFilters ?? [], q.auxPeriodKeys, q.side], [[], [[202502, '客户:甲']], '贷'])
+    await page.getByText('‹ 返回', { exact: true }).click()
+    await cell.waitFor()
+    assert.deepEqual(await page.evaluate(() => view.q.dimFilters), [['项目', 'A']])
+    await cell.dblclick()
+    await page.getByRole('button', { name: /精确.*2025年第2期.*客户:甲.*×/ }).click()
+    await page.waitForFunction(() => !view.q.aux && !view.q.auxPeriodKeys?.length && !view.q.auxKeys?.length)
+  } finally {
+    await page.evaluate(() => { window.testDims = window.testCredit = window.periodMembers = undefined })
+  }
+})
+
+test('七轮展示 原始组合名称保留项目而联查使用客户键', async () => {
+  try {
+    await page.evaluate(async () => {
+      window.branchRows = ['客户:甲', '客户:甲；项目:A'].map((name, i) => ({
+        name, displayAux: name, auxiliary: '客户:甲',
+        opening: '0', closing: null, dr: '0', cr: i ? '200.00' : '100.00',
+        auxKeys: ['客户:甲'], auxPeriodKeys: [[202501 + i, '客户:甲']],
+      }))
+      await ledger({ page: '余额', from: 202502, to: 202502 })
+    })
+    await page.getByLabel('展开 1122').click()
+    await page.getByLabel('辅助维度').selectOption('原始组合')
+    const names = page.locator('[data-row="2"] [data-field="name"]')
+    await names.filter({ hasText: '客户' }).waitFor()
+    assert.match(await names.innerText(), /客户:甲；项目:A/)
+    await page.locator('[data-row="2"] [data-field="cr"]').dblclick()
+    await page.waitForFunction(() => view.q.page === '辅助明细')
+    assert.deepEqual(await page.evaluate(() => view.q.auxPeriodKeys), [[202502, '客户:甲']])
+  } finally {
+    await page.evaluate(() => { window.branchRows = undefined })
+  }
+})
+
+test('四轮06 跨年辅助余额双击保留成员年度且清除后不再限制', async () => {
+  const key = '客户:甲；项目:P1'
+  await page.evaluate(async (key) => {
+    window.periodMembers = { auxKeys: [key], auxPeriodKeys: [[2025, key]] }
+    await ledger()
+  }, key)
+  await page.locator('[data-row="0"] [data-field="dr"]').dblclick()
+  await page.waitForFunction(() => view.q.page === '辅助明细')
+  assert.deepEqual(await page.evaluate(() => view.q.auxPeriodKeys), [[2025, key]])
+  await page.getByRole('button', { name: /精确.*客户.*甲.*×/ }).click()
+  await page.waitForFunction(() => !view.q.aux && !view.q.auxPeriodKeys?.length)
+  await page.evaluate(() => { window.periodMembers = undefined })
+})
+
+test('三轮05 月间按当前月的两个组合键联查', async () => {
+  const keys = ['客户:甲；项目:A', '客户:甲；项目:B']
+  await page.evaluate((keys) => {
+    window.monthKeys = ['客户:甲', '客户:甲乙']
+    window.monthMembers = [keys]
+    stageView('月间分析', ['202601'], {
+      2026: { from: 202601, to: 202601, adjustments: [] },
+    })
+  }, keys)
+  await page.getByRole('button', { name: '添加对比项目' }).click()
+  await page.getByLabel('辅助对象').check()
+  await page.locator('button[data-code="1122"]').waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('.monthly td[data-value="100"]').first().dblclick()
+  const q = await page.evaluate(() => link)
+  assert.deepEqual([q.page, q.exactCode, q.exactAux, q.auxKeys], ['辅助明细', true, true, keys])
+})
+
+test('三轮09和10 财务分析取数联查保留全部精确条件', async () => {
+  await finance(6)
+  const sources = [
+    { auxKey: '客户:甲\uE0001项目:乙', aux: '客户:甲；项目:乙' },
+    { auxKey: '项目:一期', dimFilters: [['项目', '一期']], businessOnly: true },
+  ].map(s => ({ ...s, auxKeys: [s.auxKey], exactAux: true, code: '1122', amount: '100.00' }))
+  await page.evaluate(s => { window.sources = s }, sources)
+  await page.locator('[data-series="0"] rect').last().click()
+  for (const [i, source] of sources.entries()) {
+    await page.getByRole('button', { name: /联查明细/ }).nth(i).click()
+    const q = await page.evaluate(() => link)
+    assert.equal(q.exactCode, true)
+    assert.equal(q.businessOnly, source.businessOnly)
+    assert.deepEqual([q.aux, q.auxKeys, q.exactAux, q.dimFilters],
+      [source.auxKey, source.auxKeys, true, source.dimFilters])
+  }
 })

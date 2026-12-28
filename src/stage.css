@@ -350,6 +350,31 @@
   min-height: 26px;
   padding: 2px 7px;
 }
+.finance .year-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.finance > .line:has(.year-range) {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 4px;
+}
+.finance > .line:has(.year-range) > * {
+  flex: none;
+}
+.finance > .line:has(.year-range) select {
+  field-sizing: content;
+  padding: 0 3px;
+  height: 26px;
+}
+.finance > .line:has(.year-range) input[type='month'] {
+  width: max(114px, 8.2em);
+  min-width: 0;
+  height: 26px;
+  padding: 0 3px;
+}
 .finance > .line input[type='month'] {
   min-width: 125px;
   width: 130px;

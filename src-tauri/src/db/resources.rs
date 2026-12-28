@@ -36,6 +36,18 @@ pub fn budget() -> Budget {
     }
 }
 pub fn tune(c: &Connection, readers: usize) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    c.create_scalar_function("is_child_code", 2, flags, |ctx| {
+        Ok(super::balance::is_child_code(
+            ctx.get_raw(0).as_str().unwrap_or_default(),
+            ctx.get_raw(1).as_str().unwrap_or_default(),
+        ))
+    })?;
+    c.create_scalar_function("unparsed_dims", 1, flags, |ctx| {
+        let raw = ctx.get_raw(0).as_str().unwrap_or_default();
+        Ok(crate::importer::dims::parts(raw).any(|s| crate::importer::dims::unparsed(raw, s)))
+    })?;
     let b = budget();
     let cache = (b.mib / readers).max(4) * 1024;
     let temp = if b.free >= 3072 && b.mib >= 96 {

@@ -36,18 +36,11 @@ pub fn root(s: &str) -> &str {
         .trim()
 }
 pub fn equity(s: &str) -> bool {
-    // 本年损益可按业务设下级。利润分配的其他明细仍须单独判断。
-    matches!(root(s), "本年利润" | "本年收益")
+    // 企业利润分配仍排除应付股利等其他明细。
+    matches!(clean(s), "利润分配" | "未分配利润")
         || matches!(
-            clean(s),
-            "本年利润"
-                | "未分配利润"
-                | "利润分配"
-                | "本年收益"
-                | "收益分配"
-                | "未分配收益"
-                | "限定性净资产"
-                | "非限定性净资产"
+            root(s),
+            "本年利润" | "本年收益" | "收益分配" | "未分配收益" | "限定性净资产" | "非限定性净资产"
         )
 }
 fn enterprise_income(n: &str) -> bool {
@@ -68,7 +61,7 @@ pub fn income(s: &str) -> bool {
 }
 fn compatible(a: &str, b: &str) -> bool {
     let n = root(b);
-    match clean(a) {
+    match root(a) {
         "本年收益" | "收益分配" | "未分配收益" => crate::reports::VERSIONS
             ["农村集体经济组织"][6]
             .as_str()
@@ -81,7 +74,8 @@ fn compatible(a: &str, b: &str) -> bool {
                 .unwrap()
                 .split_whitespace()
                 .any(|x| x == n)
-                && (!b.contains("限定性") || a.contains("非限定性") == b.contains("非限定性"))
+                && (!b.contains("限定性")
+                    || (root(a) == "非限定性净资产") == b.contains("非限定性"))
         }
         _ => enterprise_income(n),
     }
@@ -131,7 +125,7 @@ pub fn detect(r: &[Line], ms: u64) -> Vec<(i64, &'static str)> {
         }
         let sum = |v: &[usize]| v.iter().map(|&i| r[i].net() as i128).sum::<i128>();
         if es.len() == 2 && sum(&es) == 0 && ps.is_empty() {
-            let pair = es.iter().map(|&i| clean(&r[i].name)).collect::<Vec<_>>();
+            let pair = es.iter().map(|&i| root(&r[i].name)).collect::<Vec<_>>();
             let why = if pair.contains(&"非限定性净资产") && pair.contains(&"限定性净资产")
             {
                 "净资产转换"
@@ -297,17 +291,22 @@ CREATE INDEX IF NOT EXISTS alloc_v ON allocation(v);
 CREATE TABLE IF NOT EXISTS adjustments(yr INTEGER,version TEXT,point INTEGER,code TEXT,object TEXT,data TEXT,PRIMARY KEY(yr,version,point,code,object));
 ";
 // 仅给计算副本补上科目层级。原凭证、人工记录的来源签名仍用原名。
-fn qualify(rows: &mut [Line], names: &crate::db::balance::AccountNames) {
+fn qualify(
+    c: &Connection,
+    rows: &mut [Line],
+    names: &crate::db::balance::AccountNames,
+) -> Result<()> {
     for x in rows {
         if !equity(&x.name) {
             if let Some(full) = names
-                .full(&x.code, &x.name)
+                .full(c, &x.code, &x.name)?
                 .filter(|s| income(s) || equity(s))
             {
                 x.name = full;
             }
         }
     }
+    Ok(())
 }
 pub fn voucher(c: &Connection, v: &str) -> Result<Vec<Line>> {
     let mut rows = lines(c, v)?;
@@ -327,17 +326,27 @@ pub fn voucher(c: &Connection, v: &str) -> Result<Vec<Line>> {
         let year: i64 = c.query_row("SELECT p/100 FROM entries WHERE id=?", [rows[0].id], |r| {
             r.get(0)
         })?;
-        qualify(&mut rows, &crate::db::balance::AccountNames::load(c, year)?);
+        qualify(
+            c,
+            &mut rows,
+            &crate::db::balance::AccountNames::load(c, year)?,
+        )?;
     }
     Ok(rows)
 }
 
 pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
-    let sql=format!("SELECT DISTINCT v,p/100 FROM entries WHERE k='J' AND {where_p} AND (name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%' OR code IN (
-        SELECT DISTINCT child.code FROM entries parent JOIN entries child
-        ON child.k='B' AND child.code>parent.code AND child.code<parent.code||char(1114111)
-        WHERE parent.k='B' AND parent.name IN ('本年利润','本年收益')
-    )) ORDER BY 2,1");
+    // 余额表只列权益上级时也要找到账内明细。旧自动结果无论是否仍命中，都交给 detect 重判。
+    let child = crate::db::balance::CHILD_SQL;
+    let sql=format!("SELECT DISTINCT v,p/100 FROM entries WHERE k='J' AND ({where_p}) AND (
+        name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%'
+        OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%'
+        OR id IN (SELECT id FROM closing WHERE manual=0)
+        OR (p/100,code) IN (
+            SELECT DISTINCT j.p/100,j.code FROM entries b JOIN entries j
+            ON j.k='J' AND j.p/100=b.p/100 AND {child}
+            WHERE b.k='B' AND b.name IN ('本年利润','本年收益','收益分配','未分配收益','限定性净资产','非限定性净资产')
+        )) ORDER BY 2,1");
 
     let mut ins = c.prepare(
         "INSERT INTO closing(id,amt,why) VALUES(?,?,?)
@@ -354,7 +363,7 @@ pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
             loaded = Some(year);
         }
         let mut r = lines(c, v)?;
-        qualify(&mut r, &names);
+        qualify(c, &mut r, &names)?;
         let mut changed = false;
         for (x, (n, why)) in r.iter().zip(detect(&r, 20)) {
             changed |= ins.execute(params![x.id, n, why])? != 0;
@@ -391,6 +400,7 @@ DELETE FROM allocation WHERE v IN (SELECT v FROM previous_pair);"))?;
         r.get::<_, bool>(0)
     })? {
         // 仅核对本次覆盖的同科目、同往来对象。各原始调整期影响12月末。
+        let dims = crate::importer::dims::sql_text("d.dims");
         c.execute_batch(&format!("CREATE TEMP TABLE IF NOT EXISTS stale_move(id INTEGER PRIMARY KEY);DELETE FROM stale_move;
  WITH versions AS (
  SELECT k,p,code,dims,firstp,json_array({ident},opening,closing,cover,firstp,included,rawp) sig,1 n FROM entries WHERE (k,rawp,firstp) IN(SELECT k,rawp,firstp FROM revised) AND code IN(SELECT code FROM adjustments)
@@ -398,15 +408,15 @@ DELETE FROM allocation WHERE v IN (SELECT v FROM previous_pair);"))?;
  ),delta AS(SELECT k,p,code,dims,firstp,sig FROM versions GROUP BY k,p,code,sig HAVING sum(n)<>0)
  INSERT OR IGNORE INTO stale_move SELECT z.rowid FROM adjustments z JOIN delta d ON d.code=z.code AND d.p/100=z.yr
  WHERE (min(d.p,z.yr*100+12)<=z.point OR d.k IN ('B','H') AND d.firstp=z.point+1)
- AND (z.object='' OR d.dims='' OR instr(d.dims,CASE WHEN instr(z.object,' / ')>0 THEN substr(z.object,instr(z.object,' / ')+3) ELSE z.object END)>0);
+ AND (z.object='' OR d.dims='' OR instr({dims},CASE WHEN instr(z.object,' / ')>0 THEN substr(z.object,instr(z.object,' / ')+3) ELSE z.object END)>0);
  INSERT INTO pending(kind,summary,reason) SELECT '重分类',json_array(point,code,object,data),'原记录变动，重新核对' FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);
  DELETE FROM adjustments WHERE rowid IN(SELECT id FROM stale_move);"))?;
     }
     Ok(())
 }
 pub fn after(c: &Connection) -> Result<()> {
-    // 年末余额表也能补全前几个月凭证的科目层级。
-    scan(c, "(rawp IN (SELECT rawp FROM scope WHERE k IN ('J','A')) OR p/100 IN (SELECT p/100 FROM scope WHERE k='B'))")?;
+    // 全年余额层级和序时账同码名称都可能改变其他月份的结转判断。
+    scan(c, "(rawp IN (SELECT rawp FROM scope WHERE k='A') OR p/100 IN (SELECT p/100 FROM scope WHERE k IN ('B','J')))")?;
     let ident = crate::db::audit::IDENTITY;
     c.execute_batch(&format!("
  INSERT OR REPLACE INTO closing SELECT min(e.id),t.amt,'人工确认',1 FROM previous_close t JOIN entries e USING(v) WHERE e.k='J' AND t.unique_old=1 AND {ident}=t.sig GROUP BY t.rowid HAVING count(*)=1;

@@ -176,13 +176,27 @@ pub fn render(
             } else {
                 ""
             };
+            let frozen =
+                g.0.iter()
+                    .filter(|n| n.reason.starts_with("Excel 精度保护"))
+                    .map(|n| n.name.as_str())
+                    .collect::<Set<_>>();
+            let notice = if frozen.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · Excel 精度保护，{}保留程序值，不联动重算",
+                    frozen.into_iter().take(10).collect::<Vec<_>>().join("、")
+                )
+            };
             s.write_string(
                 0,
                 0,
                 format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
                     t.note,
                     warning,
+                    notice,
                     if partial {
                         " · 局部导出，未列基准冻结"
                     } else {

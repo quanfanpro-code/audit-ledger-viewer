@@ -5,6 +5,7 @@ import { Marked } from './views/已勾选清单'
 import { MonthlyView } from './views/月度分析'
 import { Reclass } from './views/往来重分类'
 import { Statements } from './views/财务报表'
+import type { YearRanges } from './components/PeriodPicker'
 import { amount as formatAmount } from './format'
 import { useDisplay, monetary } from './偏好'
 import { useState, useEffect, useRef } from 'react'
@@ -43,6 +44,8 @@ type Move = {
   code: string
   object: string
   aux: string
+  auxKey: string
+  auxKeys: string[]
   item: string
   target: string
   dir: number
@@ -94,7 +97,11 @@ type Drill = {
   adjustments?: string[]
   voucher?: string
   code?: string
+  exactCode?: boolean
   aux?: string
+  auxKeys?: string[]
+  auxPeriodKeys?: [number, string][]
+  businessOnly?: boolean
   exactAux?: boolean
   dimFilters?: [string, string][]
   from?: number
@@ -105,6 +112,7 @@ export type Props = {
   estimate?: boolean
   templates: () => void
   periods: string[]
+  yearRanges: YearRanges
   bookPath: string
   openPage: (name: string, drill?: Drill) => void
   initialCode?: string

@@ -212,14 +212,19 @@ pub fn single(dst: &mut String, v: &str) -> Result<()> {
 static RULES: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("科目规则.json")).unwrap());
 pub fn primary(code: &str, name: &str, dims: &str, rule: &str, types: usize) -> (String, String) {
-    let pairs: Vec<_> = dims.split('；').filter_map(|x| x.split_once(':')).collect();
-    choose(code, name, &pairs, rule, types)
+    let pairs: Vec<_> = super::dims::parts(dims)
+        .filter_map(|x| x.split_once(':'))
+        .collect();
+    let (main, party) = choose(code, name, &pairs, rule, types);
+    (
+        super::dims::decode(&main).into_owned(),
+        super::dims::decode(&party).into_owned(),
+    )
 }
 
 // 预览用维度名代替对象值，避免客户和项目同名时反推错列。
 pub(super) fn automatic(code: &str, name: &str, dims: &str, types: usize) -> String {
-    let keys: Vec<_> = dims
-        .split('；')
+    let keys: Vec<_> = super::dims::parts(dims)
         .filter_map(|x| x.split_once(':').map(|(k, _)| (k, k)))
         .collect();
     choose(code, name, &keys, "", types).0
@@ -251,6 +256,7 @@ fn choose(
     if pairs.is_empty() {
         return Default::default();
     }
+    let matches = |root: &str| code == root || crate::db::balance::is_child_code(root, code);
     let spec = &RULES[code];
     let party = party_kind;
     let nature = if !rule.is_empty() {
@@ -262,12 +268,12 @@ fn choose(
         .any(|k| name.contains(k))
         || ["1122", "1123", "1221", "2202", "2203", "2241"]
             .iter()
-            .any(|s| code.starts_with(s))
+            .any(|s| matches(s))
     {
         "往来单位或个人"
-    } else if name.contains("银行存款") || code.starts_with("1002") {
+    } else if name.contains("银行存款") || matches("1002") {
         "银行账户"
-    } else if name.contains("长期借款") || code.starts_with("2501") {
+    } else if name.contains("长期借款") || matches("2501") {
         "贷款行"
     } else {
         ""
@@ -497,6 +503,7 @@ pub fn stage(
     let start = card.header + card.depth - 1;
     let probing = probe.is_some();
     let mut auxiliary = super::matching::Totals::new();
+    let mut summaries = vec![];
     let parse_rows = |indices: &[usize]| -> Result<_> {
         let mut found = String::new();
         let mut ledger = String::new();
@@ -600,6 +607,7 @@ pub fn stage(
                 }
                 let amt = |key: &str| amount(get(key));
                 let pair = |l: &str, r: &str| -> Result<_> { Ok((amt(l)?, amt(r)?)) };
+                let side = direction(get("方向"))?;
                 let (mut dr, mut cr) = if card.cumulative && map.contains_key("累计借") {
                     pair("累计借", "累计贷")?
                 } else {
@@ -607,9 +615,10 @@ pub fn stage(
                 };
                 if dr.is_none() && cr.is_none() {
                     if let Some(a) = amt("金额")? {
-                        match get("方向") {
-                            "借" | "借方" | "D" | "S" => dr = Some(a),
-                            "贷" | "贷方" | "C" | "H" => cr = Some(a),
+                        match side {
+                            Some(1) => dr = Some(a),
+                            Some(-1) => cr = Some(a),
+                            Some(0) if a == 0 => (dr, cr) = (Some(0), Some(0)),
                             _ => bail!("金额缺少明确借贷方向"),
                         }
                     }
@@ -645,7 +654,7 @@ pub fn stage(
                     .join(" ");
                 let ds = values
                     .iter()
-                    .map(|(k, v)| format!("{k}:{v}"))
+                    .map(|(k, v)| format!("{k}:{}", super::dims::encode(v)))
                     .collect::<Vec<_>>()
                     .join("；");
                 let second = if both && month > 1 && !probing {
@@ -741,6 +750,9 @@ pub fn stage(
             ) in parsed
             {
                 if let Some(totals) = probe.as_deref_mut() {
+                    if crate::db::balance::summary_label(&code, name) {
+                        summaries.push(code.clone());
+                    }
                     let target = if k == "H" && !ds.is_empty() {
                         &mut auxiliary
                     } else {
@@ -812,9 +824,30 @@ pub fn stage(
                 totals.entry(code).or_insert(amount);
             }
         }
+        for code in summaries {
+            if totals.get(&code).is_some_and(|&amount| {
+                crate::db::balance::verified_summary(
+                    &code,
+                    amount,
+                    totals.iter().map(|(k, v)| (k.as_str(), *v)),
+                )
+            }) {
+                totals.remove(&code);
+            }
+        }
     }
     ensure!(count > 0, "没有可导入的有效行，请核对工作表、期间和表头");
     Ok(())
+}
+
+fn direction(raw: &str) -> Result<Option<i64>> {
+    match raw.trim() {
+        "" => Ok(None),
+        "借" | "借方" | "D" | "S" | "d" | "s" => Ok(Some(1)),
+        "贷" | "贷方" | "C" | "H" | "c" | "h" => Ok(Some(-1)),
+        "平" | "0" => Ok(Some(0)),
+        _ => bail!("无法识别借贷方向，请核实方向列"),
+    }
 }
 
 pub(crate) fn signed_balance<'a>(
@@ -823,6 +856,8 @@ pub(crate) fn signed_balance<'a>(
 ) -> Result<Option<i64>> {
     let amt = |key: &str| amount(get(key));
     let pair = |l: &str, r: &str| -> Result<_> { Ok((amt(l)?, amt(r)?)) };
+    let dir = get(&format!("{prefix}方向")).trim();
+    let sign = direction(if dir.is_empty() { get("方向") } else { dir })?;
     let (a, b) = pair(&format!("{prefix}借"), &format!("{prefix}贷"))?;
     if a.is_some() || b.is_some() {
         return Ok(Some(
@@ -831,13 +866,13 @@ pub(crate) fn signed_balance<'a>(
                 .context("余额超限")?,
         ));
     }
-    let dir = get(&format!("{prefix}方向"));
-    let sign = if dir.starts_with('贷') || dir.is_empty() && get("方向").starts_with('贷') {
-        -1
-    } else {
-        1
+    let Some(v) = amt(&format!("{prefix}金额"))? else {
+        return Ok(None);
     };
-    amt(&format!("{prefix}金额"))?
-        .map(|v| v.checked_mul(sign).context("余额超限"))
-        .transpose()
+    ensure!(
+        sign != Some(0) || v == 0,
+        "{prefix}方向为平但余额非零，请核实"
+    );
+    // 未提供方向时保留原表的带符号金额。
+    Ok(Some(v.checked_mul(sign.unwrap_or(1)).context("余额超限")?))
 }

@@ -638,6 +638,9 @@ impl AuxCache {
             q.exact_code,
             q.dim_filters,
             q.aux,
+            q.aux_keys,
+            q.aux_period_keys,
+            q.business_only,
             q.exact_aux
         ])
         .to_string();
@@ -703,12 +706,7 @@ impl AuxCache {
             ));
         }
         if !q.code.is_empty() {
-            let code = query::quote(&q.code);
-            terms.push(if q.exact_code {
-                format!("code={code}")
-            } else {
-                format!("code>={code} AND code<{code}||char(1114111)")
-            });
+            terms.push(crate::db::balance::code_filter(&q));
         }
         if !q.raw_period.is_empty() {
             terms.push(format!("rawp={}", query::quote(&q.raw_period)))
@@ -723,11 +721,14 @@ impl AuxCache {
             ));
         }
         let mut kinds = aux_flows(c)?;
+        if q.page == "辅助明细" && q.business_only {
+            terms.push(db::balance::BUSINESS_ONLY.into());
+        }
         if q.page != "辅助明细" {
             kinds = format!("({kinds} OR (k='H' AND cover>=0 AND dims!=''))")
         }
         let mut stmt = c.prepare(&format!(
-            "SELECT {} FROM entries WHERE {kinds} AND {}",
+            "SELECT {},p FROM entries WHERE {kinds} AND {}",
             audit::effective("entries"),
             terms.join(" AND ")
         ))?;
@@ -736,7 +737,7 @@ impl AuxCache {
         let mut bytes = 0;
         while let Some(row) = rows.next()? {
             let ds = row.get_ref(0)?.as_str()?;
-            if !q.matches_dims(ds) || !q.matches_aux(ds) {
+            if !q.matches_dims(ds) || !q.matches_member(row.get(1)?, ds) {
                 continue;
             }
             for (k, v) in dimensions(ds)
@@ -756,13 +757,14 @@ impl AuxCache {
                         map.insert(key.to_owned(), HashSet::new());
                     }
                     let set = map.get_mut(key).unwrap();
-                    if !set.contains(v) {
+                    let v = importer::dims::decode(v);
+                    if !set.contains(v.as_ref()) {
                         bytes += v.len() + 64;
                         ensure!(
                             bytes <= 32 * 1024 * 1024,
                             "辅助目录超过容量，请缩小期间或选择科目"
                         );
-                        set.insert(v.into());
+                        set.insert(v.into_owned());
                     }
                 }
             }
@@ -811,6 +813,7 @@ pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Valu
                     &session.path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )?;
+                crate::db::resources::tune(&c, 1)?;
                 c.execute_batch("BEGIN;SELECT version FROM schema_version")?;
                 let cache = session.aux_cache.clone();
                 drop(session);

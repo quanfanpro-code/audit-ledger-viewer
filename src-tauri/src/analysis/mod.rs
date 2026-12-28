@@ -245,7 +245,30 @@ fn group_accounts(a: &Value) -> Result<Map<String, String>> {
     }
     Ok(map)
 }
+#[derive(Default)]
+struct BusinessLabels {
+    keys: Map<(String, Vec<(String, String)>), String>,
+    used: Set<String>,
+}
+impl BusinessLabels {
+    fn label(&mut self, name: String, filters: &[(String, String)]) -> String {
+        let dim = name.split_once('：').unwrap().0;
+        self.keys
+            .entry((dim.into(), filters.to_vec()))
+            .or_insert_with(|| {
+                let mut label = name.clone();
+                let mut i = 1;
+                while !self.used.insert(label.clone()) {
+                    i += 1;
+                    label = format!("{name}（组合{i}）");
+                }
+                label
+            })
+            .clone()
+    }
+}
 fn frame(
+    labels: &mut BusinessLabels,
     c: &mut Connection,
     g: &mut Graph,
     p: &mut Period,
@@ -318,7 +341,8 @@ fn frame(
             let code = strv(&x[1]);
             let name = strv(&x[2]);
             let kind = strv(&r["accounts"][code]["kind"]);
-            let src = json!({"item":item,"code":code,"name":name,"amount":x[3],"from":from,"to":to,"why":x[8],"src":x[9],"line":x[10]});
+            let period = strv(&x[11]).parse::<i64>().ok();
+            let src = json!({"item":item,"code":code,"name":name,"amount":x[3],"from":period.unwrap_or(from),"to":period.unwrap_or(to),"why":x[8],"src":x[9],"line":x[10]});
             if strv(&x[8]).contains("推算") {
                 f.info
                     .insert("由序时账推算，须复核基准和中间分录完整性".into());
@@ -384,100 +408,98 @@ fn frame(
         }
         if r["incomePending"] != true && f.plain && (a["kind"] == 1 || a["batch"] == true) {
             // 只用已映射的主账及核对相符的辅助行。两个维度各自展示，均不再进入营业收入或成本合计。
-            for (code, rule) in r["accounts"].as_object().unwrap() {
-                let item = strv(&rule["item"]);
+            let flows = db::balance::aux_flows(c)?;
+            let business = db::balance::BUSINESS_ONLY;
+            for entry in arr(&r["trace"]) {
+                let code = strv(&entry[1]);
+                let rule = &r["accounts"][code];
+                let item = strv(&entry[0]);
                 if !matches!(item, "营业收入" | "营业成本") {
                     continue;
                 }
-                let sign = rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap();
-                let mut stmt=c.prepare_cached("SELECT j.id,j.dims,ifnull(j.dr,0)-ifnull(j.cr,0),ifnull(z.amt,0),a.dims,ifnull(a.dr,0)-ifnull(a.cr,0),a.extra
-                    FROM entries j LEFT JOIN closing z ON z.id=j.id LEFT JOIN entries a ON a.link=j.id AND a.k='A'
-                    WHERE j.k='J' AND j.code=? AND j.p BETWEEN ? AND ? ORDER BY j.id")?;
+                let period = strv(&entry[11]).parse::<i64>().ok();
+                let (from, to) = (period.unwrap_or(from), period.unwrap_or(to));
+                let sign = strv(&entry[12]).parse::<i64>().unwrap_or_else(|_| {
+                    rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap()
+                });
+                let effective = db::audit::effective("entries");
+                let linked = db::audit::verified_link("entries");
+                let covered = db::balance::aux_covered();
+                // 用辅助明细的有效分录和完整键同时归集、联查。未核平的拆分不能混进同键的正常行。
+                let mut stmt = c.prepare_cached(&format!("SELECT {effective},ifnull(dr,0)-ifnull(cr,0),
+                    ifnull(z.amt,0),CASE WHEN k='J' THEN 1 WHEN link IS NOT NULL THEN {linked}
+                    ELSE {covered} AND NOT EXISTS(SELECT 1 FROM entries j JOIN closing x ON x.id=j.id
+                        WHERE j.k='J' AND j.v=entries.v AND j.day=entries.day AND j.code=entries.code AND x.amt<>0)
+                    END FROM entries LEFT JOIN closing z ON z.id=coalesce(entries.link,entries.id)
+                    WHERE {flows} AND {business} AND code=? AND p BETWEEN ? AND ?"))?;
                 let mut rows = stmt.query(rusqlite::params![
                     code,
                     from,
                     if to % 100 == 12 { to + 87 } else { to }
                 ])?;
-                let mut groups = Map::<(String, Vec<(String, String)>), i128>::new();
-                let mut current = None;
-                let mut split = vec![];
-                let mut flush =
-                    |current: &Option<(String, i64, i64)>, split: &mut Vec<(String, i64, bool)>| {
-                        let Some((dims, net, removed)) = current else {
-                            return;
-                        };
-                        if net == removed {
-                            return;
-                        }
-                        for dim in ["产品", "项目"] {
-                            let label = |s: &str| {
-                                let values = s
-                                    .split('；')
-                                    .filter_map(|x| x.split_once(':'))
-                                    .filter(|(k, v)| k.contains(dim) && !v.is_empty())
-                                    .collect::<Vec<_>>();
-                                let name = if let [(k, v)] = values.as_slice() {
-                                    Some(if *k == dim {
-                                        format!("{dim}：{v}")
-                                    } else {
-                                        format!("{dim}：{k}:{v}")
-                                    })
-                                } else if values.is_empty() {
-                                    None
-                                } else {
-                                    Some(format!(
-                                        "{dim}：{}",
-                                        values
-                                            .iter()
-                                            .map(|(k, v)| format!("{k}:{v}"))
-                                            .collect::<Vec<_>>()
-                                            .join("；")
-                                    ))
-                                }?;
-                                Some((
-                                    name,
-                                    values
-                                        .into_iter()
-                                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                                        .collect::<Vec<_>>(),
-                                ))
-                            };
-                            if let Some(key) = label(dims) {
-                                *groups.entry(key).or_default() += *net as i128 - *removed as i128;
-                            } else if split.iter().any(|(s, _, _)| label(s).is_some()) {
-                                if *removed != 0
-                                    || split.iter().any(|x| x.2)
-                                    || split.iter().map(|x| x.1 as i128).sum::<i128>()
-                                        != *net as i128
-                                {
-                                    f.warnings.insert(format!(
-                                        "{code} {dim}辅助分配或结转待核，未纳入细分"
-                                    ));
-                                    continue;
-                                }
-                                for (s, n, _) in split.iter() {
-                                    if let Some(key) = label(s) {
-                                        *groups.entry(key).or_default() += *n as i128;
-                                    }
-                                }
-                            }
-                        }
-                    };
-                let mut last = 0;
+                let mut amounts = Map::<String, Option<i128>>::new();
                 while let Some(row) = rows.next()? {
-                    let id = row.get::<_, i64>(0)?;
-                    if last != id {
-                        flush(&current, &mut split);
-                        split.clear();
-                        last = id;
-                        current = Some((row.get(1)?, row.get(2)?, row.get(3)?));
+                    let dims: String = row.get(0)?;
+                    let net: i64 = row.get(1)?;
+                    let removed: i64 = row.get(2)?;
+                    if net == 0 && removed == 0 {
+                        continue;
                     }
-                    if let Some(s) = row.get::<_, Option<String>>(4)? {
-                        split.push((s, row.get(5)?, row.get::<_, String>(6)?.starts_with("冲突")))
+                    let amount = amounts.entry(dims).or_insert(Some(0));
+                    if !row.get::<_, Option<bool>>(3)?.unwrap_or(false) || removed != 0 {
+                        *amount = None;
+                        f.warnings
+                            .insert(format!("{code} 辅助分配或结转待核，未纳入细分"));
+                    } else if let Some(total) = amount {
+                        *total += i128::from(net);
                     }
                 }
-                flush(&current, &mut split);
-                for ((key, filters), n) in groups {
+                let mut groups = Map::<(String, Vec<(String, String)>), (i128, Set<String>)>::new();
+                for (dims, amount) in amounts {
+                    let Some(amount) = amount else { continue };
+                    for dim in ["产品", "项目"] {
+                        let label = |s: &str| {
+                            let mut values = crate::importer::dims::parts(s)
+                                .filter_map(|x| x.split_once(':'))
+                                .filter(|(k, v)| k.contains(dim) && !v.is_empty())
+                                .map(|(k, v)| (k, crate::importer::dims::decode(v).into_owned()))
+                                .collect::<Vec<_>>();
+                            values.sort_unstable();
+                            let name = if let [(k, v)] = values.as_slice() {
+                                Some(if *k == dim {
+                                    format!("{dim}：{v}")
+                                } else {
+                                    format!("{dim}：{k}:{v}")
+                                })
+                            } else if values.is_empty() {
+                                None
+                            } else {
+                                Some(format!(
+                                    "{dim}：{}",
+                                    values
+                                        .iter()
+                                        .map(|(k, v)| format!("{k}:{v}"))
+                                        .collect::<Vec<_>>()
+                                        .join("；")
+                                ))
+                            }?;
+                            Some((
+                                name,
+                                values
+                                    .into_iter()
+                                    .map(|(k, v)| (k.to_owned(), v))
+                                    .collect::<Vec<_>>(),
+                            ))
+                        };
+                        if let Some(key) = label(&dims) {
+                            let group = groups.entry(key).or_default();
+                            group.0 += amount;
+                            group.1.insert(dims.clone());
+                        }
+                    }
+                }
+                for ((name, filters), (n, keys)) in groups {
+                    let key = labels.label(name, &filters);
                     let prefix = key.split_once('：').unwrap().0;
                     *allocations
                         .entry((prefix.to_owned(), item.to_owned()))
@@ -493,7 +515,7 @@ fn frame(
                     );
                     let amount = money((n * sign as i128).try_into()?);
                     let id = g.input(&label, &amount);
-                    g.0[id].sources.push(json!({"code":code,"item":item,"from":from,"to":to,"dimFilters":filters,"aux":filters.iter().map(|(k,v)|format!("{k}:{v}")).collect::<Vec<_>>().join("；"),"amount":amount,"why":"按辅助维度细分，已扣除确认结转"}));
+                    g.0[id].sources.push(json!({"code":code,"item":item,"from":from,"to":to,"businessOnly":true,"dimFilters":filters,"auxKey":keys.first(),"auxKeys":keys,"exactAux":true,"aux":filters.iter().map(|(k,v)|format!("{k}:{v}")).collect::<Vec<_>>().join("；"),"amount":amount,"why":"按辅助维度细分，已扣除确认结转"}));
                     f.business.insert(key);
                     local.entry(label).or_default().push(id)
                 }
@@ -534,7 +556,7 @@ fn frame(
                 continue;
             }
             for key in ["source", "item"] {
-                let row = json!({"item":m[key],"code":m["code"],"name":m["object"],"aux":m["aux"],"from":y*100+1,"to":point.max(y*100+1),"amount":m["amount"],"why":format!("{point} 重分类 {} → {}",strv(&m["source"]),strv(&m["item"]))});
+                let row = json!({"item":m[key],"code":m["code"],"name":m["object"],"aux":m["aux"],"auxKey":m["auxKey"],"auxKeys":m["auxKeys"],"exactAux":m["exactAux"],"dimFilters":m["dimFilters"],"from":y*100+1,"to":point.max(y*100+1),"amount":m["amount"],"why":format!("{point} 重分类 {} → {}",strv(&m["source"]),strv(&m["item"]))});
                 let map = if point == to {
                     &mut source
                 } else {
@@ -910,9 +932,17 @@ fn connect(g: &mut Graph, ids: &mut Map<String, Id>, r: &Value, custom: bool) ->
                     deps.push(get(key));
                     format!("@{i}@")
                 })?;
-                g.0[id].unsafe_num |= deps.iter().any(|&i| g.0[i].unsafe_num);
+                let safe = reports::formula::excel_safe(strv(v), |key| {
+                    let n = &g.0[get(key)];
+                    crate::importer::parse::amount(&n.raw).ok().flatten()
+                });
                 g.0[id].deps = deps;
-                g.0[id].op = op;
+                if safe && !g.0[id].deps.iter().any(|&i| g.0[i].unsafe_num) {
+                    g.0[id].op = op;
+                } else if g.0[id].value.is_some() {
+                    g.0[id].reason = "Excel 精度保护，保留程序值，不联动重算".into();
+                    g.0[id].op.clear();
+                }
             }
         }
     }

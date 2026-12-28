@@ -18,6 +18,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
         "请核对起止月份"
     );
     let mut rows = vec![];
+    let mut by = std::collections::BTreeMap::<String, Vec<Value>>::new();
     let codes = a["code"]
         .as_str()
         .unwrap_or("")
@@ -41,6 +42,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
             to: p,
             page: "月间".into(),
             aux: aux.into(),
+            exact_aux: a["exactAux"] == true,
             level: usize::MAX,
             full: true,
             ..Default::default()
@@ -70,9 +72,30 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
                         .context("月间净发生额超限")?,
                 )
             };
-            rows.push(json!([
-                p, r[0], r[1], r[3], r[4], r[5], r[6], r[7], net, r[8], r[9], r[13]
-            ]))
+            let row = json!([
+                p,
+                r[0],
+                r[1],
+                crate::importer::dims::decode(&r[3]),
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+                net,
+                r[8],
+                r[9],
+                r[13],
+                r[3],
+                t.aux_members
+                    .get(&(r[0].clone(), r[3].clone()))
+                    .map(|keys| keys.iter().map(|(_, k)| k).collect::<Vec<_>>())
+            ]);
+            if same || a["mode"] == "continuous" {
+                let group = by.entry(json!([r[0], r[3]]).to_string()).or_default();
+                group.resize(periods.len(), Value::Null);
+                group[periods.len() - 1] = row.clone();
+            }
+            rows.push(row);
         }
         p += if same {
             100
@@ -83,12 +106,8 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
         };
     }
     if same || a["mode"] == "continuous" {
-        let mut by = std::collections::BTreeMap::<String, Vec<Value>>::new();
-        for r in &rows {
-            let key = json!([r[1], r[3]]).to_string();
-            let i = periods.binary_search(&r[0].as_i64().unwrap()).unwrap();
-            by.entry(key)
-                .or_insert_with(|| vec![Value::Null; periods.len()])[i] = r.clone();
+        for group in by.values_mut() {
+            group.resize(periods.len(), Value::Null);
         }
         return Ok(
             json!({"periods":periods,"rows":rows,"matrix":by.into_values().collect::<Vec<_>>()}),

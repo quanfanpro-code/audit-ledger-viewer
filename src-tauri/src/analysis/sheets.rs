@@ -26,6 +26,17 @@ pub struct Suite {
 pub(super) fn coverage(c: &Connection) -> Result<(Set<i64>, Set<i64>)> {
     let mut months = Set::new();
     let mut flows = Set::new();
+    // 用主账和辅助表的起止期间确定资料范围，不把累计数算作逐月凭证。
+    for r in sets(
+        c,
+        &format!(
+            "SELECT DISTINCT start,p FROM ({})",
+            db::balance::BALANCE_PERIODS
+        ),
+    )? {
+        months.insert(r[0].parse()?);
+        months.insert(r[1].parse()?);
+    }
     // 累计表只证明截至该期有数据，不能替缺失月份补出分月发生额。
     for r in sets(c, "SELECT p,1 FROM flows UNION SELECT p,firstp=p AND (dr IS NOT NULL OR cr IS NOT NULL) FROM entries WHERE k='B' AND cover>=0 UNION SELECT p+1,1 FROM entries WHERE k='B' AND p%100=12 AND cover>=0 AND (cover>p OR included!='[]')")? {
         let p = r[0].parse()?;
@@ -60,6 +71,7 @@ impl Suite {
         let mut g = Graph::default();
         g.blank("不适用", State::不适用, "该制度或比较期间不适用");
         let mut frames = vec![];
+        let mut labels = BusinessLabels::default();
         let ranges = ps.iter().map(|p| (p.from, p.to)).collect::<Vec<_>>();
         let mut prefetched = if ranges.iter().all(|(f, t)| f / 100 == t / 100) {
             db::resources::parallel_read(c, &ranges, |db, part| {
@@ -79,7 +91,16 @@ impl Suite {
             Vec::new().into_iter().flatten()
         };
         for p in &mut ps {
-            let mut f = frame(c, &mut g, p, a, &align, &aliases, prefetched.next())?;
+            let mut f = frame(
+                &mut labels,
+                c,
+                &mut g,
+                p,
+                a,
+                &align,
+                &aliases,
+                prefetched.next(),
+            )?;
             if months
                 .range(p.from..=if p.to % 100 == 12 { p.to + 87 } else { p.to })
                 .next()
@@ -187,6 +208,7 @@ impl Suite {
                         )?;
                         let mut p = Period::new(period, period, &flows, false)?;
                         let f = frame(
+                            &mut labels,
                             c,
                             &mut g,
                             &mut p,

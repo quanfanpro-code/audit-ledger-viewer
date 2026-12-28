@@ -39,12 +39,19 @@ export const auxWidths = {
 }
 
 type Pair = [string, string]
+// 与入库编码一致，先按原始分项拆开，最后再还原专栏值。
+export function dimParts(raw: string) {
+  return raw.split('；')
+}
+export function dimText(raw: string) {
+  return raw.replaceAll('\uE0001', '；').replaceAll('\uE0000', '\uE000')
+}
 export function auxLink(raw: string, existing: Pair[] = []) {
-  const parts = raw.split(' 【辅助信息不一致')[0].split('；')
+  const parts = dimParts(raw.split(' 【辅助信息不一致')[0])
   const pairs = parts.flatMap<Pair>((s) => {
     const pos = s.indexOf(':')
     return pos > 0 && pos < s.length - 1 && !/^(原文)?未拆分:/.test(s)
-      ? [[s.slice(0, pos), s.slice(pos + 1)]]
+      ? [[s.slice(0, pos), dimText(s.slice(pos + 1))]]
       : []
   })
   if (!pairs.length || new Set(pairs.map((p) => p[0])).size !== pairs.length)
@@ -56,11 +63,6 @@ export function auxLink(raw: string, existing: Pair[] = []) {
       new Map([...existing.filter(([key]) => key !== '@party'), ...pairs]),
     ),
   }
-}
-export function normalizeAux(q: Filter) {
-  return q.page.startsWith('辅助') && q.aux && q.exactAux && q.aux.includes(':')
-    ? { ...q, ...auxLink(q.aux, q.dimFilters) }
-    : q
 }
 export async function crossSummary(q: Filter, epoch: number): Promise<Info> {
   const result = await call<{
@@ -123,6 +125,9 @@ export function AuxTools({
     q.code,
     q.exactCode,
     q.aux,
+    q.auxKeys,
+    q.auxPeriodKeys,
+    q.businessOnly,
     q.exactAux,
     others,
     dim,
@@ -169,6 +174,16 @@ export function AuxTools({
     const pairs = new Map(filters)
     if (key) pairs.set(key, value)
     update({ dimFilters: [...pairs], ...(cross ? { crossDim: key } : {}) })
+  }
+  function keyLabel(key: string) {
+    return dimParts(key)
+      .map((part) => {
+        const i = part.indexOf(':')
+        return i < 0
+          ? dimText(part)
+          : label(part.slice(0, i)) + ':' + dimText(part.slice(i + 1))
+      })
+      .join('；')
   }
   return (
     <>
@@ -274,9 +289,21 @@ export function AuxTools({
           {v ? '：' + v : ''} ×
         </button>
       ))}
-      {q.aux && (
+      {!!(q.aux || q.auxPeriodKeys?.length) && (
         <button onClick={() => update({ aux: '', exactAux: false })}>
-          {q.exactAux ? '精确' : '搜索'} {q.aux} ×
+          {q.exactAux ? '精确' : '搜索'}{' '}
+          {q.businessOnly && '已排除确认结转 '}
+          {q.auxPeriodKeys?.length
+            ? q.auxPeriodKeys
+                .map(([p, key]) => {
+                  const period = p < 10000 ? p + '年' : Math.floor(p / 100) + '年第' + (p % 100) + '期'
+                  return period + ' ' + (keyLabel(key) || '未指定')
+                })
+                .join('、')
+            : q.exactAux
+              ? (q.auxKeys?.length ? q.auxKeys : [q.aux]).map(keyLabel).join('、')
+              : q.aux}{' '}
+          ×
         </button>
       )}
       {!!(filters.length || q.aux) && (

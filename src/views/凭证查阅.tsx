@@ -8,7 +8,8 @@ import { ContextMenu, type Actions } from '../components/ContextMenu'
 import { writeTable } from '../ledger'
 import type { RecordRow, Position } from '../Grid'
 import type { Info } from '../Workspace'
-import { decimal4, units4, displayDims } from './科目余额表'
+import { decimal4, units4, displayParts } from './科目余额表'
+import { dimText } from './辅助账'
 
 export type Hit = { v: string; source: string; count: number }
 const scopes = {
@@ -544,7 +545,11 @@ export function VoucherPaper({
               const code = get(r, 'code'),
                 name = get(r, 'name'),
                 id = r.rowId!,
-                dims = displayDims(get(r, 'dims')).split('；').filter(Boolean)
+                dims = displayParts(
+                  r.auxiliary?.includes('\uE000')
+                    ? r.auxiliary
+                    : get(r, 'dims'),
+                ).filter(Boolean)
               const visible =
                 folds.includes(id) !==
                 (expanded || (all === undefined && source === r))
@@ -600,7 +605,7 @@ export function VoucherPaper({
                                 key={i}
                                 onDoubleClick={() => drill(code, name, x)}
                               >
-                                {x.replace(':', '　')}
+                                {dimText(x).replace(':', '　')}
                               </div>
                             ))}
                           </div>

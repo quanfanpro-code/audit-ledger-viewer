@@ -28,6 +28,8 @@ export type RecordRow = string[] & {
     nextSource: CarrySource
   }[]
   auxiliary?: string
+  auxKeys?: string[]
+  auxPeriodKeys?: [number, string][]
   rowId?: string
   rowKind?: string
   markKey?: string

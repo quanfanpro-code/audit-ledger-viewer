@@ -42,6 +42,8 @@ type Issue = {
   memberCount?: number
   prior?: string
   current?: string
+  priorRaw?: string
+  currentRaw?: string
   possibleRecode?: string
   delta?: string
   cover?: number
@@ -510,7 +512,11 @@ export function Checks(p: Props) {
     const code = r[3]
     if (cross) {
       const month = prior ? r.from : r.to
-      const object = aux ? (prior ? r.prior : r.current) : undefined
+      const object = aux
+        ? prior
+          ? (r.priorRaw ?? r.prior)
+          : (r.currentRaw ?? r.current)
+        : undefined
       p.drill({
         code,
         aux: object,

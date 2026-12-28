@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { call } from '../Import'
 import type { Props } from '../Stage'
 import { Money, exportSheet } from '../components/报表归属'
-import { percent } from '../format'
+import { percent, isChildCode } from '../format'
 import { readAll, type Info } from '../Workspace'
 import { writeTable } from '../ledger'
 type Page = { total: string; rows: string[][]; auto: boolean }
@@ -72,7 +72,7 @@ export function Opponent(p: Props) {
       if (live)
         load(
           groups
-            .filter((g) => g.code.startsWith(code))
+            .filter((g) => g.code === code || isChildCode(code, g.code))
             .sort((a, b) => +b.debit + +b.credit - +a.debit - +a.credit),
         )
     }

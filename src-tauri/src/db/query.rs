@@ -1,4 +1,5 @@
 use super::{audit::sets, balance};
+use crate::importer::dims;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,12 @@ pub struct Query {
     pub exact_code: bool,
     #[serde(alias = "exactAux")]
     pub exact_aux: bool,
+    #[serde(alias = "auxKeys")]
+    pub aux_keys: Vec<String>,
+    #[serde(alias = "auxPeriodKeys")]
+    pub aux_period_keys: Vec<(i64, String)>,
+    #[serde(alias = "businessOnly")]
+    pub business_only: bool,
     #[serde(alias = "redOnly")]
     pub red_only: bool,
     #[serde(alias = "amountMode")]
@@ -69,19 +76,30 @@ pub struct Query {
     pub sort: Vec<(usize, bool)>,
 }
 impl Query {
+    pub(crate) fn matches_member(&self, period: i64, ds: &str) -> bool {
+        if self.aux_period_keys.is_empty() {
+            self.matches_aux(ds)
+        } else {
+            self.aux_period_keys
+                .iter()
+                .any(|(p, k)| (*p == period || *p == period / 100) && k == ds)
+        }
+    }
     pub(crate) fn matches_aux(&self, ds: &str) -> bool {
+        if !self.aux_keys.is_empty() {
+            return self.aux_keys.iter().any(|k| k == ds);
+        }
         if self.aux.is_empty() {
             return true;
         }
         if self.exact_aux {
             ds == self.aux
-                || ds
-                    .split('；')
-                    .any(|x| x == self.aux || x.split_once(':').is_some_and(|(_, v)| v == self.aux))
         } else if self.page == "月间" {
-            self.aux.split([',', '，']).any(|s| ds.contains(s))
+            let text = dims::decode(ds);
+            self.aux.split([',', '，']).any(|s| text.contains(s))
         } else {
-            self.aux.split_whitespace().all(|s| ds.contains(s))
+            let text = dims::decode(ds);
+            self.aux.split_whitespace().all(|s| text.contains(s))
         }
     }
     pub(crate) fn matches_dims(&self, ds: &str) -> bool {
@@ -90,7 +108,7 @@ impl Query {
                 part.split_once(':').is_some_and(|(k, v)| {
                     (k == key || key == "@party" && crate::importer::parse::party_kind(k))
                         && !v.is_empty()
-                        && (value.is_empty() || v == value)
+                        && (value.is_empty() || dims::decode(v) == value.as_str())
                 })
             })
         })
@@ -105,12 +123,13 @@ fn amount_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
     }
 }
 pub fn clean_dims_display(s: &str) -> String {
-    s.split('；')
+    dims::parts(s)
         .map(|v| {
             v.strip_prefix("原文未拆分:")
                 .or_else(|| v.strip_prefix("未拆分:"))
                 .unwrap_or(v)
         })
+        .map(dims::decode)
         .collect::<Vec<_>>()
         .join("；")
 }
@@ -169,6 +188,10 @@ pub struct Table {
     pub meta: Value,
     pub row_ids: Vec<String>,
     pub row_meta: HashMap<String, Value>,
+    pub summaries: std::collections::BTreeSet<String>,
+    pub aux_members: HashMap<(String, String), std::collections::BTreeSet<(i64, String)>>,
+    pub(super) aux_transfers: HashMap<(String, String), std::collections::BTreeSet<(i64, String)>>,
+    pub(super) aux_starts: HashMap<(String, String), Vec<(i64, Option<i64>)>>,
     pub incomplete_flows: HashSet<(String, String)>,
     pub cols: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -246,6 +269,9 @@ impl Table {
                 )
             };
             let mut row = json!({"rowKind":kind,"rowId":id,"cells":cells});
+            if kind == "balance" && id.contains('\u{e000}') {
+                row["auxiliary"] = serde_json::from_str::<Value>(&id)?[1].clone();
+            }
             if let Some(extra) = self.row_meta.get(&id) {
                 row.as_object_mut()
                     .unwrap()
@@ -322,6 +348,7 @@ impl Table {
         if self.pairs.is_some() {
             let mut rows=sets(c,&format!("SELECT * FROM export_pairs WHERE rowid>{start} AND rowid<={end} ORDER BY rowid"))?;
             for r in &mut rows {
+                r[7] = dims::decode(&r[7]).into_owned();
                 for x in &mut r[10..13] {
                     *x = money(x.parse()?)
                 }
@@ -357,7 +384,10 @@ impl Table {
                     } else {
                         "辅助账"
                     };
-                    dims.push_str(&format!(" 【辅助信息不一致，{from} {extra}】"))
+                    dims.push_str(&format!(
+                        " 【辅助信息不一致，{from} {}】",
+                        dims::decode(&extra)
+                    ))
                 }
                 let word = t(1)?;
                 let p = n(9)?;
@@ -377,8 +407,8 @@ impl Table {
                     balance::dir(*run),
                     balance::abs(*run),
                     t(26)?,
-                    t(10)?,
-                    t(11)?,
+                    dims::decode(&t(10)?).into_owned(),
+                    dims::decode(&t(11)?).into_owned(),
                     t(12)?,
                     t(13)?,
                     t(14)?,
@@ -399,12 +429,11 @@ impl Table {
                     values.extend_from_slice(org);
                 }
                 for key in &self.dim_keys {
-                    let value = raw
-                        .split('；')
+                    let value = dims::parts(&raw)
                         .filter_map(|x| x.split_once(':'))
                         .find(|(k, _)| k == key)
                         .map_or("", |(_, v)| v);
-                    values.push(value.into());
+                    values.push(dims::decode(value).into_owned());
                 }
                 // 保持旧前端的行尾定位信息，结构化分页将其拆成独立字段。
                 values.extend([
@@ -467,7 +496,10 @@ impl NavPart {
                     prev.push_str(key);
                 }
                 let code = intern(&mut part.codes, r.get_ref(2)?.as_str().unwrap_or(""));
-                let party = intern(&mut part.parties, r.get_ref(3)?.as_str().unwrap_or(""));
+                let party = intern(
+                    &mut part.parties,
+                    &dims::decode(r.get_ref(3)?.as_str().unwrap_or("")),
+                );
                 part.rows.push((r.get(0)?, part.count - 1, code, party));
             }
         }
@@ -555,7 +587,14 @@ impl VoucherNav {
             v.to_owned()
         } else {
             c.query_row(
-                &format!("SELECT {field} FROM entries WHERE id=?"),
+                &format!(
+                    "SELECT {} FROM entries WHERE id=?",
+                    if field == "party" {
+                        dims::sql_text(field)
+                    } else {
+                        field.to_owned()
+                    }
+                ),
                 [source],
                 |r| r.get::<_, String>(0),
             )?
@@ -663,6 +702,53 @@ pub fn audit_page(c: &Connection, a: &Value) -> Result<Value> {
 pub fn query(c: &Connection, q: &Query) -> Result<Table> {
     query_inner(c, q, "")
 }
+// 仅在十二月存在多张有效原表时，按体检口径补足各自未含的调整再比较。
+fn december_conflict(c: &Connection, q: &Query, dec: i64) -> Result<bool> {
+    let mut stmt = c.prepare(&format!("WITH originals AS (
+        SELECT code,closing,cover,included FROM entries WHERE k='B' AND cover>=0 AND p=?1
+        AND closing IS NOT NULL AND {})
+        SELECT * FROM originals WHERE code IN (SELECT code FROM originals GROUP BY code HAVING count(*)>1)
+        ORDER BY code",balance::code_filter(q)))?;
+    let mut rows = stmt.query([dec])?;
+    let mut adjustments = c.prepare_cached(
+        "SELECT p,rawp,dr,cr FROM entries h
+        WHERE code=?1 AND p BETWEEN ?2+1 AND ?2+87 AND (k='J' OR (k='B' AND firstp=p AND cover>=0
+        AND coalesce(dr,cr) IS NOT NULL AND NOT EXISTS(SELECT 1 FROM entries j
+        WHERE j.k='J' AND j.code=h.code AND j.rawp=h.rawp)))",
+    )?;
+    let mut flows = super::audit::Adjustments::new();
+    let mut previous = None;
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        let code: String = row.get(0)?;
+        if last.as_ref() != Some(&code) {
+            flows.clear();
+            previous = None;
+            let mut adj = adjustments.query(params![code, dec])?;
+            while let Some(r) = adj.next()? {
+                let (d, t): (Option<i64>, Option<i64>) = (r.get(2)?, r.get(3)?);
+                let net = flows.entry((r.get(0)?, r.get(1)?)).or_insert(Some(0));
+                *net = net
+                    .zip(d.or(t))
+                    .map(|(n, _)| n + i128::from(d.unwrap_or(0)) - i128::from(t.unwrap_or(0)));
+            }
+            last = Some(code);
+        }
+        let cover = row.get(2)?;
+        let included: Vec<String> = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+        if cover == 0 && included.is_empty() && !flows.is_empty() {
+            return Ok(true);
+        }
+        let value =
+            super::audit::adjusted_closing(row.get(1)?, cover, &included, &flows, &mut vec![])?;
+        if value.is_none() || previous.is_some() && previous != value {
+            return Ok(true);
+        }
+        previous = value;
+    }
+    Ok(false)
+}
+
 fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     let mut rules = vec![];
     if q.from > 0 {
@@ -740,6 +826,16 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                 continue;
             }
             let mut data: Value = serde_json::from_str(&evidence)?;
+            if row[1].starts_with("辅助") {
+                row[2] = dims::decode(&row[2]).into_owned();
+                for k in ["object", "prior", "current"] {
+                    if let Some(s) = data[k].as_str().filter(|s| s.contains('\u{e000}')) {
+                        let text = json!(dims::decode(s));
+                        data[format!("{k}Raw")] = data[k].clone();
+                        data[k] = text;
+                    }
+                }
+            }
             let labels = match row[1].as_str() {
                 "账表发生核对" => ["序时账", "科目余额表"],
                 "科目余额变动" => ["期初加借减贷", "原表期末"],
@@ -858,7 +954,34 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         return Ok(t);
     }
     if q.page == "余额" || q.page == "辅助余额" {
-        return balance::view(c, q);
+        let mut t = balance::view(c, q)?;
+        if q.page == "辅助余额" {
+            // 界面用首个月份键确定双击的分户。汇总行把本户放在首位，保留原始凭证清单。
+            for (id, meta) in &mut t.row_meta {
+                // 跨年旧接口使用年度键。承接行另有公共维度，仍按原组合核实承接。
+                if meta.get("auxiliary").is_some() {
+                    continue;
+                }
+                let Some(keys) = meta["auxPeriodKeys"].as_array_mut() else {
+                    continue;
+                };
+                let Some(p) = keys.first().and_then(|k| k[0].as_i64()) else {
+                    continue;
+                };
+                if p < 10000 {
+                    continue;
+                }
+                let (_, owner): (String, String) = serde_json::from_str(id)?;
+                if !owner.is_empty() && keys[0][1] != owner {
+                    if let Some(i) = keys.iter().position(|k| k[1] == owner) {
+                        keys[..=i].rotate_right(1);
+                    } else {
+                        keys.insert(0, json!([p, owner]));
+                    }
+                }
+            }
+        }
+        return Ok(t);
     }
     let is_aux = q.page == "辅助明细";
     let detail = is_aux || q.page == "明细";
@@ -868,28 +991,13 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         "k='J'".into()
     });
     if !q.code.is_empty() {
-        let prefix = format!("code>{0} AND code<{0}||char(1114111)", quote(&q.code));
-        if q.exact_code
-            || !is_aux
-                && !c.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM flows WHERE {prefix})"),
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )?
-        {
-            rules.push(format!("code={}", quote(&q.code)))
-        } else {
-            rules.push(format!(
-                "code>={0} AND code<{0}||char(1114111)",
-                quote(&q.code)
-            ))
-        }
+        rules.push(balance::code_filter(q));
     }
-    // 原始期间只限定可见行，逐笔余额仍须先滚过同年更早分录。
+    // 主账原始月的滚算起点另取，不能让界面日期截断必需的前月凭证。
     let original_scope = rules
         .iter()
         .enumerate()
-        .filter(|(i, _)| q.raw_period.is_empty() || *i != raw_rule)
+        .filter(|(i, _)| q.raw_period.is_empty() || *i > raw_rule || is_aux && *i < raw_rule)
         .map(|(_, s)| s.as_str())
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -898,32 +1006,54 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     } else {
         "dims".into()
     };
+    if is_aux && q.business_only {
+        rules.push(balance::BUSINESS_ONLY.into());
+    }
     for (key, value) in &q.dim_filters {
         ensure!(
             !key.is_empty()
                 && !matches!(key.as_str(), "未拆分" | "原文未拆分")
                 && !key.contains(['；', ':', '\0'])
-                && !value.contains(['；', '\0']),
+                && !value.contains('\0'),
             "辅助条件无效"
         );
         if key == "@party" {
             continue;
         }
         let end = if value.is_empty() { "" } else { "；" };
+        let value = dims::encode(value);
         rules.push(format!(
             "instr('；'||({dims})||'；',{})>0",
             quote(&format!("；{key}:{value}{end}"))
         ));
     }
-    if q.exact_aux && !q.aux.is_empty() {
-        let key = quote(&q.aux);
-        rules.push(format!("(main={key} OR party={key} OR ({dims})={key} OR instr(({dims})||'；',':'||{key}||'；')>0 OR instr('；'||({dims})||'；','；'||{key}||'；')>0)"))
+    if !q.aux_period_keys.is_empty() {
+        let keys = q
+            .aux_period_keys
+            .iter()
+            .map(|(year, key)| format!("({year},{})", quote(key)))
+            .collect::<Vec<_>>()
+            .join(",");
+        rules.push(format!(
+            "((p/100,({dims})) IN (VALUES {keys}) OR (p,({dims})) IN (VALUES {keys}))"
+        ));
+    } else if !q.aux_keys.is_empty() || q.exact_aux && !q.aux.is_empty() {
+        let keys = if q.aux_keys.is_empty() {
+            std::slice::from_ref(&q.aux)
+        } else {
+            &q.aux_keys
+        };
+        let keys = keys.iter().map(|key| quote(key)).collect::<Vec<_>>();
+        rules.push(format!("({dims}) IN ({})", keys.join(",")));
     } else {
         for s in q.aux.split_whitespace() {
             rules.push(format!(
-            "instr(dims||' '||CASE WHEN k='A' AND extra LIKE '冲突 %' THEN '' ELSE extra END,{})>0",
-            quote(s)
-        ))
+                "instr({},{})>0",
+                dims::sql_text(
+                    "dims||' '||CASE WHEN k='A' AND extra LIKE '冲突 %' THEN '' ELSE extra END"
+                ),
+                quote(s)
+            ))
         }
     }
     let scope = rules.join(" AND ");
@@ -947,10 +1077,12 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     if detail {
         let mut base = q.clone();
         base.search.clear();
+        base.raw_period.clear();
         if is_aux {
-            base.raw_period.clear();
             base.dim_filters.clear();
             base.aux.clear();
+            base.aux_keys.clear();
+            base.aux_period_keys.clear();
         }
         base.level = usize::MAX;
         base.zero = false;
@@ -958,6 +1090,20 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         base.hide_all_zero = false;
         base.sort.clear();
         base.sort_keys.clear();
+        // 原始月只滚本月。缺本月期初才回到同年最近的可靠起点，并核对中间凭证。
+        let target = if !is_aux && !q.raw_period.is_empty() {
+            c.query_row(
+                "SELECT min(p) FROM entries WHERE k='J' AND rawp=? AND p%100 BETWEEN 1 AND 12",
+                [&q.raw_period],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+        } else {
+            None
+        };
+        if let Some(p) = target {
+            base.from = p;
+            base.to = p;
+        }
         let (from, to) = balance::bounds(c, &base)?;
         let has_balance = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE k=? LIMIT 1)",
@@ -971,6 +1117,53 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
             for year in from / 100..=to / 100 {
                 base.from = from.max(year * 100 + 1);
                 base.to = to.min(year * 100 + 12);
+                if !is_aux && has_balance {
+                    let p = base.from;
+                    let start=c.query_row(&format!("SELECT max(firstp) FROM entries WHERE k='B' AND cover>=0 AND opening IS NOT NULL
+                        AND firstp BETWEEN ?1 AND ?2 AND p/100=?2/100 AND {}", balance::code_filter(q)),
+                        params![year*100+1,p],|r|r.get::<_,Option<i64>>(0))?;
+                    if target.is_some() && start.is_none() {
+                        t.note = "缺少可靠期初，逐笔余额留空".into();
+                        continue;
+                    }
+                    let start = start.unwrap_or(year * 100 + 1);
+                    // 同一时点的原表都能证明冲突，即使累计表起点早于滚算起点。
+                    if c.query_row(&format!("WITH originals AS (
+                        SELECT code,firstp,p,opening,closing FROM entries
+                        WHERE k='B' AND cover>=0 AND p BETWEEN ?2/100*100+1 AND ?2/100*100+99 AND {})
+                        SELECT EXISTS(SELECT 1 FROM originals WHERE p BETWEEN ?1-1 AND ?2 AND p%100<>12
+                            GROUP BY code,p HAVING min(closing)<>max(closing))
+                        OR EXISTS(SELECT 1 FROM originals WHERE firstp BETWEEN ?1 AND ?2
+                            GROUP BY code,firstp HAVING min(opening)<>max(opening))",
+                        balance::code_filter(q)), params![start,base.to], |r|r.get::<_,bool>(0))?
+                        || base.to%100==12 && december_conflict(c,q,base.to)? {
+                        t.note = "账表余额冲突待核，逐笔余额留空".into();
+                        continue;
+                    }
+                    if target.is_some() && start<p && !c.query_row(&format!("WITH prior AS (
+                        SELECT p,sum(ifnull(dr,0)) d,sum(ifnull(cr,0)) t FROM entries
+                        WHERE {original_scope} AND p>=?1 AND p<?2 GROUP BY p),
+                        anchor AS (SELECT min(opening) lo,max(opening) hi FROM entries
+                            WHERE k='B' AND code=?3 AND firstp=?1 AND p/100=?2/100 AND cover>=0),
+                        checks AS (SELECT b.id,b.dr,b.cr,b.opening,b.closing,sum(j.d) d,sum(j.t) t,
+                            (SELECT lo FROM anchor)+coalesce((SELECT sum(d-t) FROM prior WHERE p<b.firstp),0) expected
+                            FROM entries b JOIN prior j ON j.p BETWEEN b.firstp AND b.p
+                            WHERE b.k='B' AND b.code=?3 AND b.cover>=0 AND b.firstp>=?1 AND b.p<?2
+                            GROUP BY b.id)
+                        SELECT count(*)=?2-?1 AND (SELECT lo IS hi FROM anchor) AND NOT EXISTS(SELECT 1 FROM checks
+                            WHERE ((dr IS NOT NULL OR cr IS NOT NULL) AND (ifnull(dr,0)<>d OR ifnull(cr,0)<>t))
+                                OR opening<>expected OR closing<>expected+d-t OR closing-opening<>d-t) FROM prior"),
+                        params![start,p,q.code],|r|r.get::<_,bool>(0))? {
+                        t.note="中间月份序时账缺失或账表不符待核，逐笔余额留空".into();
+                        continue;
+                    }
+                    if target.is_some() {
+                        base.from = start;
+                    }
+                } else if target.is_some() {
+                    t.note = "缺少可靠期初，逐笔余额留空".into();
+                    continue;
+                }
                 let balances = balance::build(c, &base, is_aux)?;
                 if balances
                     .rows
@@ -980,33 +1173,81 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                     t.note = balance::SOURCE.into();
                 }
                 if is_aux {
-                    let mut index = balance::AuxIndex::default();
-                    let mut amounts = HashMap::new();
+                    // 沿用余额表已核实的月份和原始组合，避免交接前后同一标签串户。
+                    let mut owners = HashMap::new();
+                    let mut amounts = Vec::new();
                     for row in &balances.rows {
-                        if !q.matches_dims(&row[3])
-                            || !q.matches_aux(&row[3])
+                        let key = (row[0].clone(), row[3].clone());
+                        let Some(members) = balances.aux_members.get(&key) else {
+                            continue;
+                        };
+                        // 成员键只限定凭证范围，覆盖全组也须核对本户或唯一承接关系。
+                        let linked = !q.aux_keys.is_empty() || !q.aux_period_keys.is_empty();
+                        let complete_group =
+                            linked && members.iter().all(|(p, s)| q.matches_member(*p, s));
+                        let own_account = if complete_group && q.aux.is_empty() {
+                            // 仅传月份键的旧联查可取项目自己的原表，不能把客户原表下放给项目。
+                            members.iter().all(|(_, raw)| {
+                                dims::parts(raw).all(|v| dims::parts(&row[3]).any(|s| s == v))
+                            })
+                        } else if q.exact_aux && !q.aux.is_empty() {
+                            q.aux == row[3] && (complete_group || q.matches_member(year, &row[3]))
+                        } else {
+                            q.matches_member(year, &row[3])
+                        };
+                        let exact_transfer = q.exact_aux
+                            && !q.aux.is_empty()
+                            && (!linked || complete_group)
+                            && q.matches_dims(&q.aux)
+                            && balances.aux_transfers.get(&key).is_some_and(|verified| {
+                                verified.iter().any(|(_, s)| s == &q.aux)
+                                    && members.iter().all(|m| m.1 != q.aux || verified.contains(m))
+                            });
+                        if !(own_account && q.matches_dims(&row[3]) || exact_transfer)
                             || (row[13].contains(balance::SOURCE)
                                 && (q.aux.is_empty() || !q.dim_filters.is_empty() || has_balance))
                         {
                             continue;
                         }
-                        let Some(value) = crate::reports::signed(row, 4)? else {
-                            continue;
-                        };
-                        index.insert(year, &row[0], &row[3]);
-                        amounts.insert((row[0].clone(), row[3].clone()), value);
+                        let mut starts = balances
+                            .aux_starts
+                            .get(&key)
+                            .into_iter()
+                            .flatten()
+                            .peekable();
+                        let mut value = crate::reports::signed(row, 4)?;
+                        let mut segment = None;
+                        for (p, raw) in members {
+                            while let Some(&&(start, opening)) = starts.peek() {
+                                if start > *p {
+                                    break;
+                                }
+                                starts.next();
+                                value = opening;
+                                segment = None;
+                            }
+                            let Some(opening) = value else { continue };
+                            let index = *segment.get_or_insert_with(|| {
+                                amounts.push(opening);
+                                amounts.len() - 1
+                            });
+                            owners
+                                .entry((row[0].as_str(), *p, raw.as_str()))
+                                .and_modify(|owner| *owner = None)
+                                .or_insert(Some(index));
+                        }
                     }
                     let mut chosen = HashSet::new();
-                    let mut st=c.prepare(&format!("SELECT id,dr,cr,code,{dims},({scope}) FROM entries WHERE {original_scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"))?;
+                    let mut st=c.prepare(&format!("SELECT id,dr,cr,code,{dims},({scope}),p FROM entries WHERE {original_scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"))?;
                     let mut rows = st.query([year * 100 + 1, year * 100 + 99])?;
                     while let Some(r) = rows.next()? {
-                        let code: String = r.get(3)?;
-                        let raw: String = r.get(4)?;
-                        let Some(ds) = index.resolve(year, &code, &raw) else {
+                        let code = r.get_ref(3)?.as_str()?;
+                        let raw = r.get_ref(4)?.as_str()?;
+                        let p: i64 = r.get(6)?;
+                        let Some(&Some(key)) = owners.get(&(code, p, raw)) else {
                             continue;
                         };
-                        let key = (code, ds.to_owned());
-                        let v = amounts.get_mut(&key).unwrap();
+                        let v = &mut amounts[key];
                         if (base.from == from || !q.raw_period.is_empty())
                             && r.get::<_, Option<bool>>(5)?.unwrap_or(false)
                             && chosen.insert(key)
@@ -1024,19 +1265,15 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                     continue;
                 }
                 let mut begin = (!balances.rows.is_empty()).then_some(0i64);
-                for (i, row) in balances.rows.iter().enumerate() {
-                    if q.exact_code && !q.code.is_empty() && row[0] != q.code
-                        || balances
-                            .rows
-                            .get(i + 1)
-                            .is_some_and(|b| b[0].starts_with(&row[0]))
-                    {
+                let parents = balance::parents(balances.rows.iter().map(|r| r[0].as_str()));
+                for row in &balances.rows {
+                    if !q.exact_code && parents.contains(row[0].as_str()) {
                         continue;
                     }
                     let val = crate::reports::signed(row, 4)?;
                     begin = begin.and_then(|b| b.checked_add(val?));
                 }
-                if base.from == from {
+                if base.from == from && q.raw_period.is_empty() {
                     t.opening = begin;
                 }
                 let Some(mut v) = begin else {
@@ -1044,17 +1281,24 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                     continue;
                 };
                 let mut st = c.prepare(&format!(
-                    "SELECT id,dr,cr FROM entries WHERE {scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"
+                    "SELECT id,dr,cr,rawp FROM entries WHERE {original_scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"
                 ))?;
-                let mut rows = st.query([year * 100 + 1, year * 100 + 99])?;
+                let mut rows = st.query([base.from, target.unwrap_or(year * 100 + 99)])?;
                 while let Some(r) = rows.next()? {
+                    let visible =
+                        q.raw_period.is_empty() || r.get_ref(3)?.as_str()? == q.raw_period;
+                    if visible && !q.raw_period.is_empty() {
+                        t.opening.get_or_insert(v);
+                    }
                     let dr = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
                     let cr = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
                     v = v
                         .checked_add(dr)
                         .and_then(|x| x.checked_sub(cr))
                         .ok_or_else(|| anyhow::anyhow!("余额超限"))?;
-                    running.insert(r.get::<_, i64>(0)?, v);
+                    if visible {
+                        running.insert(r.get::<_, i64>(0)?, v);
+                    }
                 }
             }
         } else {
@@ -1172,7 +1416,11 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
             let prefix = quote(&format!("；{key}:"));
             let tail =
                 format!("substr('；'||dims||'；',instr('；'||dims,{prefix})+length({prefix}))");
-            order.push(format!("CASE WHEN instr('；'||dims,{prefix})>0 THEN substr({tail},1,instr({tail},'；')-1) END {}",if *d{"DESC"}else{"ASC"}));
+            let value = dims::sql_text(&format!("substr({tail},1,instr({tail},'；')-1)"));
+            order.push(format!(
+                "CASE WHEN instr('；'||dims,{prefix})>0 THEN {value} END {}",
+                if *d { "DESC" } else { "ASC" }
+            ));
         } else {
             let direction = if *d { "DESC" } else { "ASC" };
             let expr = match k.as_str() {
@@ -1400,4 +1648,178 @@ pub fn voucher_catalog(c: &Connection, a: &Value) -> Result<Value> {
     )?;
     let numbers=sets(c,&format!("SELECT no,v FROM entries WHERE {cond} GROUP BY v ORDER BY no,v LIMIT {limit} OFFSET {offset}"))?.into_iter().map(|r|json!({"no":r[0],"v":r[1]})).collect::<Vec<_>>();
     Ok(json!({"count":count,"numbers":numbers}))
+}
+
+#[cfg(test)]
+mod 十二轮04联查 {
+    use super::*;
+
+    const 客户: &str = "客户:甲";
+    const 项目一: &str = "客户:甲；项目:A";
+    const 项目二: &str = "客户:甲；项目:B";
+
+    fn 客户月表() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::resources::tune(&c, 1).unwrap();
+        crate::db::migrate(&mut c, false).unwrap();
+        for (p, project, opening, dr) in [(202501, 项目一, 500, 60), (202502, 项目二, 560, 40)]
+        {
+            for (k, ds) in [("H", 客户), ("J", project)] {
+                c.execute("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price,day,v,word,no,main,party,memo,fx,ref)
+                    VALUES(?1,?2,?2,?2,?2,'1122','应收账款',?3,CASE WHEN ?1='H' THEN ?4 END,?5,0,
+                    CASE WHEN ?1='H' THEN ?4+?5 END,1,1,'','','','2025-'||substr(?2,5,2)||'-01',?2,'记','1','','','','','')",
+                    params![k,p,ds,opening*10000,dr*10000]).unwrap();
+            }
+        }
+        c
+    }
+
+    fn 双击(c: &Connection, q: Value, ds: &str, amounts: [&str; 5]) -> Table {
+        let q: Query = serde_json::from_value(q).unwrap();
+        let t = query(c, &q).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.rows[0][3], ds);
+        assert_eq!(&t.rows[0][5..10], amounts);
+        let meta = &t.row_meta[&t.row_ids[0]];
+        // 界面用月份键的首个原始组合填写 aux，跳转时不沿用余额页的维度筛选。
+        let mut detail: Query = serde_json::from_value(json!({
+            "page":"辅助明细","from":q.from,"to":q.to,"code":t.rows[0][0],"exactCode":true,
+            "aux":meta["auxPeriodKeys"][0][1],"exactAux":true,
+            "auxKeys":meta["auxKeys"],"auxPeriodKeys":meta["auxPeriodKeys"]
+        }))
+        .unwrap();
+        let t = query(c, &detail).unwrap();
+        // 界面会从月份键重新提取组合，客户整行也要得到相同的凭证及余额。
+        if !detail.aux_keys.contains(&detail.aux) {
+            detail.aux_keys.insert(0, detail.aux.clone());
+            let ui = query(c, &detail).unwrap();
+            assert_eq!((ui.opening, &ui.ids), (t.opening, &t.ids));
+        }
+        t
+    }
+
+    #[test]
+    fn 双击二月唯一发生的项目不分配客户余额() {
+        let c = 客户月表();
+        let t = 双击(
+            &c,
+            json!({"page":"辅助余额","from":202502,"to":202502,"dimFilters":[["项目","B"]]}),
+            项目二,
+            ["", "40.00", "0.00", "", ""],
+        );
+        assert_eq!((t.len(), t.dr, t.cr), (1, 400000, 0));
+        assert_eq!((t.opening, t.ids[0].1), (None, None));
+    }
+
+    #[test]
+    fn 双击二月客户整行保留客户余额() {
+        let c = 客户月表();
+        let t = 双击(
+            &c,
+            json!({"page":"辅助余额","from":202502,"to":202502}),
+            客户,
+            ["560.00", "40.00", "0.00", "借", "600.00"],
+        );
+        assert_eq!((t.len(), t.dr, t.cr), (1, 400000, 0));
+        assert_eq!((t.opening, t.ids[0].1), (Some(5600000), Some(6000000)));
+    }
+
+    #[test]
+    fn 单项目累计承接后双击及精确联查保留各笔余额() {
+        let c = 客户月表();
+        c.execute_batch(
+            "UPDATE entries SET dims='客户:甲',dr=0,cr=1000000 WHERE p=202501;
+             UPDATE entries SET opening=0,closing=-1000000 WHERE k='H' AND p=202501;
+             UPDATE entries SET dims='客户:甲；项目:A',dr=0,cr=2000000 WHERE p=202502;
+             UPDATE entries SET firstp=202501,opening=0,cr=3000000,closing=-3000000
+             WHERE k='H' AND p=202502",
+        )
+        .unwrap();
+        let t = 双击(
+            &c,
+            json!({"page":"辅助余额","from":202501,"to":202502}),
+            项目一,
+            ["0.00", "0.00", "300.00", "贷", "300.00"],
+        );
+        assert_eq!(t.opening, Some(0));
+        assert_eq!(t.ids, [(2, Some(-1000000)), (4, Some(-3000000))]);
+        for (ds, id, open, close) in [(客户, 2, 0, -1000000), (项目一, 4, -1000000, -3000000)]
+        {
+            let q = serde_json::from_value(json!({"page":"辅助明细","from":202501,"to":202502,
+                "code":"1122","exactCode":true,"aux":ds,"exactAux":true}))
+            .unwrap();
+            let t = query(&c, &q).unwrap();
+            assert_eq!((t.opening, t.ids), (Some(open), vec![(id, Some(close))]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod 十轮交接 {
+    use super::*;
+
+    fn 换项目() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::resources::tune(&c, 1).unwrap();
+        crate::db::migrate(&mut c, false).unwrap();
+        crate::db::put(&c, balance::OPTION, "1").unwrap();
+        for (p, ds, opening, cr) in [
+            (202501, "客户:甲；项目:A", 0, 100),
+            (202502, "客户:甲", -100, 200),
+            (202503, "客户:甲；项目:B", -300, 20),
+            (202504, "客户:甲", -320, 10),
+            (202505, "客户:甲；项目:B", 0, 20),
+        ] {
+            for k in ["J", "H"] {
+                if k == "H" && p == 202505 {
+                    continue;
+                }
+                c.execute("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price,day,v,word,no,main,party,memo,fx,ref)
+                    VALUES(?1,?2,?2,?2,?2,'1122','应收账款',?3,?4,0,?5,?4-?5,1,1,'','','','2025-'||substr(?2,5,2)||'-01',?2,'记','1','','','','','')",
+                    params![k,p,ds,opening*10000,cr*10000]).unwrap();
+            }
+        }
+        c.execute_batch("INSERT INTO flows SELECT * FROM monthly")
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn 十轮05_四月仅承接仍有效的项目() {
+        let c = 换项目();
+        for from in [202501, 202504] {
+            let q = Query {
+                from,
+                to: 202504,
+                ..Default::default()
+            };
+            let t = balance::build(&c, &q, true).unwrap();
+            assert_eq!(
+                t.rows
+                    .iter()
+                    .map(|r| crate::reports::signed(r, 8).unwrap().unwrap())
+                    .sum::<i64>(),
+                -3300000
+            );
+        }
+    }
+
+    #[test]
+    fn 十轮05_五月项目重新发生时逐笔与余额同从零算() {
+        let c = 换项目();
+        let mut q: Query = serde_json::from_value(json!({"page":"辅助明细","from":202501,
+            "to":202505,"code":"1122","exactCode":true}))
+        .unwrap();
+        let t = query(&c, &q).unwrap();
+        assert_eq!(
+            t.ids.iter().map(|v| v.1).collect::<Vec<_>>(),
+            [-100, -300, -320, -330, -20].map(|n| Some(n * 10000))
+        );
+        q.from = 202505;
+        assert_eq!(query(&c, &q).unwrap().ids[0].1, Some(-200000));
+        q.page = "辅助余额".into();
+        let t = query(&c, &q).unwrap();
+        let row = t.rows.iter().find(|r| r[3] == "客户:甲；项目:B").unwrap();
+        assert_eq!(crate::reports::signed(row, 8).unwrap(), Some(-200000));
+    }
 }

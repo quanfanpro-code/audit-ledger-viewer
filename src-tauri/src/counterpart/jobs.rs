@@ -308,6 +308,11 @@ fn pair_sql(a: &Value) -> (String, String, String) {
         ("aux", "e.dims||e.extra"),
     ] {
         if let Some(q) = a[k].as_str().filter(|s| !s.is_empty()) {
+            let expr = if k == "aux" {
+                crate::importer::dims::sql_text(expr)
+            } else {
+                expr.into()
+            };
             sql.push_str(&format!(" AND instr({expr},{})>0", quote(q)))
         }
     }
@@ -344,6 +349,7 @@ pub fn list(c: &Connection, a: &Value) -> Result<Value> {
     let offset = a["offset"].as_u64().unwrap_or(0);
     let mut rows=sets(c,&format!("SELECT e.rawp,e.word||'-'||e.no,e.id,e.line,e.code,e.name,e.memo,e.dims,CASE WHEN i=j THEN '' ELSE f.name END,CASE WHEN i=j THEN NULL ELSE f.id END,{dr},{cr},amt,why,e.v,f.line,CASE WHEN i=j THEN '' ELSE f.code END {sql} ORDER BY e.id,f.id LIMIT 500 OFFSET {offset}"))?;
     for row in &mut rows {
+        row[7] = crate::importer::dims::decode(&row[7]).into_owned();
         for k in 10..13 {
             row[k] = money(row[k].parse()?)
         }

@@ -18,19 +18,15 @@ type Column = Report & {
   inactiveItems: string[]
 }
 type Data = { columns: Column[]; balance: string[][]; income: string[][] }
-function periodsOf(periods: string[]) {
-  const months = periods
-    .map((s) => s.replace(/[^0-9]/g, ''))
-    .map((s) => +s.slice(0, 4) * 100 + Math.min(12, +s.slice(4) || 12))
-    .filter((p) => p >= 190001)
-  return [...new Set(months.map((m) => Math.floor(m / 100)))]
-    .sort()
-    .map((year) => {
-      const a = months
-        .filter((m) => Math.floor(m / 100) === year)
-        .map((m) => m % 100)
-      return { year, fromMonth: Math.min(...a), toMonth: Math.max(...a) }
-    })
+function periodsOf(ranges: Props['yearRanges']) {
+  // 摘要已包含累计起点，调整期随十二月一并取数。
+  return Object.entries(ranges)
+    .map(([year, { from, to }]) => ({
+      year: Number(year),
+      fromMonth: from % 100,
+      toMonth: to % 100,
+    }))
+    .sort((a, b) => a.year - b.year)
 }
 function NoPeriods() {
   return (
@@ -48,7 +44,7 @@ export function withPeriods(
   View: ComponentType<Props & { years: Years; latest: Years[number] }>,
 ) {
   return function PeriodView(p: Props) {
-    const years = periodsOf(p.periods)
+    const years = periodsOf(p.yearRanges)
     const latest = years.at(-1)
     if (!latest) return <NoPeriods />
     return (
@@ -662,8 +658,9 @@ export const Statements = withPeriods((p) => {
                         close()
                         p.drill({
                           code: r[1],
-                          from: c.coverage.from,
-                          to: c.coverage.to,
+                          exactCode: true,
+                          from: +r[11] || c.coverage.from,
+                          to: +r[11] || c.coverage.to,
                         })
                       }}
                     >
@@ -674,8 +671,8 @@ export const Statements = withPeriods((p) => {
                       onClick={() => {
                         close()
                         p.openPage('损益结转核对', {
-                          from: c.coverage.from,
-                          to: c.coverage.to,
+                          from: +r[11] || c.coverage.from,
+                          to: +r[11] || c.coverage.to,
                           code: r[1],
                         })
                       }}

@@ -1,3 +1,5 @@
+#[path = "辅助维度.rs"]
+pub(crate) mod dims;
 pub mod mapping;
 mod matching;
 pub mod parse;
@@ -52,6 +54,19 @@ pub struct Dimension {
 }
 
 pub fn dimensions(c: &Connection, table: &str) -> Result<BTreeMap<String, Dimension>> {
+    refresh_dimensions(c, table, "")
+}
+
+pub(crate) fn refresh_migrated_dims(c: &Connection) -> Result<()> {
+    refresh_dimensions(c,"entries"," AND id IN (SELECT o.id FROM original o JOIN clean x USING(id) WHERE x.dims IS NOT o.dims)")?;
+    Ok(())
+}
+
+fn refresh_dimensions(
+    c: &Connection,
+    table: &str,
+    scope: &str,
+) -> Result<BTreeMap<String, Dimension>> {
     let mut review = BTreeMap::new();
     let mut kinds: HashMap<_, HashSet<String>> = HashMap::new();
     let mut stmt = c.prepare(&format!(
@@ -61,10 +76,10 @@ pub fn dimensions(c: &Connection, table: &str) -> Result<BTreeMap<String, Dimens
     while let Some(r) = data.next()? {
         let key = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
         let dim: String = r.get(2)?;
-        kinds.entry(key).or_default().extend(
-            dim.split('；')
-                .filter_map(|x| x.split_once(':').map(|v| v.0.to_owned())),
-        );
+        kinds
+            .entry(key)
+            .or_default()
+            .extend(dims::parts(&dim).filter_map(|x| x.split_once(':').map(|v| v.0.to_owned())));
     }
     if kinds.is_empty() {
         return Ok(review);
@@ -78,7 +93,7 @@ pub fn dimensions(c: &Connection, table: &str) -> Result<BTreeMap<String, Dimens
     .collect::<HashMap<_, _>>();
     let id = if table == "stage" { "rowid" } else { "id" };
     let mut stmt = c.prepare(&format!(
-        "SELECT {id},rawp,code,name,dims FROM {table} WHERE dims!=''"
+        "SELECT {id},rawp,code,name,dims FROM {table} WHERE dims!=''{scope}"
     ))?;
     let mut update = c.prepare(&format!("UPDATE {table} SET main=?,party=? WHERE {id}=?"))?;
     let mut rows = stmt.query([])?;
@@ -106,7 +121,11 @@ pub fn dimensions(c: &Connection, table: &str) -> Result<BTreeMap<String, Dimens
             }
             item.attention |= a == "待核" || item.auto == "待核" || !rule.is_empty();
         }
-        update.execute(params![a, b, r.get::<_, i64>(0)?])?;
+        update.execute(params![
+            dims::encode(&a),
+            dims::encode(&b),
+            r.get::<_, i64>(0)?
+        ])?;
     }
     for ((_, code), types) in kinds {
         if let Some(item) = review.get_mut(&code) {
@@ -136,18 +155,27 @@ pub fn clear(c: &Connection) -> Result<()> {
     Ok(())
 }
 // 行数按原表保留，合计只取末级科目，独立辅助表排除已由明细核平的合计行。
-fn preview_amounts(table: &str) -> String {
-    let subtotal = db::balance::aux_subtotal(table);
-    let eligible = format!(
-        "NOT {subtotal} AND NOT (h.k='B' AND EXISTS(
-        SELECT 1 FROM {table} d WHERE d.k='B' AND d.p=h.p AND d.rawp=h.rawp AND d.firstp=h.firstp
-        AND d.code>h.code AND d.code<h.code||char(1114111)))"
-    );
-    ["dr", "cr", "closing"]
+fn preview_amounts(c: &Connection, table: &str) -> Result<String> {
+    let mut excluded = db::balance::aux_subtotals(
+        c,
+        table,
+        "(rawp,firstp) IN (SELECT rawp,firstp FROM scope WHERE k='H')",
+    )?;
+    for period in sets(c, "SELECT DISTINCT p,rawp FROM scope WHERE k='B'")? {
+        excluded.extend(audit::excluded_balances(
+            c,
+            table,
+            period[0].parse()?,
+            &period[1],
+        )?);
+    }
+    let excluded = json!(excluded);
+    let eligible = format!("h.rowid NOT IN (SELECT value FROM json_each('{excluded}'))");
+    Ok(["dr", "cr", "closing"]
         .map(|col| {
             format!("printf('%.4f',coalesce(sum(h.{col}) FILTER (WHERE {eligible}),0)/10000.0)")
         })
-        .join(",")
+        .join(","))
 }
 
 impl Batch {
@@ -321,7 +349,7 @@ impl Batch {
             !periods.is_empty(),
             "未识别到有效账表，请选择工作表并指定表头"
         );
-        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{},s.firstp FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp AND s.firstp=h.firstp GROUP BY s.k,s.rawp,s.firstp",preview_amounts("entries")))?;
+        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{},s.firstp FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp AND s.firstp=h.firstp GROUP BY s.k,s.rawp,s.firstp",preview_amounts(&tx,"entries")?))?;
         let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.rawp,e.rawp FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp AND e.p>e.firstp WHERE s.firstp<s.p AND s.p%100<=12 AND s.k IN ('B','H')")?;
         let changes = if overlap.is_empty() {
             vec![]
@@ -338,7 +366,7 @@ impl Batch {
             &tx,
             &format!(
                 "SELECT k,rawp,count(*),{},-src,firstp,cover,included FROM stage h GROUP BY k,rawp,firstp,src ORDER BY p,firstp",
-                preview_amounts("stage")
+                preview_amounts(&tx,"stage")?
             ),
         )?;
         // 预览与提交读取同一份原始文本，红冲尾数和年初表头不能在试算时丢失。

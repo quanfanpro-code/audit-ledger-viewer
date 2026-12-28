@@ -7,6 +7,14 @@ pub mod resources;
 use anyhow::{ensure, Result as Checked};
 use rusqlite::OptionalExtension;
 
+const CLOSING_REFRESH: &str = "按序时账补齐零余额明细结转";
+const DIM_RECHECK: &str = "核对原文辅助标记";
+const DIM_REFRESH: &str = "辅助维度转义迁移";
+const CHILD_REFRESH: &str = "三位及四位科目下级结转复核";
+const AUDIT_REFRESH: &str = "按统一层级复核体检";
+const QTY_REFRESH: &str = "保留分录缺失数量";
+const EQUITY_REFRESH: &str = "按权益根科目核对结转";
+
 pub fn setting(c: &Connection, key: &str) -> Checked<String> {
     Ok(
         c.query_row("SELECT value FROM config WHERE key=?", [key], |r| r.get(0))
@@ -69,8 +77,71 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     }
     if !existing || upgrade {
         migrate(&mut db, upgrade).map_err(|e| format!("账套初始化失败，请检查文件及版本。{e}"))?;
+    } else {
+        refresh_book(&mut db).map_err(|e| format!("账套辅助维度、结转或体检核对失败。{e}"))?;
     }
     Ok(db)
+}
+
+fn refresh_book(db: &mut Connection) -> Checked<()> {
+    let audit_pending = |c: &Connection| -> Checked<bool> {
+        Ok(setting(c, AUDIT_REFRESH)? != "1"
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H','J'))",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?)
+    };
+    let pending = |c: &Connection| -> Checked<bool> {
+        Ok((setting(c, CLOSING_REFRESH)? != "1"
+            || setting(c, EQUITY_REFRESH)? != "1"
+            || setting(c, CHILD_REFRESH)? != "1")
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE k='J')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?)
+    };
+    if setting(db, DIM_REFRESH)? == "1"
+        && setting(db, DIM_RECHECK)? == "1"
+        && setting(db, QTY_REFRESH)? == "1"
+        && !pending(db)?
+        && !audit_pending(db)?
+    {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let first_audit = audit_pending(&tx)?;
+    let prior = if first_audit {
+        audit::Reviews::before_level_refresh(&tx)?
+    } else {
+        None
+    };
+    if setting(&tx, QTY_REFRESH)? != "1" {
+        tx.execute_batch(include_str!("月度汇总.sql"))?;
+        put(&tx, QTY_REFRESH, "1")?;
+    }
+    let legacy = setting(&tx, DIM_REFRESH)? != "1";
+    if legacy || setting(&tx, DIM_RECHECK)? != "1" {
+        migrate_dims(&tx, legacy)?;
+        put(&tx, DIM_RECHECK, "1")?;
+        put(&tx, DIM_REFRESH, "1")?;
+    }
+    if pending(&tx)? {
+        crate::closing::scan(&tx, "1=1")?;
+        for key in [CLOSING_REFRESH, EQUITY_REFRESH, CHILD_REFRESH] {
+            put(&tx, key, "1")?;
+        }
+    }
+    if first_audit {
+        audit::refresh_where(&tx, "k IN ('B','H','J')")?;
+        if let Some(prior) = prior {
+            prior.restore_adjustments(&tx)?;
+        }
+        put(&tx, AUDIT_REFRESH, "1")?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn backup(db: &Connection, path: &Path) -> Checked<()> {
@@ -145,40 +216,38 @@ fn migrate(db: &mut Connection, upgrade: bool) -> Checked<()> {
             tx.execute_batch(&format!("ALTER TABLE issues ADD COLUMN {col} {ty}"))?;
         }
     }
+    tx.execute_batch(include_str!("月度汇总.sql"))?;
+    put(&tx, QTY_REFRESH, "1")?;
     if upgrade {
         upgrade_data(&tx)?;
     }
+    put(&tx, CLOSING_REFRESH, "1")?;
+    put(&tx, EQUITY_REFRESH, "1")?;
+    put(&tx, CHILD_REFRESH, "1")?;
+    put(&tx, AUDIT_REFRESH, "1")?;
+    put(&tx, DIM_REFRESH, "1")?;
+    put(&tx, DIM_RECHECK, "1")?;
     tx.execute_batch("UPDATE schema_version SET version=7 WHERE id=1")?;
     tx.commit()?;
     Ok(())
 }
 
-fn upgrade_data(c: &Connection) -> Checked<()> {
+// 新旧账共用原表重读和唯一性检查。v7 只允许转义差异，禁止借机改写其他历史映射。
+fn replay_dims(c: &Connection, v7: bool) -> Checked<()> {
     use crate::importer;
     use audit::sets;
-    // 留存逐行快照，包含空值、覆盖标志、金额与所有来源键。只比较允许改变的五列之外的内容。
-    c.execute_batch("CREATE TEMP TABLE original AS SELECT * FROM entries;
-    CREATE UNIQUE INDEX temp.old_id ON original(id);
-    CREATE INDEX temp.old_source ON original(src,line);
-    CREATE TEMP TABLE stage AS SELECT * FROM entries WHERE 0;
+    c.execute_batch("CREATE TEMP TABLE stage AS SELECT * FROM entries WHERE 0;
     CREATE TEMP TABLE excluded(v TEXT PRIMARY KEY,reason TEXT,src INTEGER,line INTEGER,p INTEGER,rawp TEXT);
     CREATE INDEX temp.probe ON stage(line,firstp);
-    CREATE TEMP TABLE clean(id INTEGER PRIMARY KEY,dims TEXT);
-    CREATE TEMP TABLE old_marks AS SELECT * FROM marks;
-    CREATE TEMP TABLE old_pending AS SELECT rowid,* FROM pending;
-    CREATE TEMP TABLE old_closing AS SELECT * FROM closing WHERE manual=1;
-    CREATE TEMP TABLE old_pairs AS SELECT rowid,* FROM allocation WHERE manual=1;
-    DELETE FROM issues WHERE item!='状态排除';
-    UPDATE issues SET status='说明',raw_period=rawp,group_key=json_array(item,rawp,v) WHERE item='状态排除';")?;
-    for r in sets(c, "SELECT kind,key,summary FROM marks")? {
-        if audit::signature(c, &r[0], &r[1])?.as_ref() != Some(&r[2]) {
-            c.execute("INSERT INTO issues(p,rawp,item,status,result,group_key,evidence) VALUES(0,'','勾选升级','待核实','历史签名与来源不一致，保留原记录',json_array('勾选升级',?,?),json_object('key',?))",[&r[0],&r[1],&r[1]])?;
-            c.execute(
-                "UPDATE old_marks SET summary=NULL WHERE kind=? AND key=?",
-                [&r[0], &r[1]],
-            )?;
-        }
-    }
+    CREATE TEMP TABLE clean(id INTEGER PRIMARY KEY,dims TEXT);")?;
+    let condition = if v7 {
+        format!(
+            "AND (e.dims=s.dims OR e.dims={})",
+            importer::dims::sql_text("s.dims")
+        )
+    } else {
+        String::new()
+    };
     for r in sets(c, "SELECT DISTINCT src FROM original WHERE src IS NOT NULL")? {
         let src = r[0].parse::<i64>()?;
         c.execute_batch("DELETE FROM stage;DELETE FROM excluded;")?;
@@ -199,12 +268,12 @@ fn upgrade_data(c: &Connection) -> Checked<()> {
         {
             continue;
         }
-        c.execute("INSERT INTO clean SELECT e.id,min(s.dims) FROM original e JOIN stage s ON s.line=e.line AND s.firstp=e.firstp
+        c.execute(&format!("INSERT INTO clean SELECT e.id,min(s.dims) FROM original e JOIN stage s ON s.line=e.line AND s.firstp=e.firstp
             AND s.rawp=e.rawp AND s.k=e.k AND s.code=e.code AND s.name IS e.name AND s.day IS e.day AND s.v IS e.v
             AND s.memo IS e.memo AND s.dr IS e.dr AND s.cr IS e.cr AND s.opening IS e.opening AND s.closing IS e.closing
-            AND s.ref IS e.ref WHERE e.src=? AND s.dims NOT LIKE '%未拆分:%' AND s.dims NOT LIKE '%原文%'
+            AND s.ref IS e.ref WHERE e.src=? {condition} AND NOT unparsed_dims(s.dims)
             AND NOT EXISTS(SELECT 1 FROM original x WHERE x.src=e.src AND x.line=e.line AND x.firstp=e.firstp AND x.id!=e.id)
-            GROUP BY e.id HAVING count(*)=1",[src])?;
+            GROUP BY e.id HAVING count(*)=1"),[src])?;
     }
     // 回退一组后可能与另一组原键冲突，直到没有新的碰撞。
     loop {
@@ -213,6 +282,105 @@ fn upgrade_data(c: &Connection) -> Checked<()> {
          WHERE k='H' GROUP BY rawp,firstp,code,d HAVING count(*)>1) bad USING(rawp,firstp,code)
          WHERE e.k='H' AND x.dims=bad.d)",[])?==0 {break}
     }
+    Ok(())
+}
+
+fn migrate_dims(c: &Connection, legacy: bool) -> Checked<()> {
+    use audit::sets;
+    // 配置和调整对象使用展示原文，不经过分项解码。只迁移原始键和单值缓存。
+    let candidates = if legacy {
+        "instr(dims,char(57344)) OR instr(extra,char(57344)) OR instr(main,char(57344)) OR instr(party,char(57344)) OR instr(dims,'；') OR instr(dims,'原文')"
+    } else {
+        "instr(dims,'原文') OR instr(dims,'未拆分:')"
+    };
+    if !c.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM entries WHERE {candidates})"),
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let reviews = audit::Reviews::before_migration(c)?;
+    let mut marks = vec![];
+    for m in sets(c, "SELECT kind,key,summary FROM marks")? {
+        if audit::signature(c, &m[0], &m[1])?.as_ref() == Some(&m[2]) {
+            marks.push((m[0].clone(), m[1].clone(), m[2].clone()));
+        }
+    }
+    c.execute_batch(&format!(
+        "CREATE TEMP TABLE original AS SELECT * FROM entries WHERE {candidates};
+        CREATE UNIQUE INDEX temp.old_id ON original(id);
+        CREATE INDEX temp.old_source ON original(src,line);"
+    ))?;
+    replay_dims(c, true)?;
+    if !legacy {
+        // 已经转义过的 v7 只重放有唯一原表依据的漏迁专栏，禁止再转义字面字符。
+        c.execute_batch("UPDATE entries AS e SET dims=x.dims FROM clean x WHERE e.id=x.id AND e.dims IS NOT x.dims")?;
+    } else {
+        c.execute_batch("UPDATE entries SET
+        dims=coalesce((SELECT dims FROM clean WHERE id=entries.id),replace(dims,char(57344),char(57344)||'0')),
+        extra=replace(extra,char(57344),char(57344)||'0'),
+        main=replace(main,char(57344),char(57344)||'0'),
+        party=replace(party,char(57344),char(57344)||'0')
+        WHERE id IN (SELECT id FROM original WHERE instr(dims,char(57344)) OR instr(extra,char(57344))
+            OR instr(main,char(57344)) OR instr(party,char(57344))
+            OR dims IS NOT coalesce((SELECT dims FROM clean WHERE id=original.id),dims));")?;
+    }
+    let periods = sets(
+        c,
+        "SELECT DISTINCT e.p FROM entries e JOIN original o USING(id)
+        WHERE e.dims IS NOT o.dims OR e.extra IS NOT o.extra OR instr(o.dims,'原文') OR instr(o.dims,'未拆分:')",
+    )?
+    .into_iter()
+    .map(|r| r[0].parse())
+    .collect::<Result<std::collections::BTreeSet<i64>, _>>()?;
+    if !periods.is_empty() {
+        if !sets(
+            c,
+            "SELECT 1 FROM original o JOIN clean x USING(id) WHERE x.dims IS NOT o.dims LIMIT 1",
+        )?
+        .is_empty()
+        {
+            crate::importer::refresh_migrated_dims(c)?;
+        }
+        let linked=sets(c,"WITH changed AS (SELECT o.id FROM original o JOIN clean x USING(id) WHERE x.dims IS NOT o.dims)
+            SELECT DISTINCT p FROM entries WHERE k='A' AND (id IN changed OR link IN changed)")?
+            .into_iter().map(|r|r[0].parse()).collect::<Result<_,_>>()?;
+        audit::link(c, &linked, false)?;
+        audit::supplement_marks(c, &marks)?;
+        audit::refresh(c, &periods)?;
+        if let Some(reviews) = reviews {
+            reviews.restore_migrated(c)?;
+        }
+    }
+    c.execute_batch(
+        "DROP TABLE original; DROP TABLE clean; DROP TABLE stage; DROP TABLE excluded;",
+    )?;
+    Ok(())
+}
+fn upgrade_data(c: &Connection) -> Checked<()> {
+    use crate::importer;
+    use audit::sets;
+    // 留存逐行快照，包含空值、覆盖标志、金额与所有来源键。只比较允许改变的五列之外的内容。
+    c.execute_batch("CREATE TEMP TABLE original AS SELECT * FROM entries;
+    CREATE UNIQUE INDEX temp.old_id ON original(id);
+    CREATE INDEX temp.old_source ON original(src,line);
+    CREATE TEMP TABLE old_marks AS SELECT * FROM marks;
+    CREATE TEMP TABLE old_pending AS SELECT rowid,* FROM pending;
+    CREATE TEMP TABLE old_closing AS SELECT * FROM closing WHERE manual=1;
+    CREATE TEMP TABLE old_pairs AS SELECT rowid,* FROM allocation WHERE manual=1;
+    DELETE FROM issues WHERE item!='状态排除';
+    UPDATE issues SET status='说明',raw_period=rawp,group_key=json_array(item,rawp,v) WHERE item='状态排除';")?;
+    for r in sets(c, "SELECT kind,key,summary FROM marks")? {
+        if audit::signature(c, &r[0], &r[1])?.as_ref() != Some(&r[2]) {
+            c.execute("INSERT INTO issues(p,rawp,item,status,result,group_key,evidence) VALUES(0,'','勾选升级','待核实','历史签名与来源不一致，保留原记录',json_array('勾选升级',?,?),json_object('key',?))",[&r[0],&r[1],&r[1]])?;
+            c.execute(
+                "UPDATE old_marks SET summary=NULL WHERE kind=? AND key=?",
+                [&r[0], &r[1]],
+            )?;
+        }
+    }
+    replay_dims(c, false)?;
     c.execute_batch("INSERT INTO issues(p,rawp,raw_period,item,status,result,code,v,src,line,group_key,evidence)
         SELECT p,rawp,rawp,'升级核验','待核实','原表或映射缺失、原行不唯一、辅助冲突或余额键冲突，保留原值',code,v,src,line,
         json_array('升级核验',src,code,dims),json_object('id',id,'batch',src,'line',line) FROM original WHERE id NOT IN(SELECT id FROM clean);

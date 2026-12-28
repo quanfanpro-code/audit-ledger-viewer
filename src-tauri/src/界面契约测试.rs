@@ -210,7 +210,11 @@ fn 绝对值金额筛选同时命中大额正数与红字冲销() {
         .len(),
         2
     );
-    assert_eq!(q(&c, json!({"exactAux":true,"aux":"客户:甲"})).len(), 1);
+    assert_eq!(q(&c, json!({"exactAux":true,"aux":"客户:甲"})).len(), 0);
+    assert_eq!(
+        q(&c, json!({"exactAux":true,"aux":"客户:甲；项目:A"})).len(),
+        1
+    );
 }
 #[test]
 fn 序时账多级排序按日期后按凭证号保持日期不动且原账逐笔余额不变() {
@@ -1691,6 +1695,167 @@ fn 批次二_整张带出不重复且多条件排除() {
     );
 }
 
+#[test]
+fn 波A01_跨年主账累计及重叠月份只取一次() {
+    let c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202512,'202512',202501,202512,'1002','银行存款','',0,1000000,0,1000000,1,1,'','',''),
+        ('B',202601,'202601',202601,202601,'1002','银行存款','',1000000,400000,0,1400000,2,1,'','','')").unwrap();
+    let check = || {
+        let t = q(&c, json!({"page":"余额"}));
+        assert_eq!(t.rows[0][5..10], ["0.00", "140.00", "0.00", "借", "140.00"]);
+    };
+    check();
+    // 余额表未填写调整期覆盖说明，且没有任何调整期。
+    c.execute("UPDATE entries SET cover=0 WHERE p=202512", [])
+        .unwrap();
+    check();
+    c.execute("UPDATE entries SET cover=p WHERE p=202512", [])
+        .unwrap();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202501,'202501',202501,202501,'1002','银行存款','',0,300000,0,300000,3,1,'','',''),
+        ('J',202502,'202502',202502,202502,'1002','银行存款','',0,700000,0,700000,4,1,'','','');
+        INSERT INTO flows SELECT * FROM monthly").unwrap();
+    check();
+}
+
+#[test]
+fn 波A01_次年累计和末月月表同在时不能只取末月() {
+    let c = 单张累计(202609);
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202512,'202512',202512,202512,'1002','银行存款','',0,0,0,0,2,1,'','',''),
+        ('B',202609,'202609',202609,202609,'1002','银行存款','',2600000,400000,0,3000000,3,1,'','','')").unwrap();
+    assert_eq!(q(&c, json!({"page":"余额"})).rows[0][6], "300.00");
+    let partial = q(&c, json!({"page":"余额","from":202609,"to":202609}));
+    assert_eq!(partial.rows[0][6], "40.00");
+}
+
+#[test]
+fn 波A02_同年改名按当期列示且不改写历史() {
+    let mut c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202501,'202501',202501,202501,'1199','银行存款','',0,0,0,0,1,1,'','',''),
+        ('B',202502,'202502',202502,202502,'1199','库存商品','',0,1000000,0,1000000,2,1,'','','')").unwrap();
+    for (p, name) in [(202501, "银行存款"), (202502, "库存商品")] {
+        assert_eq!(
+            q(&c, json!({"page":"余额","from":p,"to":p})).rows[0][1],
+            name
+        );
+    }
+    let v = crate::reports::run(&mut c, &json!({"from":202502,"to":202502})).unwrap();
+    let amount = |item: &str| {
+        let r = v["balance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == item)
+            .unwrap();
+        r.as_array().unwrap().last().unwrap().as_str().unwrap()
+    };
+    assert_eq!((amount("存货"), amount("货币资金")), ("100.00", "0.00"));
+}
+
+#[test]
+fn 波A02_同月两种口径名称冲突不得按名称或编码自动列报() {
+    let mut c = 单张累计(202609);
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price)
+        VALUES('B',202609,'202609',202609,202609,'1002','库存商品','',0,3000000,0,3000000,2,1,'','','')").unwrap();
+    let v = crate::reports::run(&mut c, &json!({"from":202609,"to":202609})).unwrap();
+    assert_eq!(v["pending"][0]["code"], "1002");
+    assert!(v["warnings"].to_string().contains("名称冲突"));
+    assert!(v["accounts"].get("1002").is_none());
+}
+
+#[test]
+fn 波A02_无当期余额表且同月分录异名不得任取一个列报() {
+    let mut c = book();
+    辅助行(&c, "J", "", 60, 0);
+    辅助行(&c, "J", "", 40, 0);
+    c.execute_batch(
+        "UPDATE entries SET name='库存商品' WHERE id=2;
+        INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    db::put(&c, db::balance::OPTION, "1").unwrap();
+    let v = crate::reports::run(&mut c, &json!({"from":202601,"to":202601})).unwrap();
+    assert_eq!(v["pending"][0]["code"], "1122");
+    assert!(v["accounts"].get("1122").is_none());
+}
+
+#[test]
+fn 波A04_体检主账联查只显示二月但滚过一月() {
+    let c = book();
+    辅助行(&c, "B", "", 40, 100);
+    辅助行(&c, "J", "", 40, 0);
+    辅助行(&c, "J", "", 10, 0);
+    c.execute_batch(
+        "UPDATE entries SET p=202602,rawp='202602',day='2026-02-01' WHERE id=3;
+        INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let t = q(
+        &c,
+        json!({"page":"明细","code":"1122","from":0,"to":0,"rawPeriod":"202602"}),
+    );
+    assert_eq!(t.ids, [(3, Some(1500000))]);
+    assert_eq!(t.dr, 100000);
+    assert_eq!(t.opening, Some(1400000));
+}
+
+#[test]
+fn 波A05_年度报表按摘要取累计及非数字调整期收入() {
+    let c = 单张累计(202609);
+    c.execute_batch(
+        "UPDATE entries SET code='6001',name='主营业务收入',dr=0,cr=3000000,closing=-3000000;
+        INSERT INTO entries(k,p,rawp,code,name,dr,cr,src,line,qty,unit,price) VALUES
+        ('J',202501,'202501','6001','主营业务收入',0,1000000,2,1,'','',''),
+        ('J',202599,'2025-A1','6001','主营业务收入',0,500000,3,1,'','','');
+        INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let mut s = session(c);
+    let info = ask(&mut s, "info", json!({}));
+    assert_eq!(info["years"]["2025"]["adjustments"], json!(["2025-A1"]));
+    for (year, hi, amount) in [(2026, 9, "300.00"), (2025, 12, "150.00")] {
+        let y = &info["years"][year.to_string()];
+        let lo = y["from"].as_i64().unwrap() % 100;
+        let to = y["to"].as_i64().unwrap() % 100;
+        assert_eq!((lo, to), (1, hi));
+        let v = ask(
+            &mut s,
+            "reportsMultiYear",
+            json!({"years":[year],"fromMonth":lo,"toMonth":to}),
+        );
+        let r = v["income"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == "营业收入")
+            .unwrap();
+        assert_eq!(r[1], amount);
+    }
+}
+
+#[test]
+fn 波A06_月间精确选择甲及联查均不带甲乙() {
+    let c = book();
+    for (ds, amount) in [("客户:甲", 100), ("客户:甲乙", 200)] {
+        辅助行(&c, "H", ds, amount, 0);
+        辅助行(&c, "J", ds, amount, 0);
+    }
+    c.execute_batch("INSERT INTO flows SELECT * FROM monthly")
+        .unwrap();
+    let mut args = json!({"from":202601,"to":202601,"code":"1122","aux":"客户:甲","exactAux":true});
+    let rows = crate::monthly::read(&c, &args).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0][6], "100.00");
+    args["page"] = json!("辅助明细");
+    args["aux"] = json!("");
+    args["dimFilters"] = json!([["客户", "甲"]]);
+    let t = q(&c, args);
+    assert_eq!((t.len(), t.dr), (1, 1000000));
+}
+
 fn 单张累计(p: i64) -> Connection {
     let c = book();
     c.execute_batch(&format!("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price)
@@ -2231,4 +2396,565 @@ fn 三波_历史独立排名与末期名单不可混用() {
         v["options"]["rankings"][0]["concentration"],
         json!([1., 1.])
     );
+}
+
+fn 二轮累计() -> Connection {
+    let c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202512,'202512',202501,0,'1002','银行存款','',0,1000000,0,1000000,1,1,'10','件',''),
+        ('B',202601,'202601',202601,0,'1002','银行存款','',1000000,400000,0,1400000,2,1,'4','件',''),
+        ('J',202513,'202513',202513,0,'6602','管理费用','',0,200000,0,0,3,1,'','','');
+        INSERT INTO flows SELECT * FROM monthly").unwrap();
+    c
+}
+
+#[test]
+fn 二轮01_跨年按科目判定调整期() {
+    let c = 二轮累计();
+    let check = || q(&c, json!({"page":"余额","code":"1002"})).rows.remove(0);
+    assert_eq!(check()[5..10], ["0.00", "140.00", "0.00", "借", "140.00"]);
+    for code in ["10020", "100201", "1002"] {
+        c.execute("UPDATE flows SET code=?", [code]).unwrap();
+        let row = check();
+        if code == "10020" {
+            assert_eq!(row[6], "140.00");
+        } else {
+            assert!(row[6].is_empty() && row[13].contains("待核"));
+        }
+    }
+}
+
+#[test]
+fn 二轮数量_同单位累计且不混算() {
+    let c = 二轮累计();
+    c.execute("UPDATE entries SET cover=p WHERE p=202512", [])
+        .unwrap();
+    let check = || q(&c, json!({"page":"余额","code":"1002"})).rows.remove(0);
+    assert_eq!(check()[10..12], ["14", "件"]);
+    c.execute("UPDATE entries SET unit='箱' WHERE p=202512", [])
+        .unwrap();
+    assert_eq!(check()[10], "");
+    c.execute("UPDATE entries SET unit='件',qty='' WHERE p=202512", [])
+        .unwrap();
+    assert_eq!(check()[10], "");
+}
+
+#[test]
+fn 二轮02_年初与期末分别映射() {
+    let mut c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202501,'202501',202501,0,'1199','银行存款','',1000000,0,1000000,0,1,1,'','',''),
+        ('B',202502,'202502',202502,0,'1199','库存商品','',0,2000000,0,2000000,2,1,'','','')").unwrap();
+    let r = crate::reports::run(&mut c, &json!({"from":202501,"to":202502})).unwrap();
+    for (name, start, end) in [("货币资金", "100.00", "0.00"), ("存货", "0.00", "200.00")] {
+        let row = r["balance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x[0] == name)
+            .unwrap();
+        assert_eq!(row, &json!([name, start, end]));
+    }
+}
+
+#[test]
+fn 二轮03_体检用二月期初且缺月不能滚算() {
+    let c = book();
+    辅助行(&c, "B", "", 40, 100);
+    辅助行(&c, "B", "", 10, 140);
+    辅助行(&c, "J", "", 10, 0);
+    c.execute_batch("UPDATE entries SET p=202602,firstp=202602,cover=202602,rawp='202602',day='2026-02-01',closing=1490000 WHERE id>1;
+        INSERT INTO flows SELECT * FROM monthly").unwrap();
+    let check = || {
+        q(
+            &c,
+            json!({"page":"明细","from":0,"to":0,"code":"1122","rawPeriod":"202602"}),
+        )
+    };
+    let t = check();
+    assert_eq!(t.opening, Some(1400000));
+    assert_eq!(t.ids, [(3, Some(1500000))]);
+    c.execute("UPDATE entries SET cover=-1 WHERE id=2", [])
+        .unwrap();
+    let t = check();
+    assert!(t.opening.is_none() && t.ids == [(3, None)] && !t.note.is_empty());
+    辅助行(&c, "J", "", 40, 0);
+    c.execute_batch("UPDATE entries SET code='6602' WHERE id=4;INSERT INTO flows SELECT * FROM monthly WHERE p=202601").unwrap();
+    let t = check();
+    assert!(t.opening.is_none() && t.ids == [(3, None)] && !t.note.is_empty());
+}
+
+#[test]
+fn 二轮04_单维整组联查不带多维() {
+    let c = book();
+    辅助行(&c, "J", "客户:甲", 100, 0);
+    辅助行(&c, "J", "客户:甲；项目:乙", 200, 0);
+    c.execute_batch("INSERT INTO flows SELECT * FROM monthly")
+        .unwrap();
+    let a = json!({"page":"辅助明细","code":"1122","from":202601,"to":202601,"aux":"客户:甲","exactAux":true});
+    let m = crate::monthly::read(&c, &a).unwrap();
+    assert_eq!(m.as_array().unwrap().len(), 1);
+    assert_eq!(m[0][6], "100.00");
+    assert_eq!(q(&c, a).dr, 1000000);
+}
+
+#[test]
+fn 二轮05_月间同文不同键() {
+    let c = book();
+    辅助行(&c, "J", "客户:甲\u{e000}1项目:乙", 100, 0);
+    辅助行(&c, "J", "客户:甲；项目:乙", 200, 0);
+    c.execute_batch("UPDATE entries SET p=202602,rawp='202602' WHERE id=2; INSERT INTO flows SELECT * FROM monthly").unwrap();
+    let a = json!({"page":"辅助明细","code":"1122","from":202601,"to":202602,"aux":"客户:甲；项目:乙","exactAux":true,"mode":"continuous"});
+    let m = crate::monthly::read(&c, &a).unwrap();
+    assert_eq!(m["matrix"].as_array().unwrap().len(), 1);
+    assert!(m["matrix"][0][0].is_null() || m["matrix"][0][0][6] == "");
+    assert_eq!(m["matrix"][0][1][6], "200.00");
+    assert_eq!(m["matrix"][0][1][12], a["aux"]);
+    assert_eq!(q(&c, a).dr, 2000000);
+}
+
+#[test]
+fn 二轮02_期初采用本月原表且年初冲突列待核() {
+    let mut c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202501,'202501',202501,0,'1199','银行存款','',1000000,0,0,1000000,1,1,'','',''),
+        ('B',202502,'202502',202502,0,'1199','库存商品','',1000000,1000000,0,2000000,2,1,'','','')").unwrap();
+    let r =
+        crate::reports::run(&mut c, &json!({"from":202502,"to":202502,"readOnly":true})).unwrap();
+    assert_eq!(r["openingTrace"][0]["item"], "存货");
+    assert_eq!(r["openingTrace"][0]["amount"], "100.00");
+    c.execute_batch("UPDATE entries SET p=202503,firstp=202503,rawp='202503' WHERE id=2;
+        UPDATE entries SET p=202502,rawp='202502' WHERE id=1;
+        INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price)
+        VALUES('B',202502,'202502',202502,0,'1199','固定资产','',1000000,0,0,1000000,3,1,'','','')").unwrap();
+    let r = crate::reports::run(&mut c, &json!({"from":202501,"to":202503})).unwrap();
+    assert!(r["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["code"] == "1199"));
+}
+
+#[test]
+fn 五轮01_精确查辅助上级同一调整只取一次() {
+    let c = 二轮累计();
+    c.execute_batch(
+        "DELETE FROM flows; UPDATE entries SET k='H',firstp=p,code='1002',dims='客户:甲';
+        UPDATE entries SET code='100201',dims='客户:甲；项目:A' WHERE p=202513;
+        INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,dr,cr,src,line)
+        VALUES('J',202513,'202513',202513,202513,'100201','分户','客户:甲；项目:A',200000,0,4,1);
+        INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let row = || {
+        q(
+            &c,
+            json!({"page":"辅助余额","code":"1002","exactCode":true}),
+        )
+        .rows
+        .remove(0)
+    };
+    assert_eq!(row()[6], "");
+    db::audit::refresh(&c, &[202512].into()).unwrap();
+    let issues = db::query::audit_page(&c, &json!({"auditItem":"调整期覆盖"})).unwrap();
+    assert_eq!(issues["rows"][0]["adjustDr"], 200000);
+    c.execute_batch("UPDATE entries SET dims='客户:甲' WHERE k='H' AND p=202513")
+        .unwrap();
+    db::audit::refresh(&c, &[202512].into()).unwrap();
+    let issues = db::query::audit_page(&c, &json!({"auditItem":"调整期覆盖"})).unwrap();
+    assert_eq!(issues["rows"][0]["adjustDr"], 200000);
+    c.execute_batch("UPDATE entries SET code='10020' WHERE p=202513")
+        .unwrap();
+    assert_eq!(row()[6], "140.00");
+}
+
+#[test]
+fn 五轮01_独立调整余额表也必须核对覆盖() {
+    for (kind, page, ds) in [("B", "余额", ""), ("H", "辅助余额", "客户:甲")] {
+        let c = 二轮累计();
+        c.execute_batch(
+            "DELETE FROM flows; UPDATE entries SET firstp=p,code='1002',closing=dr WHERE p<>202601",
+        )
+        .unwrap();
+        c.execute("UPDATE entries SET k=?,dims=?", [kind, ds])
+            .unwrap();
+        let row = || q(&c, json!({"page":page,"code":"1002"})).rows.remove(0);
+        assert_eq!(&row()[6..8], ["", ""]);
+        assert!(row()[13].contains("调整期覆盖待核"));
+        db::audit::refresh(&c, &[202512].into()).unwrap();
+        let issues = db::query::audit_page(&c, &json!({"auditItem":"调整期覆盖"})).unwrap();
+        assert_eq!(issues["rows"][0]["adjustDr"], 200000);
+        c.execute_batch("UPDATE entries SET cover=202513 WHERE p=202512")
+            .unwrap();
+        assert_eq!(row()[6], "140.00");
+        c.execute_batch(
+            "UPDATE entries SET cover=0 WHERE p=202512;
+            UPDATE entries SET code='100201' WHERE p=202513",
+        )
+        .unwrap();
+        assert_eq!(row()[6], "");
+        c.execute_batch("UPDATE entries SET cover=-1 WHERE p=202513")
+            .unwrap();
+        assert_eq!(row()[6], "140.00");
+    }
+}
+
+fn 五轮分户(跨年: bool) -> Connection {
+    let c = book();
+    let key = "客户:甲；项目:A";
+    for (ds, n, opening) in [("客户:甲", 100, 0), (key, 200, -100)] {
+        辅助行(&c, "H", ds, n, opening);
+        辅助行(&c, "J", key, n, 0);
+        辅助行(&c, "B", "", n, opening);
+    }
+    let (a, b) = if 跨年 {
+        (202512, 202601)
+    } else {
+        (202501, 202502)
+    };
+    c.execute_batch(&format!(
+        "UPDATE entries SET p=CASE WHEN id<=3 THEN {a} ELSE {b} END,cr=dr,closing=opening-dr,dr=0;
+        UPDATE entries SET firstp=p,cover=p,rawp=p,day=substr(p,1,4)||'-'||substr(p,5,2)||'-01';
+        INSERT INTO flows SELECT * FROM monthly"
+    ))
+    .unwrap();
+    c
+}
+
+#[test]
+fn 五轮04_科目展开原始组合保留年度并精确联查() {
+    let c = 五轮分户(true);
+    let v = db::balance::aux_children(&c, "1122", 202512, 202601, "原始组合").unwrap();
+    let key = "客户:甲；项目:A";
+    for (i, year, n) in [(0, 2025, 100), (1, 2026, 200)] {
+        let row = &v["rows"][i];
+        assert_eq!(row["cr"], format!("{n}.00"));
+        assert_eq!(row["auxPeriodKeys"], json!([[year, key]]));
+        assert_eq!(row["auxKeys"], json!([key]));
+        let t = q(
+            &c,
+            json!({"page":"辅助明细","code":"1122","exactCode":true,"aux":key,"exactAux":true,"auxPeriodKeys":row["auxPeriodKeys"],"side":"贷"}),
+        );
+        assert_eq!((t.len(), t.cr), (1, n * 10000));
+    }
+}
+
+#[test]
+fn 五轮05_同年按月更换分户层级发生额只计一次() {
+    let c = 五轮分户(false);
+    let t = q(
+        &c,
+        json!({"page":"辅助余额","from":202501,"to":202502,"code":"1122"}),
+    );
+    assert_eq!(
+        t.rows
+            .iter()
+            .map(|r| (r[3].as_str(), r[7].as_str()))
+            .collect::<Vec<_>>(),
+        [("客户:甲", "100.00"), ("客户:甲；项目:A", "200.00")]
+    );
+    assert_eq!(
+        t.rows
+            .iter()
+            .map(|r| crate::reports::val(&r[7]).unwrap())
+            .sum::<i64>(),
+        3000000
+    );
+    let page = t.page(&c, 0).unwrap();
+    for (i, n) in [(0, 100), (1, 200)] {
+        let args = json!({"page":"辅助明细","code":"1122","from":202501,"to":202502,"auxPeriodKeys":page["rows"][i]["auxPeriodKeys"]});
+        let detail = q(&c, args);
+        assert_eq!((detail.len(), detail.cr), (1, n * 10000));
+    }
+}
+
+#[test]
+fn 五轮08_逐笔冲突先统一十二月调整覆盖() {
+    let c = book();
+    for (k, n) in [("B", 100), ("B", 120), ("J", 100), ("J", 20)] {
+        辅助行(&c, k, "", n, 0);
+    }
+    c.execute_batch("UPDATE entries SET p=CASE WHEN id=4 THEN 202513 ELSE 202512 END,code='1002',day='2025-12-31';
+        UPDATE entries SET firstp=CASE WHEN id=2 THEN 202501 ELSE p END,rawp=p,cover=CASE WHEN id=2 THEN 202513 ELSE p END;
+        INSERT INTO flows SELECT * FROM monthly").unwrap();
+    let check = || {
+        q(
+            &c,
+            json!({"page":"明细","code":"1002","exactCode":true,"rawPeriod":"202512"}),
+        )
+    };
+    assert_eq!(check().ids, [(3, Some(1000000))]);
+    c.execute_batch("UPDATE entries SET cover=p,included='[\"202513\"]' WHERE id=2")
+        .unwrap();
+    assert_eq!(check().ids, [(3, Some(1000000))]);
+    c.execute_batch("UPDATE entries SET closing=1000000 WHERE id=2")
+        .unwrap();
+    assert!(check().note.contains("冲突"));
+    c.execute_batch("UPDATE entries SET closing=1210000 WHERE id=2")
+        .unwrap();
+    assert!(check().note.contains("冲突"));
+    assert_eq!(check().ids, [(3, None)]);
+}
+
+#[test]
+fn 四轮01_十二月月表覆盖未知不得跨年叠加调整() {
+    let c = 二轮累计();
+    c.execute_batch(
+        "UPDATE entries SET firstp=p WHERE p=202512;
+        UPDATE entries SET code='1002' WHERE p=202513;
+        INSERT INTO entries(k,p,rawp,code,name,dr,cr,src,line)
+        VALUES('J',202512,'202512','1002','银行存款',800000,0,1,2);
+        DELETE FROM flows; INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    for code in ["1002", "100201"] {
+        c.execute("UPDATE flows SET code=? WHERE p=202513", [code])
+            .unwrap();
+        let row = q(&c, json!({"page":"余额","code":"1002"})).rows.remove(0);
+        assert_eq!(&row[6..8], ["", ""]);
+        assert!(row[13].contains("调整期覆盖待核"));
+    }
+    c.execute_batch(
+        "UPDATE entries SET k='H',dims='客户:甲' WHERE k='B';
+        UPDATE entries SET dims='客户:甲；项目:A' WHERE k='J'",
+    )
+    .unwrap();
+    let row = q(&c, json!({"page":"辅助余额","code":"1002"}))
+        .rows
+        .remove(0);
+    assert_eq!(&row[6..8], ["", ""]);
+    assert!(row[13].contains("调整期覆盖待核"));
+}
+
+#[test]
+fn 四轮04_月表与累计表同一截止日冲突禁止滚算() {
+    let c = book();
+    辅助行(&c, "B", "", 30, 100);
+    辅助行(&c, "B", "", 20, 160);
+    for n in [10, 20, 10] {
+        辅助行(&c, "J", "", n, 0);
+    }
+    c.execute_batch(
+        "UPDATE entries SET p=CASE WHEN k='B' THEN 202602 ELSE 202598+id END,code='1002';
+        UPDATE entries SET rawp=p,cover=p,firstp=CASE WHEN id=1 THEN 202601 ELSE p END;
+        INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let check = || {
+        q(
+            &c,
+            json!({"page":"明细","rawPeriod":"202603","code":"1002","exactCode":true}),
+        )
+    };
+    let t = check();
+    assert_eq!((t.opening, t.ids), (None, vec![(5, None)]));
+    assert!(t.note.contains("冲突") && t.note.contains("待核"));
+    let month = q(
+        &c,
+        json!({"page":"明细","from":202603,"to":202603,"code":"1002","exactCode":true}),
+    );
+    assert_eq!((month.opening, month.ids), (None, vec![(5, None)]));
+    assert!(month.note.contains("冲突"));
+    c.execute_batch("UPDATE entries SET opening=1100000,closing=1300000 WHERE id=2")
+        .unwrap();
+    assert_eq!(check().ids, [(5, Some(1400000))]);
+}
+
+#[test]
+fn 四轮06_跨年同键改分户后逐行联查不串年() {
+    let c = book();
+    let key = "客户:甲；项目:A";
+    for (ds, n) in [("客户:甲", 100), (key, 200)] {
+        辅助行(&c, "H", ds, n, 0);
+        辅助行(&c, "J", key, n, 0);
+    }
+    c.execute_batch("UPDATE entries SET p=202512,firstp=202512,cover=202512,rawp='202512',day='2025-12-01' WHERE id<=2;
+        UPDATE entries SET cr=dr,closing=-dr,dr=0; INSERT INTO flows SELECT * FROM monthly").unwrap();
+    let t = q(&c, json!({"page":"辅助余额","code":"1122"}));
+    assert_eq!(t.len(), 2);
+    let page = t.page(&c, 0).unwrap();
+    for (i, year, amt, id) in [(0, 2025, "100.00", 2), (1, 2026, "200.00", 4)] {
+        assert_eq!(t.rows[i][7], amt);
+        let row = &page["rows"][i];
+        let mut args = json!({"page":"辅助明细","code":"1122","exactCode":true,"exactAux":true,"aux":key,"auxKeys":row["auxKeys"]});
+        if !row["auxPeriodKeys"].is_null() {
+            args["auxPeriodKeys"] = row["auxPeriodKeys"].clone();
+        }
+        let detail = q(&c, args);
+        assert_eq!((detail.len(), detail.cr), (1, (i as i128 + 1) * 1000000));
+        assert_eq!(detail.ids[0].0, id);
+        assert_eq!(row["auxPeriodKeys"], json!([[year, key]]));
+    }
+}
+
+#[test]
+fn 三轮01_十二月同时有普通凭证和已含调整的月表() {
+    let c = 二轮累计();
+    c.execute_batch(
+        "UPDATE entries SET firstp=p,cover=202513 WHERE p=202512;
+        UPDATE entries SET code='1002' WHERE p=202513;
+        INSERT INTO entries(k,p,rawp,code,name,dr,cr,src,line,qty,unit)
+        VALUES('J',202512,'202512','1002','银行存款',800000,0,1,2,'8','件');
+        DELETE FROM flows;INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let row = || q(&c, json!({"page":"余额","code":"1002"})).rows.remove(0);
+    assert_eq!(row()[6], "140.00");
+    c.execute_batch("UPDATE entries SET cover=p,included='[\"202513\"]' WHERE k='B' AND p=202512")
+        .unwrap();
+    assert_eq!(row()[6], "140.00");
+    c.execute_batch("UPDATE entries SET included='[]'").unwrap();
+    assert_eq!(row()[6], "160.00");
+}
+
+#[test]
+fn 三轮02_独立五位编码和真正下级交错() {
+    let c = 二轮累计();
+    c.execute_batch("UPDATE flows SET code='10020'").unwrap();
+    let all = || q(&c, json!({"page":"余额","level":9})).info()["fullTotals"].clone();
+    assert_eq!(all()["dr"], "160.00");
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,opening,dr,cr,closing,src,line,qty,unit,price)
+        VALUES('B',202512,'202512',202501,202512,'100201','分户',0,1000000,0,1000000,1,2,'10','件','')").unwrap();
+    assert_eq!(all()["dr"], "160.00");
+}
+
+#[test]
+fn 三轮02_体检精确期初排除独立编码和真实下级() {
+    let c = book();
+    for k in ["B", "J"] {
+        辅助行(&c, k, "", 10, 140);
+    }
+    辅助行(&c, "B", "", 0, 500);
+    c.execute_batch("UPDATE entries SET p=202602,firstp=202602,cover=202602,rawp='202602',code=CASE WHEN id=3 THEN '10020' ELSE '1002' END;
+        UPDATE entries SET closing=1490000 WHERE id=1; INSERT INTO flows SELECT * FROM monthly").unwrap();
+    let check = |exact| {
+        q(
+            &c,
+            json!({"page":"明细","rawPeriod":"202602","code":"1002","exactCode":exact}),
+        )
+    };
+    for exact in [true, false] {
+        let t = check(exact);
+        assert_eq!(t.opening, Some(1400000));
+        assert_eq!(t.ids, [(2, Some(1500000))]);
+    }
+    c.execute_batch("UPDATE entries SET code='100201' WHERE id=3")
+        .unwrap();
+    assert_eq!(check(true).opening, Some(1400000));
+}
+
+#[test]
+fn 三轮03_累计发生与期末都核平才能滚算() {
+    let c = book();
+    辅助行(&c, "B", "", 40, 100);
+    for n in [10, 20, 10] {
+        辅助行(&c, "J", "", n, 0);
+    }
+    c.execute_batch(
+        "UPDATE entries SET p=CASE WHEN id=1 THEN 202602 ELSE 202599+id END,code='1002';
+        UPDATE entries SET rawp=p,cover=p; INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let check = || {
+        q(
+            &c,
+            json!({"page":"明细","rawPeriod":"202603","code":"1002","exactCode":true}),
+        )
+    };
+    let t = check();
+    assert_eq!(t.opening, None);
+    assert!(t.ids == [(4, None)] && t.note.contains("账表"));
+    c.execute_batch("UPDATE entries SET dr=300000 WHERE id=1")
+        .unwrap();
+    assert_eq!(check().opening, None);
+    c.execute_batch("UPDATE entries SET closing=1300000 WHERE id=1")
+        .unwrap();
+    assert_eq!(check().ids, [(4, Some(1400000))]);
+}
+
+#[test]
+fn 三轮次01_有金额无数量不得报残缺累计() {
+    let c = 二轮累计();
+    c.execute_batch(
+        "UPDATE entries SET k='J',qty=NULL WHERE p=202601;
+        INSERT INTO flows SELECT * FROM monthly WHERE p=202601",
+    )
+    .unwrap();
+    let row = || q(&c, json!({"page":"余额","code":"1002"})).rows.remove(0);
+    assert_eq!(row()[6], "140.00");
+    assert_eq!(row()[10], "");
+    c.execute_batch(
+        "INSERT INTO entries(k,p,rawp,code,name,dr,src,line,qty,unit)
+        VALUES('J',202601,'202601','1002','银行存款',10000,2,2,'1','件');
+        INSERT OR REPLACE INTO flows SELECT * FROM monthly WHERE p=202601",
+    )
+    .unwrap();
+    assert_eq!(row()[10], "");
+    c.execute_batch(
+        "UPDATE entries SET qty='0' WHERE qty IS NULL;
+        INSERT OR REPLACE INTO flows SELECT * FROM monthly WHERE p=202601",
+    )
+    .unwrap();
+    assert_eq!(row()[10], "11");
+}
+
+#[test]
+fn 三轮次02_年初货币资金指向一月原表() {
+    let mut c = book();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,qty,unit,price) VALUES
+        ('B',202501,'202501',202501,0,'1199','银行存款','',1000000,0,1000000,0,1,7,'','',''),
+        ('B',202502,'202502',202502,0,'1199','库存商品','',0,2000000,0,2000000,2,8,'','','')").unwrap();
+    let a = json!({"from":202501,"to":202502,"readOnly":true,"kind":3});
+    let r = crate::reports::run(&mut c, &a).unwrap();
+    let row = &r["openingTrace"][0];
+    assert_eq!(row["item"], "货币资金");
+    assert_eq!(row["amount"], "100.00");
+    assert_eq!((&row["src"], &row["line"]), (&json!("1"), &json!("7")));
+    let s = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    assert!(s
+        .graph
+        .0
+        .iter()
+        .flat_map(|n| &n.sources)
+        .any(|r| r["item"] == "货币资金" && r["src"] == "1" && r["line"] == "7"));
+}
+
+#[test]
+fn 三轮03_累计表期初和期末同时偏移也要待核() {
+    let c = book();
+    for (k, n, o) in [
+        ("B", 10, 100),
+        ("B", 30, 150),
+        ("J", 10, 0),
+        ("J", 20, 0),
+        ("J", 10, 0),
+    ] {
+        辅助行(&c, k, "", n, o);
+    }
+    c.execute_batch(
+        "UPDATE entries SET p=CASE id WHEN 1 THEN 202601 WHEN 2 THEN 202602 ELSE 202598+id END;
+        UPDATE entries SET rawp=p,cover=p; INSERT INTO flows SELECT * FROM monthly",
+    )
+    .unwrap();
+    let t = q(
+        &c,
+        json!({"page":"明细","code":"1122","exactCode":true,"rawPeriod":"202603"}),
+    );
+    assert_eq!(t.opening, None);
+    assert!(t.note.contains("账表") && t.ids == [(5, None)]);
+}
+
+#[test]
+fn 三轮次01_旧缓存空字符串与明确零区分() {
+    let c = 二轮累计();
+    let path = std::path::PathBuf::from(c.path().unwrap());
+    c.execute_batch(
+        "UPDATE entries SET k='J',qty='' WHERE p=202601;
+        INSERT INTO flows SELECT * FROM monthly WHERE p=202601;
+        UPDATE flows SET qty=0 WHERE p=202601; DELETE FROM config WHERE key='保留分录缺失数量'",
+    )
+    .unwrap();
+    drop(c);
+    let c = db::open(&path).unwrap();
+    assert_eq!(q(&c, json!({"page":"余额","code":"1002"})).rows[0][10], "");
 }

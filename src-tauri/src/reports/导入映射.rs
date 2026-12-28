@@ -60,23 +60,18 @@ pub fn review(c: &Connection) -> Result<Vec<Review>> {
                 *name = r.get(1)?;
             }
         }
-        let mut parents = Vec::<(String, String)>::new();
-        let mut iter = names.into_iter().peekable();
+        let branches = balance::parents(names.keys().map(String::as_str));
         let mut rows = vec![];
-        while let Some((code, label)) = iter.next() {
-            while parents.last().is_some_and(|(k, _)| !code.starts_with(k)) {
-                parents.pop();
-            }
-            if iter.peek().is_some_and(|(k, _)| k.starts_with(&code)) {
-                parents.push((code, label));
+        for (code, label) in &names {
+            if branches.contains(code.as_str()) {
                 continue;
             }
-            let name = parents
-                .iter()
-                .map(|(_, n)| n.as_str())
+            let name = balance::ancestors(code)
+                .filter_map(|s| names.get(s).map(String::as_str))
                 .chain([label.as_str()])
                 .collect::<Vec<_>>()
                 .join("/");
+            let code = code.clone();
             cfg.check_name(&code, &name);
             let (rule, inferred) = resolve(&cat, &cfg, v, &code, &name);
             let mut options = vec![];

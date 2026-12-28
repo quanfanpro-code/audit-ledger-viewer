@@ -1,3 +1,4 @@
+use crate::importer::dims;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -182,8 +183,150 @@ fn run(c: &Connection, p: i64) -> Result<()> {
     }
     run_period(c, p, &p.to_string())
 }
+fn balance_amounts(r: &rusqlite::Row<'_>) -> rusqlite::Result<Amounts> {
+    let (d, t): (Option<i64>, Option<i64>) = (r.get(2)?, r.get(3)?);
+    Ok(Amounts([
+        r.get(1)?,
+        d.or(t.map(|_| 0)),
+        t.or(d.map(|_| 0)),
+        r.get(4)?,
+    ]))
+}
+
+// 与余额表一样，有直接记账的两位编码不能当作历史分类小计。
+fn summary_candidate(
+    c: &Connection,
+    code: &str,
+    name: &str,
+    first: i64,
+    p: i64,
+    staged: bool,
+) -> Result<bool> {
+    if !super::balance::summary_label(code, name) {
+        return Ok(false);
+    }
+    let posted = |table: &str| {
+        c.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE k='J' AND code=? AND p BETWEEN ? AND ?)"
+            ),
+            params![code, first, if p % 100 == 12 { p + 87 } else { p }],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    Ok(!posted("entries")? && (!staged || !posted("stage")?))
+}
+
+pub(crate) fn excluded_balances(
+    c: &Connection,
+    table: &str,
+    p: i64,
+    key: &str,
+) -> Result<Vec<i64>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT code,opening,dr,cr,closing,rowid,firstp,coalesce(name,'') FROM {table}
+        WHERE k='B' AND p=?1 AND (?1%100<>99 OR rawp=?2)"
+    ))?;
+    let mut rows = stmt.query(params![p, key])?;
+    let mut groups = BTreeMap::<
+        i64,
+        (
+            BTreeMap<String, Amounts>,
+            Vec<String>,
+            BTreeMap<String, i64>,
+        ),
+    >::new();
+    while let Some(row) = rows.next()? {
+        let code: String = row.get(0)?;
+        let first = row.get(6)?;
+        let (balances, summaries, ids) = groups.entry(first).or_default();
+        if summary_candidate(
+            c,
+            &code,
+            row.get_ref(7)?.as_str()?,
+            first,
+            p,
+            table == "stage",
+        )? {
+            summaries.push(code.clone());
+        }
+        ids.insert(code.clone(), row.get(5)?);
+        balances.insert(code, balance_amounts(row)?);
+    }
+    let mut excluded = vec![];
+    for (balances, summaries, ids) in groups.into_values() {
+        excluded.extend(
+            super::balance::non_leaves(&balances, &summaries)?
+                .keys()
+                .map(|k| ids[k]),
+        );
+    }
+    Ok(excluded)
+}
+
+fn adjustment_match() -> String {
+    let child = super::balance::CHILD_SQL;
+    format!(
+        "j.kind=b.k AND (j.code=b.code OR ({child}))
+        AND (b.k='B' OR b.dims='' OR b.dims=j.dims OR NOT EXISTS(
+            SELECT 1 FROM json_each('['||replace(json_quote(b.dims),'；','\",\"')||']') d
+            WHERE instr('；'||j.dims||'；','；'||d.value||'；')=0))"
+    )
+}
+
+// 体检证据与跨年衔接共用原始调整期。凭证优先，独立表仅补未覆盖的末级。
+fn adjustment_sources(c: &Connection, dec: i64, end: i64) -> Result<String> {
+    let aux = super::balance::aux_flows(c)?;
+    let dims = effective("entries");
+    let matches = adjustment_match();
+    let period = if end > dec + 87 {
+        format!("(p BETWEEN {dec}+1 AND {dec}+87 OR p BETWEEN {dec}+101 AND {end})")
+    } else {
+        format!("p BETWEEN {dec}+1 AND {end}")
+    };
+    let leaves = super::balance::aux_leaves(c, &format!("({period}) AND firstp=p"))?;
+    Ok(format!("WITH journals AS (
+        SELECT 'B' kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,NULL opening,NULL closing
+        FROM entries WHERE k='J' AND {period}
+        UNION ALL
+        SELECT 'H',p,code,rawp,dr,cr,{dims},day,v,memo,ref,name,qty,unit,price,fx,src,line,NULL,NULL
+        FROM entries WHERE {period} AND ({aux})
+    ), raw_sheets AS (
+        SELECT * FROM entries WHERE k IN ('B','H') AND {period} AND cover>=0 AND firstp=p
+        AND (coalesce(dr,cr) IS NOT NULL OR opening IS NOT NULL AND closing IS NOT NULL)
+    ), sheets AS (
+        SELECT k,k kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,opening,closing
+        FROM raw_sheets h WHERE 1=1 {leaves}
+    ), standalone AS (
+        SELECT kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,opening,closing
+        FROM sheets b WHERE NOT EXISTS(SELECT 1 FROM journals j WHERE j.rawp=b.rawp AND {matches})
+        AND NOT EXISTS(SELECT 1 FROM sheets j WHERE j.rawp=b.rawp AND j.code<>b.code AND {matches})
+    ), totals AS (
+        SELECT kind k,rawp,code,CASE WHEN kind='H' THEN dims ELSE '' END dims,
+            sum(ifnull(dr,0)) dr,sum(ifnull(cr,0)) cr FROM journals
+        GROUP BY kind,rawp,code,CASE WHEN kind='H' THEN dims ELSE '' END
+    ), covered AS (
+        SELECT b.k,b.rawp,b.code,b.dims FROM totals b JOIN standalone j ON j.rawp=b.rawp AND {matches}
+        GROUP BY b.k,b.rawp,b.code,b.dims
+        HAVING CASE WHEN count(coalesce(j.dr,j.cr))=count(*)
+            THEN sum(ifnull(j.dr,0))=b.dr AND sum(ifnull(j.cr,0))=b.cr
+            ELSE sum(CASE WHEN coalesce(j.dr,j.cr) IS NULL THEN j.closing-j.opening
+                ELSE ifnull(j.dr,0)-ifnull(j.cr,0) END)=b.dr-b.cr END
+    ), adj AS (
+        SELECT * FROM journals j WHERE NOT EXISTS(SELECT 1 FROM covered b
+            WHERE b.k=j.kind AND b.rawp=j.rawp AND b.code=j.code AND (b.k='B' OR b.dims=j.dims))
+        UNION ALL SELECT * FROM standalone
+    )"))
+}
+
+fn adjustment_part(sheet: bool) -> String {
+    let balances = if sheet { ",opening,closing" } else { "" };
+    format!("json_array(code,rawp,day,v,name,memo,dr,cr,dims,ref,qty,unit,price,fx{balances})")
+}
+
 fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
     let rows = "entries";
+    let excluded = json!(excluded_balances(c, "entries", p, key)?);
     let mut sql = String::new();
     let key = super::query::quote(key);
     let rows = if p % 100 == 99 {
@@ -208,8 +351,8 @@ fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
     add("'有差异'","SELECT #,'凭证借贷','借贷不平 '||printf('%.4f',(coalesce(sum(dr),0)-coalesce(sum(cr),0))/10000.0),code,v,src,min(line),json_object('rows',count(*),'sources',group_concat(DISTINCT src),'bookAmount',coalesce(sum(dr),0),'refAmount',coalesce(sum(cr),0)) FROM @ WHERE k='J' AND p=# GROUP BY v HAVING coalesce(sum(dr),0)!=coalesce(sum(cr),0) OR count(dr)+count(cr)=0");
     add("CASE WHEN json_extract(evidence,'$.rows')>0 THEN '已相符' ELSE '未执行' END","SELECT #,'逐凭证平衡',CASE WHEN EXISTS(SELECT 1 FROM @ WHERE k='J' AND p=#) THEN '相符' ELSE '未提供' END,'','',0,0,json_object('rows',(SELECT count(*) FROM @ WHERE k='J' AND p=#)) WHERE NOT EXISTS(SELECT 1 FROM issues WHERE rawp=KEY_LITERAL AND item='凭证借贷')");
     add("'待核实'","SELECT #,'疑似重复',count(*)||' 行，保留原记录',code,v,src,min(line),json_object('rows',count(*),'object',min(id),'memberCount',count(*)) FROM @ WHERE k='J' AND p=# GROUP BY v,day,code,memo,dr,cr,dims,ref HAVING count(*)>1");
-    add("'待核实'","SELECT #,'辅助待核',dims,code,v,src,line,json_object('id',id,'object',dims) FROM @ WHERE k IN ('J','B','A','H') AND p=# AND (dims LIKE '%未拆分:%' OR dims LIKE '%原文%')");
-    let leaf="k='B' AND p=# AND NOT EXISTS(SELECT 1 FROM @ b WHERE b.k='B' AND b.p=# AND b.firstp=a.firstp AND b.code>a.code AND b.code<a.code||char(1114111))";
+    add("'待核实'","SELECT #,'辅助待核',dims,code,v,src,line,json_object('id',id,'object',dims) FROM @ WHERE k IN ('J','B','A','H') AND p=# AND unparsed_dims(dims)");
+    let leaf = format!("k='B' AND p=# AND id NOT IN (SELECT value FROM json_each('{excluded}'))");
     for (label, calc, valid) in [
         ("期初", "sum(opening)", "count(opening)"),
         (
@@ -232,11 +375,46 @@ fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
         add(compared,&format!("SELECT #,'余额表{label}平衡',CASE WHEN count(*)=0 OR {valid}<count(*) THEN '未提供完整资料' WHEN {calc}=0 THEN '相符' ELSE printf('差额 %.4f',({calc})/10000.0) END,'','',src,min(line),json_object('rows',count(*),'sources',group_concat(DISTINCT src),'bookAmount',CASE WHEN {valid}=count(*) AND count(*)>0 THEN coalesce({debit},0) END,'refAmount',CASE WHEN {valid}=count(*) AND count(*)>0 THEN coalesce({credit},0) END,'from',min(firstp)) FROM @ a WHERE {leaf} GROUP BY firstp"))
     }
     add(compared,"SELECT #,'科目余额变动',CASE WHEN dr IS NULL AND cr IS NULL THEN '未提供借贷发生额' ELSE '期初加净发生不等于期末' END,code,'',src,line,json_object('object',dims,'bookAmount',CASE WHEN dr IS NOT NULL OR cr IS NOT NULL THEN opening+coalesce(dr,0)-coalesce(cr,0) END,'refAmount',closing,'from',firstp,'bookDr',dr,'bookCr',cr,'cover',cover,'included',json(included),'kind',k) FROM @ WHERE k IN ('B','H') AND p=# AND opening IS NOT NULL AND closing IS NOT NULL AND (dr IS NULL AND cr IS NULL OR opening+coalesce(dr,0)-coalesce(cr,0)<>closing)");
-    add("'说明'","SELECT #,'多维辅助',count(*)||' 行挂接多个维度',code,'',src,min(line),json_object('rows',count(*)) FROM @ WHERE p=# AND instr(dims,'；')>0 AND dims NOT LIKE '%未拆分:%' AND dims NOT LIKE '%原文%' GROUP BY code");
+    add("'说明'","SELECT #,'多维辅助',count(*)||' 行挂接多个维度',code,'',src,min(line),json_object('rows',count(*)) FROM @ WHERE p=# AND instr(dims,'；')>0 AND NOT unparsed_dims(dims) GROUP BY code");
     add(compared,"SELECT #,'辅助余额核对','未提供或范围待核',b.code,'',b.src,b.line,json_object('from',b.firstp,'bookAmount',b.closing,'refAmount',NULL,'refSrc',NULL,'refLine',NULL) FROM @ b WHERE b.p=# AND b.k='B' AND b.enabled IN ('是','启用','1') AND NOT EXISTS(SELECT 1 FROM @ h WHERE h.p=# AND h.k='H' AND h.code=b.code AND h.firstp=b.firstp)");
     {
         add("'未执行'","SELECT #,'辅助范围','未提供辅助余额，无法核对','','',0,0,json_object('rows',0) WHERE NOT EXISTS(SELECT 1 FROM @ WHERE p=# AND k='H')");
-        add("'待核实'","SELECT #,'调整期覆盖',CASE WHEN cover<0 THEN '原表已失效，请重核' ELSE '是否已含调整期待核' END,code,'',src,line,json_object('from',firstp,'object',dims,'kind',k) FROM @ WHERE k IN ('B','H') AND p=# AND (cover<0 OR #%100=12 AND cover=0 AND EXISTS(SELECT 1 FROM entries j WHERE j.k IN ('J','A') AND j.p BETWEEN #+1 AND #+87))");
+        // 科目取主账，分户沿用辅助明细的去重和补充维度规则。重导产生的新行号不参与核实。
+        if p % 100 == 12
+            || c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H') AND p=? AND cover<0)",
+                [p],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            let dec = p / 100 * 100 + 12;
+            let adj = adjustment_sources(c, dec, dec + 87)?;
+            let matches = adjustment_match();
+            // 计额沿用去重结果。指纹按原始凭证和原表逐行取证，保留重复行的件数。
+            let journal = adjustment_part(false);
+            let sheet = adjustment_part(true);
+            add("'待核实'", &format!("{adj}, amounts AS (
+            SELECT b.id,sum(j.dr) dr,sum(j.cr) cr,group_concat(DISTINCT j.rawp ORDER BY j.rawp) periods
+            FROM @ b JOIN adj j ON {matches}
+            WHERE b.p=# AND b.cover<=0 GROUP BY b.id
+        ), original_parts AS (
+            SELECT kind,code,dims,dr,cr,1 voucher,{journal} part FROM journals
+            UNION ALL SELECT k,code,dims,NULL,NULL,0,{sheet} FROM raw_sheets
+        ), evidence_totals AS (
+            SELECT b.id,sum(j.dr) dr,sum(j.cr) cr,sum(j.voucher) vouchers,
+                json_group_array(json(j.part) ORDER BY j.part) details
+            FROM @ b JOIN original_parts j ON {matches}
+            WHERE b.p=# AND b.cover<=0 GROUP BY b.id
+        )
+        SELECT #,'调整期覆盖',CASE WHEN b.cover<0 THEN '原表已失效，请重核' ELSE '是否已含调整期待核' END,
+            b.code,'',b.src,b.line,json_object('from',b.firstp,'object',b.dims,'kind',b.k,
+            'opening',b.opening,'dr',b.dr,'cr',b.cr,'closing',b.closing,'cover',b.cover,'included',json(b.included),
+            'adj',coalesce(t.periods,''),'adjustDr',coalesce(t.dr,0),'adjustCr',coalesce(t.cr,0),
+            'journalDr',coalesce(e.dr,0),'journalCr',coalesce(e.cr,0),'journalCount',coalesce(e.vouchers,0),'details',json(coalesce(e.details,'[]')))
+        FROM @ b LEFT JOIN amounts t ON b.id=t.id LEFT JOIN evidence_totals e ON b.id=e.id
+        WHERE b.k IN ('B','H') AND b.p=# AND (b.cover<0 OR #%100=12 AND b.cover=0
+            AND t.id IS NOT NULL)"));
+        }
         add("'待核实'","SELECT #,'辅助关联','未唯一匹配 '||dims,code,v,src,line,json_object('id',id,'object',dims) FROM @ WHERE k='A' AND p=# AND link IS NULL");
         add("'待核实'","SELECT #,'辅助冲突',j.dims||' / '||a.dims,a.code,a.v,a.src,a.line,json_object('object',a.dims,'id',a.id) FROM @ a JOIN entries j ON j.id=a.link WHERE a.k='A' AND a.p=# AND a.extra LIKE '冲突%'");
         add("'有差异'","SELECT #,'辅助分配','与主账金额不一致',a.code,a.v,a.src,min(a.line),json_object('rows',count(*)+1,'object',a.link,'bookAmount',j.dr,'refAmount',sum(a.dr),'bookDr',j.dr,'bookCr',j.cr,'refDr',sum(a.dr),'refCr',sum(a.cr),'bookSrc',j.src,'bookLine',j.line) FROM @ a JOIN entries j ON j.id=a.link WHERE a.k='A' AND a.p=# GROUP BY a.link HAVING coalesce(sum(a.dr),0)<>coalesce(j.dr,0) OR coalesce(sum(a.cr),0)<>coalesce(j.cr,0)");
@@ -253,12 +431,12 @@ fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
 }
 // 总账和辅助只在科目合计层补齐覆盖差额，不把总账调整分摊给单个客商。
 fn compare_aux(c: &Connection, p: i64) -> Result<()> {
-    let subtotal = super::balance::aux_subtotal("entries");
+    let leaves = super::balance::aux_leaves(c, &format!("p={p}"))?;
     let mut stmt=c.prepare(&format!("WITH totals AS (
         SELECT code,firstp,count(*) n,CASE WHEN count(closing)=count(*) THEN sum(closing) END x,
         src,min(line) line,group_concat(DISTINCT src) srcs,min(cover) cover,min(included) included,
         count(DISTINCT json_array(cover,included)) scopes FROM entries h
-        WHERE k='H' AND p=?1 AND NOT {subtotal} GROUP BY code,firstp)
+        WHERE k='H' AND p=?1 {leaves} GROUP BY code,firstp)
         SELECT h.code,h.firstp,h.n,h.x,h.src,h.line,h.srcs,h.cover,h.included,h.scopes,
           b.closing,b.src,b.line,b.cover,b.included,
           b.code IS NOT NULL AND b.enabled NOT IN ('否','未启用','0') AND (b.enabled!='' OR EXISTS(
@@ -350,13 +528,19 @@ fn compare_aux(c: &Connection, p: i64) -> Result<()> {
 }
 
 // 旧账套已在关联时写入补充项。读取时再核对整组借贷及冲突，原文仍可追溯。
-pub(crate) fn effective(alias: &str) -> String {
-    format!("CASE WHEN {alias}.k='A' AND {alias}.link IS NOT NULL AND {alias}.extra<>''
- AND EXISTS(SELECT 1 FROM entries j JOIN entries a ON a.link=j.id
+pub(crate) fn verified_link(alias: &str) -> String {
+    format!("EXISTS(SELECT 1 FROM entries j JOIN entries a ON a.link=j.id
  WHERE j.id={alias}.link AND j.k='J' AND a.k='A'
  GROUP BY j.id HAVING sum(ifnull(a.dr,0))=ifnull(j.dr,0) AND sum(ifnull(a.cr,0))=ifnull(j.cr,0)
- AND min(a.rawp=j.rawp AND a.v=j.v AND a.day=j.day AND a.code=j.code AND a.extra NOT LIKE '冲突 %')=1)
- THEN trim({alias}.dims||'；'||{alias}.extra,'；') ELSE {alias}.dims END")
+ AND min(a.rawp=j.rawp AND a.v=j.v AND a.day=j.day AND a.code=j.code AND a.extra NOT LIKE '冲突 %')=1)")
+}
+
+pub(crate) fn effective(alias: &str) -> String {
+    let verified = verified_link(alias);
+    format!(
+        "CASE WHEN {alias}.k='A' AND {alias}.link IS NOT NULL AND {alias}.extra<>'' AND {verified}
+ THEN trim({alias}.dims||'；'||{alias}.extra,'；') ELSE {alias}.dims END"
+    )
 }
 
 pub fn link(c: &Connection, periods: &BTreeSet<i64>, upgrading: bool) -> Result<()> {
@@ -387,16 +571,14 @@ pub fn link(c: &Connection, periods: &BTreeSet<i64>, upgrading: bool) -> Result<
             let j: String = r.get(2)?;
             let mut extra = vec![];
             let mut conflict = false;
-            for part in j.split('；').filter(|v| !v.is_empty()) {
+            for part in dims::parts(&j).filter(|v| !v.is_empty()) {
                 let Some((k, _)) = part.split_once(':') else {
                     continue;
                 };
-                if a.split('；').any(|s| s == part) {
+                if dims::parts(&a).any(|s| s == part) {
                     continue;
                 }
-                if a.split('；')
-                    .any(|s| s.split_once(':').is_some_and(|(x, _)| x == k))
-                {
+                if dims::parts(&a).any(|s| s.split_once(':').is_some_and(|(x, _)| x == k)) {
                     conflict = true;
                 } else {
                     extra.push(part)
@@ -707,21 +889,12 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
         let included: Vec<String> = serde_json::from_str(&r[2])?;
         let mut balances = BTreeMap::new();
         let mut refs = BTreeMap::new();
-        let mut parents = BTreeMap::<String, Amounts>::new();
-        let mut stack = Vec::<String>::new();
-        let mut stmt=c.prepare("SELECT code,opening,dr,cr,closing,id,src,line,rawp FROM entries WHERE k='B' AND p=? AND firstp=? AND cover=? AND included=? ORDER BY code")?;
+        let mut summaries = vec![];
+        let mut stmt=c.prepare("SELECT code,opening,dr,cr,closing,id,src,line,rawp,coalesce(name,'') FROM entries WHERE k='B' AND p=? AND firstp=? AND cover=? AND included=? ORDER BY code")?;
         let mut rows = stmt.query(params![p, first, cover, r[2]])?;
         while let Some(x) = rows.next()? {
             let code: String = x.get(0)?;
-            let (d, t): (Option<i64>, Option<i64>) = (x.get(2)?, x.get(3)?);
-            let a = Amounts([x.get(1)?, d.or(t.map(|_| 0)), t.or(d.map(|_| 0)), x.get(4)?]);
-            while stack.last().is_some_and(|k| !code.starts_with(k)) {
-                stack.pop();
-            }
-            if let Some(parent) = stack.last() {
-                parents.entry(parent.clone()).or_default().add(a, false)?;
-            }
-            stack.push(code.clone());
+            let a = balance_amounts(x)?;
             refs.insert(
                 code.clone(),
                 json!([
@@ -731,8 +904,12 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                     x.get::<_, String>(8)?
                 ]),
             );
+            if summary_candidate(c, &code, x.get_ref(9)?.as_str()?, first, p, false)? {
+                summaries.push(code.clone());
+            }
             balances.insert(code, a);
         }
+        let parents = super::balance::non_leaves(&balances, &summaries)?;
         let mut controls = BTreeMap::new();
         for (code, &sum) in &parents {
             let mut delta = balances[code];
@@ -866,7 +1043,7 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
             } else if b.is_none() && (jd, jc) == (Some(0), Some(0)) {
                 let parent = controls
                     .keys()
-                    .filter(|k| code.starts_with(*k))
+                    .filter(|k| super::balance::is_child_code(k, code))
                     .max_by_key(|k| k.len());
                 let original = parent.is_some_and(|k| {
                     controls[k].1
@@ -875,7 +1052,9 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                 let single = parent.is_some_and(|k| {
                     journal
                         .keys()
-                        .filter(|x| x.starts_with(k) && !balances.contains_key(*x))
+                        .filter(|x| {
+                            super::balance::is_child_code(k, x) && !balances.contains_key(*x)
+                        })
                         .count()
                         == 1
                 });
@@ -951,6 +1130,26 @@ impl Anchor {
     }
 }
 
+pub(super) type Adjustments = BTreeMap<(i64, String), Option<i128>>;
+
+pub(super) fn adjusted_closing(
+    closing: Option<i64>,
+    cover: i64,
+    included: &[String],
+    flows: &Adjustments,
+    added: &mut Vec<String>,
+) -> Result<Option<i64>> {
+    let mut net = closing.map(i128::from);
+    for ((m, raw), n) in flows {
+        if included.contains(raw) || *m <= cover && raw == &m.to_string() {
+            continue;
+        }
+        net = net.zip(*n).map(|(x, v)| x + v);
+        added.push(raw.clone());
+    }
+    Ok(net.map(i64::try_from).transpose()?)
+}
+
 fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
     let years = periods
         .iter()
@@ -972,6 +1171,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
     for y in years {
         let jan = y * 100 + 1;
         let dec = jan - 89;
+        let adj = adjustment_sources(c, dec, jan + 98)?;
         c.execute("DELETE FROM issues WHERE p/100=? AND item IN ('跨年衔接','辅助跨年衔接','年初冲突','年初依据','期末冲突')",[y])?;
         for kind in ["B", "H"] {
             let aux = kind == "H";
@@ -981,9 +1181,10 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                 "跨年衔接"
             };
             let object = |yr: i64, dims: &str| {
-                dims.split('；')
+                dims::parts(dims)
                     .map(|part| {
-                        if let Some((id, _)) = aliases.get(&format!("{yr}:{part}")) {
+                        if let Some((id, _)) = aliases.get(&format!("{yr}:{}", dims::decode(part)))
+                        {
                             return format!("合并:{id}");
                         }
                         let Some((k, v)) = part.split_once(':') else {
@@ -999,33 +1200,35 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             let mut endings = BTreeMap::new();
             let mut conflicts = BTreeSet::new();
             let mut unverified = vec![];
-            let has_adj = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('A','J') AND p BETWEEN ? AND ?)",
-                (dec + 1, dec + 87),
-                |r| r.get::<_, bool>(0),
-            )?;
-            let filter = if aux {
-                super::balance::aux_flows(c)?
-            } else {
-                "k='J'".into()
-            };
-            // 没有可核平的辅助明细时不能把科目调整额分给某个对象。
+            // 无法与辅助分户核平的科目调整不能直接分摊给客商。
             let mut unallocated = BTreeMap::<String, Vec<(i64, String)>>::new();
-            if aux && has_adj {
-                for r in sets(c,&format!("WITH lines AS (
-                    SELECT p,rawp,code,sum(dr) d,sum(cr) t FROM entries WHERE k='J' AND p BETWEEN {dec}+1 AND {dec}+87 GROUP BY rawp,code),
-                    detail AS (SELECT rawp,code,sum(dr) d,sum(cr) t FROM entries WHERE ({filter}) AND dims!='' AND p BETWEEN {dec}+1 AND {dec}+87 GROUP BY rawp,code)
-                    SELECT p,rawp,code FROM lines j LEFT JOIN detail h USING(rawp,code)
-                    WHERE h.code IS NULL OR coalesce(j.d,0)<>coalesce(h.d,0) OR coalesce(j.t,0)<>coalesce(h.t,0)"))?{
-                    unallocated.entry(r[2].clone()).or_default().push((r[0].parse()?,r[1].clone()));
+            if aux {
+                for r in sets(
+                    c,
+                    &format!(
+                        "{adj}, amounts AS (
+                    SELECT kind,p,rawp,code,sum(ifnull(dr,0)) d,sum(ifnull(cr,0)) t,
+                        count(coalesce(dr,cr))=count(*) complete,
+                        sum(CASE WHEN coalesce(dr,cr) IS NULL THEN closing-opening
+                            ELSE ifnull(dr,0)-ifnull(cr,0) END) net
+                    FROM adj WHERE p<{jan} AND (kind='B' OR dims!='') GROUP BY kind,p,rawp,code)
+                    SELECT j.p,j.rawp,j.code FROM amounts j LEFT JOIN amounts h
+                        ON h.kind='H' AND h.p=j.p AND h.rawp=j.rawp AND h.code=j.code
+                    WHERE j.kind='B' AND (h.code IS NULL OR CASE WHEN j.complete AND h.complete THEN
+                        j.d<>h.d OR j.t<>h.t ELSE j.net IS NOT h.net END)"
+                    ),
+                )? {
+                    unallocated
+                        .entry(r[2].clone())
+                        .or_default()
+                        .push((r[0].parse()?, r[1].clone()));
                 }
             }
             // 同一来源内先按统一对象加总，再补调整发生额、比较不同来源。
             let mut sources = BTreeMap::new();
-            let mut adjustments =
-                BTreeMap::<(i64, String, String), BTreeMap<(i64, String), Option<i128>>>::new();
+            let mut adjustments = BTreeMap::<(i64, String, String), Adjustments>::new();
             let mut extra_objects = BTreeMap::new();
-            let mut st=c.prepare(&format!("SELECT p,rawp,code,coalesce(dims,''),dr,cr,src,line,coalesce(name,'') FROM entries WHERE ({filter}) AND (p BETWEEN {dec}+1 AND {dec}+87 OR p BETWEEN {jan}+12 AND {jan}+98)"))?;
+            let mut st=c.prepare(&format!("{adj} SELECT p,rawp,code,coalesce(dims,''),dr,cr,src,line,coalesce(name,''),opening,closing FROM adj WHERE kind='{kind}'"))?;
             let mut rs = st.query([])?;
             while let Some(r) = rs.next()? {
                 let (p, raw, code, dims): (i64, String, String, String) =
@@ -1038,17 +1241,23 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                 } else {
                     String::new()
                 };
-                let net = adjustments
-                    .entry((p / 100, code.clone(), obj.clone()))
-                    .or_default()
-                    .entry((p, raw.clone()))
-                    .or_insert(Some(0));
                 let (d, t): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
-                *net = if d.is_none() && t.is_none() {
-                    None
+                let change = if d.is_none() && t.is_none() {
+                    r.get::<_, Option<i64>>(10)?
+                        .zip(r.get::<_, Option<i64>>(9)?)
+                        .map(|(end, start)| i128::from(end) - i128::from(start))
                 } else {
-                    net.map(|x| x + i128::from(d.unwrap_or(0)) - i128::from(t.unwrap_or(0)))
+                    Some(i128::from(d.unwrap_or(0)) - i128::from(t.unwrap_or(0)))
                 };
+                for target in super::balance::ancestors(&code).chain(std::iter::once(code.as_str()))
+                {
+                    let net = adjustments
+                        .entry((p / 100, target.to_owned(), obj.clone()))
+                        .or_default()
+                        .entry((p, raw.clone()))
+                        .or_insert(Some(0));
+                    *net = net.zip(change).map(|(x, n)| x + n);
+                }
                 if p / 100 == y - 1 {
                     let a = extra_objects.entry((code, obj)).or_insert(Anchor {
                         n: None,
@@ -1068,9 +1277,14 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                     }
                 }
             }
+            let leaves = if aux {
+                super::balance::aux_leaves(c, &format!("p={dec} OR p BETWEEN {jan} AND {jan}+11"))?
+            } else {
+                String::new()
+            };
             let mut stmt=c.prepare(&format!("SELECT p,firstp,code,coalesce(name,''),coalesce(dims,''),opening,closing,cover,included,src,line,dr,cr,
                 (SELECT CASE WHEN json_valid(card) THEN card END FROM sources s WHERE s.id=h.src)
-                FROM entries h WHERE k=?1 AND (p=?2 OR p BETWEEN ?3 AND ?3+11) AND NOT {} ORDER BY p,firstp",super::balance::aux_subtotal("entries")))?;
+                FROM entries h WHERE k=?1 AND (p=?2 OR p BETWEEN ?3 AND ?3+11) {leaves} ORDER BY p,firstp"))?;
             let mut rows = stmt.query(params![kind, dec, jan])?;
             let mut cards = BTreeMap::new();
             let mut months = BTreeSet::new();
@@ -1154,8 +1368,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                 let mut layouts = BTreeMap::<_, BTreeSet<Vec<&str>>>::new();
                 let mut objects = BTreeSet::new();
                 for (p, first, _, (code, obj), _, _) in sources.keys() {
-                    let layout = obj
-                        .split('；')
+                    let layout = dims::parts(obj)
                         .map(|s| s.split_once(':').map_or(s, |(k, _)| k))
                         .collect::<Vec<_>>();
                     for yr in [
@@ -1173,8 +1386,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                     }
                 }
                 for ((yr, code, obj), flows) in std::mem::take(&mut adjustments) {
-                    let parts = obj
-                        .split('；')
+                    let parts = dims::parts(&obj)
                         .filter_map(|s| s.split_once(':').map(|(k, _)| (k, s)))
                         .collect::<BTreeMap<_, _>>();
                     let mut matches = vec![];
@@ -1214,7 +1426,6 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                     }
                 }
             }
-            let adj_years = adjustments.keys().map(|k| k.0).collect::<BTreeSet<_>>();
             for ((p, _, _, key, cover, _), (mut a, opening)) in sources {
                 let code = key.0.clone();
                 let evidence = |other: &Anchor| json!({"from":jan,"kind":kind,"dims":a.dims,"object":key.1,"bookSrc":other.src,"bookLine":other.line,"refSrc":a.src,"refLine":a.line,"rows":other.lines.len()+a.lines.len()});
@@ -1241,9 +1452,6 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                     a.n = None;
                 }
                 if p % 100 == 12 {
-                    if cover == 0 && (p == dec && has_adj || adj_years.contains(&(p / 100))) {
-                        a.n = None;
-                    }
                     if p == dec
                         && unallocated.get(&code).is_some_and(|missing| {
                             missing.iter().any(|(m, raw)| {
@@ -1254,15 +1462,11 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                         a.n = None;
                     }
                     if let Some(flows) = adjustments.get(&(p / 100, code.clone(), key.1.clone())) {
-                        let mut net = a.n.map(i128::from);
-                        for ((m, raw), n) in flows {
-                            if a.included.contains(raw) || *m <= cover && raw == &m.to_string() {
-                                continue;
-                            }
-                            net = net.zip(*n).map(|(x, v)| x + v);
-                            a.adj.push(raw.clone());
-                        }
-                        a.n = net.map(i64::try_from).transpose()?;
+                        a.n = if cover == 0 && a.included.is_empty() {
+                            None
+                        } else {
+                            adjusted_closing(a.n, cover, &a.included, flows, &mut a.adj)?
+                        };
                     }
                 }
                 let prev = endings.entry((p, key.clone())).or_insert_with(|| a.clone());
@@ -1346,8 +1550,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             }
             let label = |code: &str, name: &str| {
                 if aux {
-                    let parts = name
-                        .split('；')
+                    let parts = dims::parts(name)
                         .map(|s| {
                             let (kind, v) = s.split_once(':').unwrap_or(("", s));
                             format!("{kind}:{}", v.split_once(' ').map_or(v, |(_, n)| n))
@@ -1377,20 +1580,20 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             let (old_names, new_names) = (names(&old), names(&new));
             let mut offsets = BTreeMap::new();
             let mut children = BTreeMap::new();
-            let mut stack: Vec<&str> = vec![];
+            let mut seen = BTreeSet::new();
             for (k, d) in &deltas {
                 if let Some(n) = d {
                     offsets.entry(*n).or_insert(&k.0);
                 }
                 if !aux {
-                    while stack.last().is_some_and(|s| !k.0.starts_with(s)) {
-                        stack.pop();
-                    }
-                    if let Some(parent) = stack.last() {
-                        let total = children.entry(*parent).or_insert(Some(0i128));
+                    if let Some(parent) = super::balance::ancestors(&k.0)
+                        .rev()
+                        .find(|s| seen.contains(s))
+                    {
+                        let total = children.entry(parent).or_insert(Some(0i128));
                         *total = total.zip(*d).map(|(v, n)| v + i128::from(n));
                     }
-                    stack.push(&k.0);
+                    seen.insert(k.0.as_str());
                 }
             }
             for key in &keys {
@@ -1464,33 +1667,150 @@ pub(super) struct Reviews {
     saved: BTreeMap<String, Value>,
 }
 impl Reviews {
+    pub(super) fn before_level_refresh(c: &Connection) -> Result<Option<Self>> {
+        let raw = super::setting(c, ACKS)?;
+        if raw.is_empty() || raw == "{}" {
+            return Ok(None);
+        }
+        super::put(c, "层级复核前体检已核实", &raw)?;
+        // 旧版只有三个证据字段。先按原事项验证，禁止用旧指纹覆盖已变更的完整证据。
+        let fingerprints = Self::fingerprints(c, "调整期覆盖", false, true)?;
+        let mut saved: BTreeMap<String, Value> = serde_json::from_str(&raw)?;
+        saved.retain(|key, ack| {
+            fingerprints
+                .get(key)
+                .is_some_and(|fp| ack["fingerprint"] == *fp)
+        });
+        Ok((!saved.is_empty()).then_some(Self {
+            fingerprints,
+            saved,
+        }))
+    }
+
+    pub(super) fn restore_adjustments(self, c: &Connection) -> Result<()> {
+        let prior = Self::fingerprints(c, "调整期覆盖", false, true)?;
+        let mut current = Self::read(c, "")?;
+        // 分组键包含期间、科目和对象。只升级前后同键、同旧指纹的单行事项。
+        for (key, mut ack) in self.saved {
+            if prior.get(&key) == self.fingerprints.get(&key) {
+                ack["fingerprint"] = json!(current.fingerprints[&key]);
+                current.saved.entry(key).or_insert(ack);
+            }
+        }
+        super::put(c, ACKS, &serde_json::to_string(&current.saved)?)
+    }
+
+    pub(super) fn before_migration(c: &Connection) -> Result<Option<Self>> {
+        let raw = super::setting(c, ACKS)?;
+        if raw.is_empty() || raw == "{}" {
+            return Ok(None);
+        }
+        // 与转义在同一事务内留存原件，连已失效、无法唯一匹配的历史备注也不丢。
+        super::put(c, "辅助转义前体检已核实", &raw)?;
+        Ok(Some(Self::load(c, "", &raw, false)?))
+    }
+
+    pub(super) fn restore_migrated(self, c: &Connection) -> Result<()> {
+        let mut current = Self::read(c, "")?;
+        // 仅迁移这一刻按旧编码比对。后续重导仍须区分展示同文的专栏值与组合值。
+        let prior = Self::fingerprints(c, "", true, false)?;
+        let mut targets = BTreeMap::new();
+        for (key, fingerprint) in &current.fingerprints {
+            // 分组数组只有末项可能是辅助对象。科目编码、凭证号等必须按字面比较。
+            let mut old_key = key.clone();
+            if !self.fingerprints.contains_key(key) && key.contains('\u{e000}') {
+                if let Ok(mut fields) = serde_json::from_str::<Vec<Value>>(key) {
+                    if let Some(Value::String(object)) = fields.last_mut() {
+                        *object = dims::decode(object).into_owned();
+                        old_key = serde_json::to_string(&fields)?;
+                    }
+                }
+            }
+            let identity = (old_key, &prior[key]);
+            targets
+                .entry(identity)
+                .and_modify(|v| *v = None)
+                .or_insert(Some((key, fingerprint)));
+        }
+        for (key, mut ack) in self.saved {
+            if current.saved.contains_key(&key) {
+                continue;
+            }
+            let identity = (key.clone(), &self.fingerprints[&key]);
+            if let Some(Some((next, fingerprint))) = targets.get(&identity) {
+                ack["fingerprint"] = json!(fingerprint);
+                current.saved.entry((*next).clone()).or_insert(ack);
+            }
+        }
+        super::put(c, ACKS, &serde_json::to_string(&current.saved)?)
+    }
+
     pub(super) fn read(c: &Connection, item: &str) -> Result<Self> {
         Self::load(c, item, &super::setting(c, ACKS)?, false)
     }
 
-    fn load(c: &Connection, item: &str, raw: &str, reimport: bool) -> Result<Self> {
-        let mut saved: BTreeMap<String, Value> =
-            serde_json::from_str(if raw.is_empty() { "{}" } else { raw })?;
-        // 同组可能有多行。只比业务内容，排除重导时重新分配的源表号、分录号和行号。
-        let mut stmt = c.prepare(
+    fn fingerprints(
+        c: &Connection,
+        item: &str,
+        legacy: bool,
+        old_adjustment: bool,
+    ) -> Result<BTreeMap<String, String>> {
+        // 只还原辅助字段。凭证摘要、科目名称、凭证号本身也可能包含字面转义符。
+        let (entry, object, result, adjustment) = if legacy {
+            ("coalesce((SELECT dims FROM original WHERE id=e.id),e.dims)",
+             dims::sql_text("json_extract(i.evidence,'$.object')"),
+             format!("CASE WHEN i.item IN ('辅助待核','辅助关联','辅助冲突') THEN {} ELSE i.result END",dims::sql_text("i.result")),
+             // 调整明细按原编码重排。只转换主行辅助对象与每条明细的第九列。
+             // 连接空串使结果仍为旧指纹存储的文本，避免 json_array 将其嵌成对象。
+             format!("CASE WHEN instr(i.evidence,char(57344))=0 THEN i.evidence ELSE
+                json_set(i.evidence,'$.object',{},'$.details',json((
+                  SELECT json_group_array(json(part) ORDER BY part) FROM (
+                    SELECT json_set(d.value,'$[8]',{}) part FROM json_each(i.evidence,'$.details') d
+                  ))))||'' END",
+                dims::sql_text("json_extract(i.evidence,'$.object')"),
+                dims::sql_text("json_extract(d.value,'$[8]')")))
+        } else {
+            (
+                "e.dims",
+                "json_extract(i.evidence,'$.object')".into(),
+                "i.result".into(),
+                "i.evidence".into(),
+            )
+        };
+        let evidence = if old_adjustment {
+            "json_object('from',json_extract(i.evidence,'$.from'),'kind',json_extract(i.evidence,'$.kind'))"
+        } else {
+            "i.evidence"
+        };
+        let unique = if old_adjustment {
+            "HAVING count(*)=1"
+        } else {
+            ""
+        };
+        let mut stmt = c.prepare(&format!(
             "WITH parts AS (
               SELECT i.group_key, json_array(i.item,i.status,coalesce(i.raw_period,i.rawp),i.code,i.v,
-                i.result,i.row_count,i.dr_delta,i.cr_delta,
-                json_extract(i.evidence,'$.from','$.cover','$.included','$.adj','$.kind',
+                {result},i.row_count,i.dr_delta,i.cr_delta,
+                CASE WHEN i.item='调整期覆盖' AND NOT {old_adjustment} THEN {adjustment} ELSE json_extract({evidence},'$.from','$.cover','$.included','$.adj','$.kind',
                   '$.bookAmount','$.refAmount','$.bookDr','$.bookCr','$.refDr','$.refCr',
-                  '$.delta','$.prior','$.current','$.memberCount','$.verifiedOpening'),
-                CASE WHEN i.item NOT IN ('疑似重复','辅助分配') THEN json_extract(i.evidence,'$.object') END,
-                e.day,e.memo,e.dr,e.cr,e.dims,e.ref) part
+                  '$.delta','$.prior','$.current','$.memberCount','$.verifiedOpening') END,
+                CASE WHEN i.item NOT IN ('疑似重复','辅助分配') THEN {object} END,
+                e.day,e.memo,e.dr,e.cr,{entry},e.ref) part
               FROM issues i LEFT JOIN entries e ON e.id=CASE WHEN i.item IN ('疑似重复','辅助分配')
                 THEN json_extract(i.evidence,'$.object') ELSE json_extract(i.evidence,'$.id') END
               WHERE i.status IN ('有差异','待核实') AND (?1='' OR i.item=?1)
               UNION ALL SELECT '挂起:'||rowid,json_array(kind,original_key,reason,summary,tag,note)
               FROM pending WHERE ?1 IN ('','挂起'))
-             SELECT group_key,json_group_array(part ORDER BY part) FROM parts GROUP BY group_key"
-        )?;
-        let fingerprints = stmt
-            .query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+             SELECT group_key,json_group_array(part ORDER BY part) FROM parts GROUP BY group_key {unique}"
+        ))?;
+        let rows = stmt.query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn load(c: &Connection, item: &str, raw: &str, reimport: bool) -> Result<Self> {
+        let mut saved: BTreeMap<String, Value> =
+            serde_json::from_str(if raw.is_empty() { "{}" } else { raw })?;
+        let fingerprints = Self::fingerprints(c, item, false, false)?;
         if reimport {
             // 原账重导时分录号和来源号会重排。只迁移能唯一对应的旧记录。
             let mut targets = BTreeMap::new();
@@ -1629,4 +1949,413 @@ pub fn refresh_where(c: &Connection, predicate: &str) -> Result<()> {
     .map(|r| r[0].parse())
     .collect::<Result<_, _>>()?;
     refresh(c, &ps)
+}
+
+#[cfg(test)]
+mod 六轮调整 {
+    use super::*;
+
+    fn 样本(kind: &str, opening: i64) -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::resources::tune(&c, 1).unwrap();
+        crate::db::migrate(&mut c, false).unwrap();
+        for (p, start, dr) in [(202512, 0, 100), (202513, 100, 20), (202601, opening, 40)] {
+            c.execute("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+                VALUES(?1,?2,?2,?2,?2,'1002','银行存款',?3,?4,?5,0,?4+?5,1,1,'','')",
+                params![kind, p, if kind == "H" { "客户:甲" } else { "" }, start*10000, dr*10000]).unwrap();
+        }
+        c
+    }
+
+    fn 衔接(c: &Connection, kind: &str) -> (String, i64, i64) {
+        refresh(c, &[202513].into()).unwrap();
+        c.query_row(
+            "SELECT status,json_extract(evidence,'$.bookAmount'),json_extract(evidence,'$.delta')
+            FROM issues WHERE item=? AND code='1002' AND p=202601",
+            [if kind == "H" {
+                "辅助跨年衔接"
+            } else {
+                "跨年衔接"
+            }],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    fn 多层表(first: i64) -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::resources::tune(&c, 1).unwrap();
+        crate::db::migrate(&mut c, false).unwrap();
+        for (k, ds, n) in [
+            ("B", "", 200),
+            ("H", "客户:甲", 100),
+            ("H", "客户:甲；部门:销售部；项目:A", 60),
+            ("H", "客户:甲；部门:销售部；项目:B", 40),
+        ] {
+            c.execute("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price,enabled)
+                VALUES(?1,202502,'202502',?2,202502,'1122','应收账款',?3,0,?4,0,?4,1,1,'','','是')",
+                params![k,first,ds,n*10000]).unwrap();
+        }
+        c
+    }
+
+    #[test]
+    fn 十轮01_单边留空与填零均只核对末级项目() {
+        for first in [202502, 202501] {
+            for zero in ["0", "NULL"] {
+                let c = 多层表(first);
+                c.execute_batch(&format!("UPDATE entries SET
+                    dr=CASE WHEN dims LIKE '%项目:B' THEN {zero} ELSE 1200000 END,
+                    cr=CASE WHEN dims LIKE '%项目:A' THEN {zero} ELSE 200000 END,
+                    closing=CASE WHEN dims LIKE '%项目:A' THEN 1200000 WHEN dims LIKE '%项目:B' THEN -200000 ELSE 1000000 END
+                    WHERE k='H'")).unwrap();
+                let q = crate::db::query::Query {
+                    from: first,
+                    to: 202502,
+                    ..Default::default()
+                };
+                let t = crate::db::balance::build(&c, &q, true).unwrap();
+                assert_eq!(t.rows.len(), 2);
+                assert!(t.rows.iter().all(|r| r[3].contains("项目:")));
+                compare_aux(&c, 202502).unwrap();
+                assert_eq!(sets(&c, "SELECT status,result,json_extract(evidence,'$.refAmount') FROM issues WHERE item='辅助余额核对'").unwrap(),
+                    [["有差异", "差额 100.0000", "1000000"]]);
+            }
+        }
+    }
+
+    #[test]
+    fn 十轮01_双空发生额及缺失期初期末不可当零() {
+        for missing in ["dr=NULL,cr=NULL", "opening=NULL", "closing=NULL"] {
+            let c = 多层表(202502);
+            c.execute_batch(&format!(
+                "UPDATE entries SET dr=0,closing=0 WHERE dims LIKE '%项目:A';
+                UPDATE entries SET dr=400000,closing=400000 WHERE dims='客户:甲';
+                UPDATE entries SET {missing} WHERE dims LIKE '%项目:A'"
+            ))
+            .unwrap();
+            compare_aux(&c, 202502).unwrap();
+            assert_eq!(
+                sets(
+                    &c,
+                    "SELECT json_extract(evidence,'$.rows') FROM issues WHERE item='辅助余额核对'"
+                )
+                .unwrap(),
+                [["4"]]
+            );
+        }
+    }
+
+    #[test]
+    fn 十轮02_同净额调整逐边比较单边凭证和分户() {
+        let mut results = Vec::new();
+        for case in ["仅余额", "明确零", "贷方空", "两笔凭证", "两个分户"] {
+            let c = 样本("H", 120);
+            c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+                SELECT 'B',p,rawp,firstp,cover,code,name,'',opening,300000,100000,closing,2,1,'','' FROM entries WHERE p=202513").unwrap();
+            c.execute_batch(match case {
+                "仅余额" => "UPDATE entries SET dr=NULL,cr=NULL WHERE p=202513",
+                "明确零" => "",
+                "贷方空" => "UPDATE entries SET cr=NULL WHERE p=202513 AND k='H'",
+                "两笔凭证" => "UPDATE entries SET k='J',cr=NULL WHERE k='B';
+                    INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,cr,src,line,unit,price)
+                    VALUES('J',202513,'202513',202513,202513,'1002','银行存款','',100000,2,2,'','')",
+                _ => "UPDATE entries SET dr=400000,cr=NULL,closing=1400000 WHERE k='H' AND p=202513;
+                    UPDATE entries SET opening=1400000,closing=1800000 WHERE p=202601;
+                    INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+                    SELECT k,p,rawp,firstp,cover,code,name,'客户:乙',CASE WHEN p=202601 THEN -200000 ELSE 0 END,
+                    NULL,CASE WHEN p=202513 THEN 200000 ELSE 0 END,CASE WHEN p=202512 THEN 0 ELSE -200000 END,src,2,'',''
+                    FROM entries WHERE k='H'",
+            }).unwrap();
+            refresh(&c, &[202513].into()).unwrap();
+            let rows = sets(&c, "SELECT status FROM issues WHERE item='辅助跨年衔接'").unwrap();
+            assert_eq!(rows.len(), if case == "两个分户" { 2 } else { 1 });
+            assert!(rows.iter().all(|r| r == &rows[0]));
+            results.push(rows[0][0].clone());
+        }
+        assert_eq!(results, ["已相符", "待核实", "待核实", "待核实", "待核实"]);
+    }
+
+    #[test]
+    fn 九轮01_普通月与累计表不得掩盖主账差额() {
+        for first in [202502, 202501] {
+            let c = 多层表(first);
+            compare_aux(&c, 202502).unwrap();
+            assert_eq!(sets(&c, "SELECT status,json_extract(evidence,'$.refAmount') FROM issues WHERE item='辅助余额核对'").unwrap(), [["有差异","1000000"]]);
+        }
+    }
+
+    #[test]
+    fn 九轮01_空白总计在客户小计之后核平() {
+        for first in [202502, 202501] {
+            let c = 多层表(first);
+            c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+                SELECT k,p,rawp,firstp,cover,code,name,'',opening,dr,cr,closing,src,4,'','' FROM entries WHERE dims='客户:甲'").unwrap();
+            let q = super::super::query::Query {
+                from: first,
+                to: 202502,
+                ..Default::default()
+            };
+            let t = super::super::balance::build(&c, &q, true).unwrap();
+            assert_eq!(t.rows.len(), 2);
+            assert!(t.rows.iter().all(|r| r[3].contains("项目:")));
+            compare_aux(&c, 202502).unwrap();
+            assert_eq!(sets(&c, "SELECT status,json_extract(evidence,'$.refAmount') FROM issues WHERE item='辅助余额核对'").unwrap(), [["有差异","1000000"]]);
+        }
+    }
+
+    #[test]
+    fn 九轮01_跨年仅衔接末级项目并保留异源余额() {
+        let c = 样本("H", 120);
+        c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+            SELECT k,p,rawp,firstp,cover,code,name,d,opening,dr,cr,closing,src,2,'','' FROM entries
+            CROSS JOIN (SELECT '' d UNION ALL SELECT '客户:甲；项目:A')").unwrap();
+        refresh(&c, &[202513].into()).unwrap();
+        assert_eq!(
+            sets(&c, "SELECT status FROM issues WHERE item='辅助跨年衔接'").unwrap(),
+            [["已相符"]]
+        );
+        c.execute_batch("UPDATE entries SET src=2 WHERE dims='客户:甲' AND p=202512")
+            .unwrap();
+        refresh(&c, &[202513].into()).unwrap();
+        assert_eq!(
+            sets(&c, "SELECT count(*) FROM issues WHERE item='辅助跨年衔接'").unwrap(),
+            [["2"]]
+        );
+    }
+
+    #[test]
+    fn 九轮02_主辅调整表同按净变动衔接() {
+        let c = 样本("H", 120);
+        c.execute_batch("UPDATE entries SET dr=NULL,cr=NULL WHERE p=202513;
+            INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,closing,src,line,unit,price)
+            SELECT 'B',p,rawp,firstp,cover,code,name,'',opening,closing,2,1,'','' FROM entries WHERE p=202513").unwrap();
+        assert_eq!(衔接(&c, "H"), ("已相符".into(), 1200000, 0));
+        c.execute_batch("UPDATE entries SET dr=200000,cr=0 WHERE p=202513 AND k='H'")
+            .unwrap();
+        assert_eq!(衔接(&c, "H"), ("已相符".into(), 1200000, 0));
+        c.execute_batch("UPDATE entries SET dr=300000,cr=100000 WHERE p=202513 AND k='B'")
+            .unwrap();
+        refresh(&c, &[202513].into()).unwrap();
+        assert_eq!(
+            sets(&c, "SELECT status FROM issues WHERE item='辅助跨年衔接'").unwrap(),
+            [["待核实"]]
+        );
+    }
+
+    #[test]
+    fn 独立调整表揭示跨年差额() {
+        for kind in ["B", "H"] {
+            let c = 样本(kind, 100);
+            assert_eq!(衔接(&c, kind), ("有差异".into(), 1200000, -200000));
+        }
+    }
+
+    #[test]
+    fn 独立调整表衔接相符且凭证不重计() {
+        for kind in ["B", "H"] {
+            let c = 样本(kind, 120);
+            let expected = ("已相符".into(), 1200000, 0);
+            assert_eq!(衔接(&c, kind), expected);
+            c.execute(
+                "INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,dr,cr,src,line)
+                SELECT ?,p,rawp,firstp,cover,code,name,dims,dr,cr,2,1 FROM entries WHERE p=202513",
+                [if kind == "H" { "A" } else { "J" }],
+            )
+            .unwrap();
+            assert_eq!(衔接(&c, kind), expected);
+        }
+    }
+
+    #[test]
+    fn 只列期初期末的调整表按净变动衔接() {
+        let c = 样本("B", 120);
+        c.execute_batch("UPDATE entries SET dr=NULL,cr=NULL WHERE p=202513")
+            .unwrap();
+        let q = crate::db::query::Query {
+            from: 202512,
+            to: 202512,
+            ..Default::default()
+        };
+        let t = crate::db::balance::build(&c, &q, false).unwrap();
+        assert_eq!(t.rows[0][9], "120.00");
+        assert_eq!(衔接(&c, "B"), ("已相符".into(), 1200000, 0));
+    }
+
+    #[test]
+    fn 八轮01_跳层调整小计与中间小计均不重计() {
+        let c = 样本("H", 140);
+        c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price) VALUES
+            ('H',202513,'202513',202513,202513,'1002','银行存款','客户:甲；部门:销售部；项目:A',700000,120000,0,820000,1,2,'',''),
+            ('H',202513,'202513',202513,202513,'1002','银行存款','客户:甲；部门:销售部；项目:B',300000,80000,0,380000,1,3,'','')").unwrap();
+        assert_eq!(衔接(&c, "H"), ("有差异".into(), 1200000, 200000));
+        c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+            SELECT k,p,rawp,firstp,cover,code,name,'客户:甲；部门:销售部',opening,dr,cr,closing,src,4,'',''
+            FROM entries WHERE p=202513 AND line=1").unwrap();
+        assert_eq!(衔接(&c, "H"), ("有差异".into(), 1200000, 200000));
+        c.execute_batch("UPDATE entries SET src=2 WHERE p=202513 AND line=1")
+            .unwrap();
+        assert_eq!(衔接(&c, "H"), ("已相符".into(), 1400000, 0));
+    }
+
+    #[test]
+    fn 八轮02_被净额覆盖的凭证借贷变化撤销核实() {
+        let mut c = 样本("H", 120);
+        c.execute_batch(
+            "UPDATE entries SET cover=0 WHERE p=202512;
+            UPDATE entries SET dims='客户:甲；项目:A',dr=NULL,cr=NULL WHERE p=202513;
+            INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,dr,cr,src,line,v) VALUES
+            ('J',202513,'202513',202513,202513,'1002','银行存款','客户:甲',200000,0,2,1,'1'),
+            ('J',202513,'202513',202513,202513,'2202','应付账款','',0,200000,2,2,'1')",
+        )
+        .unwrap();
+        let check = |c: &Connection| {
+            refresh(c, &[202513].into()).unwrap();
+            let sql = adjustment_sources(c, 202512, 202599).unwrap();
+            let net: i64 = c
+                .query_row(
+                    &format!(
+                        "{sql} SELECT sum(coalesce(closing-opening,dr-cr)) FROM adj WHERE kind='H'"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(net, 200000);
+            Reviews::read(c, "调整期覆盖").unwrap()
+        };
+        let old = check(&c);
+        let (key, fp) = old.fingerprints.first_key_value().unwrap();
+        acknowledge(
+            &mut c,
+            &json!({"items":[{"groupKey":key,"fingerprint":fp}]}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(check(&c).saved.len(), 1);
+        c.execute_batch("UPDATE entries SET dr=dr+100000,cr=cr+100000 WHERE k='J'")
+            .unwrap();
+        let new = check(&c);
+        assert_ne!(&new.fingerprints[key], fp);
+        assert!(new.saved.is_empty());
+        let evidence: String = c
+            .query_row(
+                "SELECT evidence FROM issues WHERE item='调整期覆盖' AND code='1002'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let e: Value = serde_json::from_str(&evidence).unwrap();
+        assert_eq!(e["journalDr"], 300000);
+        assert_eq!(e["journalCr"], 100000);
+        assert_eq!(e["journalCount"], 1);
+        assert_eq!(e["details"].as_array().unwrap().len(), 2);
+        c.execute_batch("UPDATE entries SET cover=p WHERE p=202512")
+            .unwrap();
+        assert_eq!(衔接(&c, "H"), ("已相符".into(), 1200000, 0));
+    }
+
+    #[test]
+    fn 七轮01_辅助调整小计与明细只计一次() {
+        let c = 样本("H", 140);
+        c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+            SELECT k,p,rawp,firstp,cover,code,name,'客户:甲；项目:A',opening,dr,cr,closing,src,2,'',''
+            FROM entries WHERE p=202513").unwrap();
+        assert_eq!(衔接(&c, "H"), ("有差异".into(), 1200000, 200000));
+    }
+
+    #[test]
+    fn 七轮01_上级凭证与下级净变动只计一次() {
+        let c = 样本("B", 120);
+        c.execute_batch(
+            "UPDATE entries SET code='100201',dr=NULL,cr=NULL WHERE p=202513;
+            INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,dr,cr,src,line)
+            VALUES('J',202513,'202513',202513,202513,'1002','银行存款','',200000,0,2,1)",
+        )
+        .unwrap();
+        assert_eq!(衔接(&c, "B"), ("已相符".into(), 1200000, 0));
+    }
+
+    #[test]
+    fn 七轮02_调整净变动不能当成完整发生额() {
+        let mut c = 样本("B", 120);
+        c.execute_batch("UPDATE entries SET dr=NULL,cr=NULL WHERE p=202513;
+            INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line,unit,price)
+            SELECT k,p,rawp,firstp,cover,'6001','主营业务收入','',-opening,cr,dr,-closing,src,2,'',''
+            FROM entries WHERE p<202601").unwrap();
+        let args = json!({"from":202512,"to":202512});
+        let r = crate::reports::run(&mut c, &args).unwrap();
+        assert_eq!(r["reliability"]["6001"]["movement"], "缺依据");
+        assert!(r["income"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["营业收入", ""])));
+        let q = serde_json::from_value(args.clone()).unwrap();
+        let t = crate::db::balance::build(&c, &q, false).unwrap();
+        assert_eq!(&t.rows[0][6..10], ["", "", "借", "120.00"]);
+        assert_eq!(&t.rows[1][6..10], ["", "", "贷", "120.00"]);
+        assert_eq!(t.incomplete_flows.len(), 2);
+        c.execute_batch("UPDATE entries SET cover=202513,dr=dr*12/10,cr=cr*12/10,closing=closing*12/10 WHERE p=202512").unwrap();
+        let r = crate::reports::run(&mut c, &args).unwrap();
+        assert_eq!(r["reliability"]["6001"]["movement"], "有效数值");
+        assert!(r["income"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["营业收入", "120.00"])));
+    }
+
+    #[test]
+    fn 七轮03_调整净变动变更撤销原核实() {
+        let mut c = 样本("B", 120);
+        c.execute_batch(
+            "UPDATE entries SET cover=0 WHERE p=202512;
+            UPDATE entries SET dr=NULL,cr=NULL WHERE p=202513",
+        )
+        .unwrap();
+        let ps = [202513].into();
+        refresh(&c, &ps).unwrap();
+        let old = Reviews::read(&c, "调整期覆盖").unwrap();
+        let (key, fp) = old.fingerprints.first_key_value().unwrap();
+        acknowledge(
+            &mut c,
+            &json!({"items":[{"groupKey":key,"fingerprint":fp}]}),
+            false,
+        )
+        .unwrap();
+        refresh(&c, &ps).unwrap();
+        assert_eq!(Reviews::read(&c, "调整期覆盖").unwrap().saved.len(), 1);
+        c.execute_batch("UPDATE entries SET closing=1300000 WHERE p=202513")
+            .unwrap();
+        refresh(&c, &ps).unwrap();
+        let new = Reviews::read(&c, "调整期覆盖").unwrap();
+        assert_ne!(&new.fingerprints[key], fp);
+        assert!(new.saved.is_empty());
+    }
+
+    #[test]
+    fn 体检只取调整表末级() {
+        let c = 样本("B", 120);
+        c.execute_batch("UPDATE entries SET cover=0 WHERE p=202512;
+            INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,opening,dr,cr,closing,src,line)
+            SELECT k,p,rawp,firstp,cover,'100201',name,dims,opening,dr,cr,closing,1,2 FROM entries WHERE p=202513").unwrap();
+        refresh(&c, &[202512].into()).unwrap();
+        let dr: i64 = c
+            .query_row(
+                "SELECT json_extract(evidence,'$.adjustDr') FROM issues
+            WHERE item='调整期覆盖' AND code='1002'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dr, 200000);
+        c.execute_batch("UPDATE entries SET cover=p WHERE p=202512")
+            .unwrap();
+        assert_eq!(衔接(&c, "B"), ("已相符".into(), 1200000, 0));
+        c.execute_batch(
+            "INSERT INTO entries(k,p,rawp,firstp,cover,code,name,dims,dr,cr,src,line)
+            VALUES('J',202513,'202513',202513,202513,'1002','银行存款','',200000,0,2,1)",
+        )
+        .unwrap();
+        assert_eq!(衔接(&c, "B"), ("已相符".into(), 1200000, 0));
+    }
 }

@@ -31,6 +31,10 @@ type Source = {
   amount: string
   why: string
   aux?: string
+  auxKey?: string
+  auxKeys?: string[]
+  businessOnly?: boolean
+  exactAux?: boolean
   dimFilters?: [string, string][]
   src: string
   line: string
@@ -584,6 +588,7 @@ export function Finance({
   active,
   start,
   end,
+  periods,
   drill,
   source,
   close,
@@ -608,6 +613,35 @@ export function Finance({
     ]),
     [first, setFirst] = useState(0),
     [last, setLast] = useState(9999)
+  const years = [
+    ...new Set(
+      (periods?.length ? periods : [String(start), String(end)])
+        .map((p) => +p.slice(0, 4))
+        .filter((y) => y >= 1000 && y < 9999),
+    ),
+  ].sort((a, b) => a - b)
+  // 重导后先清掉失效选择，避免带旧年份发出请求。
+  if (first && (years.length < 2 || !years.includes(first))) setFirst(0)
+  if (last !== 9999 && (years.length < 2 || !years.includes(last)))
+    setLast(9999)
+  const yearSelect = (isStart: boolean) => (
+    <select
+      aria-label={isStart ? '起始年度' : '截止年度'}
+      value={isStart ? first : last}
+      onChange={(e) => {
+        const y = +e.target.value
+        if (isStart || y < first) setFirst(y)
+        if (!isStart || y > last) setLast(y)
+      }}
+    >
+      <option value={isStart ? 0 : 9999}>全部年度</option>
+      {years.map((y) => (
+        <option key={y} value={y}>
+          {y}年
+        </option>
+      ))}
+    </select>
+  )
   const [structureCategory, setCategory] = useState('资产结构')
   const [structureBase, setBase] = useState('')
   const [showInactive, setInactive] = useState(false)
@@ -1262,23 +1296,14 @@ export function Finance({
             <button onClick={() => setRange([start, end])}>全部年月</button>
           </>
         )}
-        {!cross && (!time || same) && mode !== '自定义期间' && (
-          <details>
-            <summary>年度范围</summary>
-            <input
-              type="number"
-              placeholder="最早年份"
-              value={first || ''}
-              onChange={(e) => setFirst(+e.target.value)}
-            />
-            <input
-              type="number"
-              placeholder="最晚年份"
-              value={last === 9999 ? '' : last}
-              onChange={(e) => setLast(+e.target.value || 9999)}
-            />
-          </details>
-        )}
+        {years.length >= 2 &&
+          !cross &&
+          (!time || same) &&
+          mode !== '自定义期间' && (
+            <span className="year-range">
+              {yearSelect(true)}至{yearSelect(false)}
+            </span>
+          )}
         <label
           title={
             !annualKind
@@ -1875,7 +1900,11 @@ export function Finance({
                         from: s.from,
                         to: s.to,
                         code: s.code,
-                        aux: s.dimFilters?.length ? '' : (s.aux ?? ''),
+                        exactCode: true,
+                        aux: s.auxKey || (s.dimFilters?.length ? '' : (s.aux ?? '')),
+                        auxKeys: s.auxKeys,
+                        businessOnly: s.businessOnly,
+                        exactAux: s.exactAux,
                         dimFilters: s.dimFilters,
                       })
                     }

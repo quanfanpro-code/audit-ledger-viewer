@@ -1,3 +1,11 @@
+// 前端展开、趋势取数与后端 is_child_code 使用相同的层级边界。
+export function isChildCode(parent: string, code: string) {
+  if (!parent || code === parent || !code.startsWith(parent)) return false
+  if (/[.-]/.test(code))
+    return /[.-]/.test(code[parent.length]) && code.split(/[.-]/).every(Boolean)
+  return parent.length >= 3 && (code.length - parent.length) % 2 === 0 && /^[0-9]+$/.test(code)
+}
+
 type Options = Partial<
   Record<'金额单位' | '小数位' | '负数' | '零值' | '负数红字', string>
 >

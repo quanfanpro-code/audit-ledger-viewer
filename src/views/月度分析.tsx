@@ -7,10 +7,10 @@ import { Chart } from '../components/Charts'
 import { Drawer } from '../components/Drawer'
 import { Money, exportSheet } from '../components/报表归属'
 import { withPeriods } from './财务报表'
-import { percent } from '../format'
+import { percent, isChildCode } from '../format'
 type Account = { code: string; name: string; aux: string }
-type Monthly = { periods: number[]; rows: string[][] }
-type Row = { raw: string[]; values: string[] }
+type Monthly = { periods: number[]; rows: (string | string[])[][] }
+type Row = { raw: string[]; values: string[]; auxKeys?: string[] }
 const key = (a: Account) => JSON.stringify([a.code, a.aux])
 const label = (a: Account) => a.name + (a.aux ? ' · ' + displayDims(a.aux) : '')
 const signed = (r: string[], i: number) =>
@@ -82,8 +82,9 @@ export const MonthlyView = withPeriods((p) => {
     load(undefined)
     warn('')
     async function run() {
+      const keys = [...new Set(items.map((x) => x.aux))]
       const results = await Promise.all(
-        [...new Set(items.map((x) => x.aux))].map((aux) =>
+        keys.map((aux) =>
           call<Monthly>('months', {
             from,
             to,
@@ -94,6 +95,7 @@ export const MonthlyView = withPeriods((p) => {
               .map((x) => x.code)
               .join(','),
             aux,
+            exactAux: !!aux,
           }),
         ),
       )
@@ -103,8 +105,8 @@ export const MonthlyView = withPeriods((p) => {
             x.rows.map(
               (r) =>
                 [
-                  r[0] + ' ' + JSON.stringify([r[1], r[3]]),
-                  r.map(String),
+                  r[0] + ' ' + JSON.stringify([r[1], r[12]]),
+                  { raw: r.slice(0, 13).map(String), auxKeys: Array.isArray(r[13]) ? r[13] : undefined },
                 ] as const,
             ),
           ),
@@ -129,19 +131,21 @@ export const MonthlyView = withPeriods((p) => {
       function net(n: number, a: Account) {
         const report = reports.get(n)
         if (!report?.coverage.ok) return ['', '', '']
+        const matches = (code: string) => code === a.code || isChildCode(a.code, code)
         const missing = report.missingIncome.some((key) =>
-          key.startsWith('科目:' + a.code),
+          key.startsWith('科目:') && matches(key.slice(3)),
         )
         if (
           missing ||
           Object.entries(report.reliability).some(
             ([code, state]) =>
-              code.startsWith(a.code) &&
-              (state.movement === '缺依据' || state.closingTransfer === '缺依据'),
+              matches(code) &&
+              (state.movement === '缺依据' ||
+                state.closingTransfer === '缺依据'),
           )
         )
           return ['', '', '']
-        const entries = report.trace.filter((t) => t[1].startsWith(a.code))
+        const entries = report.trace.filter((t) => matches(t[1]))
         if (!entries.length) return ['', '', '']
         const sum = (i: number) =>
           entries.reduce((s, t) => s + Math.round(+t[i] * 10000), 0) / 10000
@@ -156,10 +160,11 @@ export const MonthlyView = withPeriods((p) => {
       }
       const rows = periods.map((n) =>
         items.map((a) => {
-          const raw = map.get(n + ' ' + key(a)) ?? []
+          const { raw, auxKeys } = map.get(n + ' ' + key(a)) ?? { raw: [] }
           if (!trend)
             return {
               raw,
+              auxKeys,
               values: [signed(raw, 5), raw[6], raw[7], signed(raw, 10), raw[8]],
             }
           const [v, removed, pending] = net(n, a)
@@ -202,7 +207,11 @@ export const MonthlyView = withPeriods((p) => {
       from: n,
       to: n,
       code: a.code,
+      exactCode: !!a.aux,
       aux: a.aux,
+      auxKeys: data?.rows[i][j].auxKeys,
+      auxPeriodKeys: data?.rows[i][j].auxKeys?.map((key) => [Math.floor(n / 100), key]),
+      exactAux: !!a.aux,
       side: trend ? '' : column === 1 ? '借' : column === 2 ? '贷' : '',
     })
   }

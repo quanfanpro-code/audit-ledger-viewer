@@ -11,7 +11,7 @@ pub fn add(totals: &mut Totals, code: String, dr: i64, cr: i64) {
     v.1 += i128::from(cr);
 }
 
-// 沿用试算的科目编码前缀规则。先剔除上级，再忽略双方均无发生额的科目。
+// 沿用试算的科目层级规则。先剔除上级，再忽略双方均无发生额的科目。
 fn leaves(c: &Connection, s: &Sheet, card: &Card, cumulative: bool) -> Result<Totals> {
     let mut amounts = Totals::new();
     let mut probe = card.clone();
@@ -26,10 +26,8 @@ fn leaves(c: &Connection, s: &Sheet, card: &Card, cumulative: bool) -> Result<To
         Some(&mut amounts),
     )?;
     let codes = amounts.keys().cloned().collect::<Vec<_>>();
-    for pair in codes.windows(2) {
-        if pair[1].starts_with(&pair[0]) {
-            amounts.remove(&pair[0]);
-        }
+    for parent in crate::db::balance::parents(codes.iter().map(String::as_str)) {
+        amounts.remove(parent);
     }
     amounts.retain(|_, v| *v != (0, 0));
     Ok(amounts)

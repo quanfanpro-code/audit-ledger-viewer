@@ -45,7 +45,7 @@ impl Period {
         let mut factor = 1.;
         if !ok {
             label += &format!(
-                " 覆盖{}/{}月 缺{}，不可年化",
+                " 主账覆盖{}/{}月 缺{}，不可年化",
                 n - gaps.len() as i64,
                 n,
                 gaps.join("、")

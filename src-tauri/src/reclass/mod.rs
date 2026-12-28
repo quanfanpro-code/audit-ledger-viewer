@@ -3,6 +3,7 @@ use crate::{
         balance,
         query::{money, Query},
     },
+    importer::dims,
     reports::{signed, val, Catalog, Settings, Totals},
 };
 use anyhow::{ensure, Context, Result};
@@ -50,7 +51,10 @@ pub(crate) fn upgrade(c: &Connection) -> Result<()> {
         let mut sources = BTreeSet::new();
         let obj = |dims: &str, party: &str| {
             if r[5].contains(" / ") {
-                format!("{party} / {}", part(dims, &["合同"]).unwrap_or(""))
+                format!(
+                    "{party} / {}",
+                    dims::decode(part(dims, &["合同"]).unwrap_or(""))
+                )
             } else {
                 party.to_owned()
             }
@@ -60,7 +64,7 @@ pub(crate) fn upgrade(c: &Connection) -> Result<()> {
         while let Some(x) = rs.next()? {
             let v = |n| x.get::<_, Option<String>>(n).map(Option::unwrap_or_default);
             let old = obj(&v(0)?, &v(1)?);
-            let new = obj(&v(2)?, &v(3)?);
+            let new = obj(&v(2)?, &dims::decode(&v(3)?));
             if old == r[5] {
                 options.insert(new.clone());
             }
@@ -145,7 +149,7 @@ fn target<'a>(name: &str, cat: &'a Catalog, local: &'a Catalog, dir: i64) -> Res
     Ok(&r.item)
 }
 fn part<'a>(s: &'a str, keywords: &[&str]) -> Option<&'a str> {
-    s.split('；')
+    dims::parts(s)
         .filter_map(|x| x.split_once(':'))
         .find(|(k, _)| keywords.iter().any(|w| k.contains(w)))
         .map(|(_, v)| v)
@@ -163,7 +167,7 @@ pub fn apply(
     warnings: &mut BTreeSet<String>,
     unavailable: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
-    let aux = balance::for_reclass(c, q)?.rows;
+    let aux = balance::for_reclass(c, q)?;
     let (aliases, _) = crate::analysis::active_aliases(c)?;
     let mut out = vec![];
     let mut used = BTreeSet::new();
@@ -204,13 +208,14 @@ pub fn apply(
                     "{p} {code} 合同与普通规则重复使用同一来源"
                 )
             }
-            let mut objects = BTreeMap::<String, (i128, Option<i128>, bool, String)>::new();
+            let mut objects =
+                BTreeMap::<String, (i128, Option<i128>, bool, BTreeSet<String>)>::new();
             let mut legacy = BTreeMap::<String, BTreeSet<String>>::new();
             let mut has_party = false;
             let mut has_aux = false;
             let mut sum = 0i128;
             let mut unknown = false;
-            for a in aux.iter().filter(|a| a[0] == *code) {
+            for a in aux.rows.iter().filter(|a| a[0] == *code) {
                 if a[13].contains(balance::SOURCE) {
                     warnings.insert(balance::NOTICE.into());
                 }
@@ -221,12 +226,13 @@ pub fn apply(
                     &a[1],
                     dims,
                     &main,
-                    dims.split('；').count(),
+                    dims::parts(dims).count(),
                 );
+                let party = dims::encode(&party);
                 let party = if !main.is_empty() && !matches!(main.as_str(), "部门" | "项目") {
                     part(dims, &[&main]).unwrap_or(&party)
                 } else {
-                    &party
+                    party.as_ref()
                 };
                 if party.is_empty()
                     && part(
@@ -240,8 +246,7 @@ pub fn apply(
                 }
                 has_party |= !party.is_empty();
                 let id = part(dims, &["合同"]).unwrap_or("");
-                let qualified = dims
-                    .split('；')
+                let qualified = dims::parts(dims)
                     .find(|part| {
                         part.split_once(':').is_some_and(|(k, v)| {
                             v == party
@@ -250,7 +255,7 @@ pub fn apply(
                         })
                     })
                     .or_else(|| {
-                        dims.split('；').find(|part| {
+                        dims::parts(dims).find(|part| {
                             part.split_once(':').is_some_and(|(k, v)| {
                                 v == party && crate::importer::parse::party_kind(k)
                             })
@@ -258,20 +263,21 @@ pub fn apply(
                     })
                     .unwrap_or(party);
                 let obj = if contract {
-                    format!("{party} / {id}")
-                } else if let Some((identity, _)) = aliases.get(&format!("{}:{qualified}", p / 100))
+                    format!("{} / {}", dims::decode(party), dims::decode(id))
+                } else if let Some((identity, _)) =
+                    aliases.get(&format!("{}:{}", p / 100, dims::decode(qualified)))
                 {
                     format!("合并:{identity}")
                 } else {
-                    qualified.to_owned()
+                    dims::decode(qualified).into_owned()
                 };
                 if !contract && !party.is_empty() {
                     legacy
-                        .entry(party.to_owned())
+                        .entry(dims::decode(party).into_owned())
                         .or_default()
                         .insert(obj.clone());
                 }
-                let open = p % 100 == 0;
+                let open = p == q.from - 1;
                 let b = signed(a, if open { 4 } else { 8 })?;
                 let Some(n) = b else {
                     unknown = true;
@@ -284,15 +290,9 @@ pub fn apply(
                 if let Some(tax) = part(dims, &["增值税", "税额"]) {
                     row.1 = Some(row.1.unwrap_or(0) + i128::from(val(tax)?))
                 }
-                row.3 = if contract {
-                    if id.is_empty() {
-                        party.to_owned()
-                    } else {
-                        id.into()
-                    }
-                } else {
-                    qualified.to_owned()
-                };
+                if let Some(keys) = aux.aux_members.get(&(code.clone(), dims.clone())) {
+                    row.3.extend(keys.iter().map(|(_, key)| key.clone()));
+                }
             }
             let mut missing_aux = false;
             if !contract && !has_party || objects.is_empty() {
@@ -306,7 +306,7 @@ pub fn apply(
                         i128::from(raw[code]),
                         None,
                         contract || missing_aux || has_aux && (!has_party || unknown),
-                        String::new(),
+                        BTreeSet::new(),
                     ),
                 );
             } else if sum != i128::from(raw[code]) {
@@ -333,7 +333,8 @@ pub fn apply(
                     ambiguous.extend(keys);
                 }
             }
-            for (obj, (n, tax, uncertain, aux_filter)) in objects {
+            for (obj, (n, tax, uncertain, keys)) in objects {
+                let aux_filter = keys.first().cloned().unwrap_or_default();
                 let n = i64::try_from(n).context("重分类分户余额超限")?;
                 let tax = tax
                     .map(i64::try_from)
@@ -427,7 +428,7 @@ pub fn apply(
                         crate::reports::put(t, "其他流动负债", tax)?;
                     }
                 }
-                out.push(json!({"id":key,"legacyId":legacy_id,"point":p,"group":g.group,"code":code,"source":r.item,"object":obj,"aux":aux_filter,"target":chosen,"item":to,"dir":g.dir,"available":money(available),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
+                out.push(json!({"id":key,"legacyId":legacy_id,"point":p,"group":g.group,"code":code,"source":r.item,"object":obj,"aux":dims::decode(&aux_filter),"auxKey":aux_filter,"auxKeys":keys,"exactAux":!keys.is_empty(),"dimFilters":[],"target":chosen,"item":to,"dir":g.dir,"available":money(available),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
             }
         }
     }

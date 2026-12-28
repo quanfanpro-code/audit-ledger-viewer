@@ -42,12 +42,13 @@ pub fn lines(c: &Connection, v: &str) -> Result<Vec<Line>> {
     let mut q=c.prepare_cached("SELECT id,name,ifnull(dr,0),ifnull(cr,0),party,memo,code,day,dims FROM entries WHERE v=? AND k='J' ORDER BY id")?;
     let result = q
         .query_map([v], |r| {
-            let mut party: String = r.get(4)?;
+            let mut party = crate::importer::dims::decode(&r.get::<_, String>(4)?).into_owned();
             if party.is_empty() {
                 let dims: String = r.get(8)?;
-                if let Some(x) = dims.split('；').find(|s| s.starts_with("项目")) {
-                    party = x.to_owned()
-                }
+                if let Some(x) = crate::importer::dims::parts(&dims).find(|s| s.starts_with("项目"))
+                {
+                    party = crate::importer::dims::decode(x).into_owned()
+                };
             }
             Ok(Line {
                 id: r.get(0)?,
@@ -310,7 +311,8 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
             .filter(|&&i| equity(&r[i].name))
             .copied()
             .collect::<Vec<_>>();
-        if index == 0 && eq.len() > 1
+        if index == 0
+            && eq.len() > 1
             && total == 0
             && g.iter()
                 .all(|&i| equity(&r[i].name) || crate::closing::income(&r[i].name))
@@ -323,7 +325,8 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
                 continue;
             }
         }
-        if index == 0 && eq.len() == 1
+        if index == 0
+            && eq.len() == 1
             && total == 0
             && Instant::now() < end
             && g.iter()

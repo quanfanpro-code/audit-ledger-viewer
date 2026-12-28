@@ -3,7 +3,8 @@ use crate::db::{balance, query::Query};
 pub type Aliases = Map<String, (String, String)>;
 fn identity(y: i64, d: &str) -> Option<Value> {
     let mut result = None;
-    for part in d.split('；') {
+    for part in crate::importer::dims::parts(d) {
+        let part = crate::importer::dims::decode(part);
         let Some((kind, obj)) = part.split_once(':') else {
             continue;
         };
@@ -225,7 +226,13 @@ pub fn collect(
         f.labels.insert(id.clone(), label.clone());
         let slot = &mut f.parties.entry(id).or_default()[col];
         let i = g.input(&label, &money(n));
-        g.0[i].sources.push(json!({"from":from,"to":to,"item":label,"name":original,"code":code,"aux":if allocated{""}else{original},"why":if allocated{"拆分收入，联查原收入科目"}else{"原挂辅助"},"amount":money(n)}));
+        let mut source = json!({"from":from,"to":to,"item":label,"name":original,"code":code,"aux":if allocated{""}else{original},"why":if allocated{"拆分收入，联查原收入科目"}else{"原挂辅助"},"amount":money(n)});
+        if !allocated && original.contains(['；', '\u{e000}']) {
+            if let Some((k, v)) = original.split_once(':') {
+                source["dimFilters"] = json!([[k, v]]);
+            }
+        }
+        g.0[i].sources.push(source);
         if *slot != 0 {
             *slot = g.op(&label, "sum", &[*slot, i])
         } else {

@@ -16,7 +16,5 @@ INSERT INTO flows SELECT *,CAST(p AS TEXT) FROM old_flows;
 DROP TABLE old_flows;
 CREATE INDEX flow_code ON flows(code,p);
 CREATE INDEX flow_period ON flows(p,code);
-CREATE VIEW monthly AS
- SELECT p,code,name,sum(dr) dr,sum(cr) cr,src,min(line) line,sum(CAST(qty AS REAL)) qty,min(unit) min_unit,max(unit) max_unit,rawp
- FROM entries WHERE k='J' GROUP BY rawp,code;
+-- 月度视图在结构升级完成后统一创建，兼容已有 v7 账套。
 UPDATE schema_version SET version=4;

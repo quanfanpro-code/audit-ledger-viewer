@@ -22,7 +22,7 @@ import {
   crossSummary,
   auxWidths,
   auxLink,
-  normalizeAux,
+  dimParts,
 } from './views/辅助账'
 
 import { Display, type useSettings, amountText } from './偏好'
@@ -126,6 +126,9 @@ export type Filter = {
   quantity?: boolean
   net?: boolean
   auxOpen: Record<string, string>
+  auxKeys?: string[]
+  auxPeriodKeys?: [number, string][]
+  businessOnly?: boolean
   exactAux?: boolean
   exactCode?: boolean
   page: string
@@ -186,7 +189,7 @@ const blank: Filter = {
   voucher: '',
 }
 const fresh = (q: Filter): View => ({
-  q: normalizeAux(q),
+  q,
   rects: [],
   position: { top: 0, left: 0 },
 })
@@ -1040,10 +1043,7 @@ function Pane({
     tabId = tab.id,
     stage = tab.stage
   const [info, setInfo] = useState<Info>(),
-    [view, setView] = useState(() => ({
-      ...tab.view,
-      q: normalizeAux(tab.view.q),
-    })),
+    [view, setView] = useState(tab.view),
     [stack, back] = useState(tab.stack)
   const [more, showMore] = useState(false),
     [paths, showPaths] = useState(false)
@@ -1169,11 +1169,12 @@ function Pane({
         columns = journalFields(query, accountList)
       // 主账只保留未挂指定维度的真实分录，核对差额没有对应的分录。
       data.rows = (await readAll(tabId, data)).flatMap((r, i) => {
-        const dims = r[keys.indexOf('dims')].split(' 【辅助信息不一致')[0]
+        const dims =
+          r.auxiliary ?? r[keys.indexOf('dims')].split(' 【辅助信息不一致')[0]
         const assigned =
           dim === '原始组合'
             ? !!dims
-            : dims.split('；').some((s) => s.startsWith(dim + ':'))
+            : dimParts(dims).some((s) => s.startsWith(dim + ':'))
         return assigned ? [] : [project(r, keys, columns, i)]
       })
       const total = (key: string) =>
@@ -1236,6 +1237,9 @@ function Pane({
     if (patch.sort?.length && q.monthly) patch.monthly = false
     if (patch.aux !== undefined && patch.exactAux === undefined)
       patch.exactAux = false
+    if (patch.aux !== undefined && !patch.auxKeys) patch.auxKeys = []
+    if (patch.aux !== undefined && !patch.auxPeriodKeys) patch.auxPeriodKeys = []
+    if (patch.aux !== undefined && !patch.businessOnly) patch.businessOnly = false
     if (patch.optional || patch.splitAccount !== undefined) patch.sort = []
     const next = fresh({ ...q, ...patch })
     next.subject =
@@ -1591,6 +1595,8 @@ function Pane({
           exactCode: true,
           aux: q.aux,
           exactAux: q.exactAux,
+          auxKeys: q.auxKeys,
+          auxPeriodKeys: q.auxPeriodKeys,
           dimFilters: [
             ...new Map<string, string>([[dim, ''], ...(q.dimFilters ?? [])]),
           ],
@@ -1600,7 +1606,12 @@ function Pane({
       return
     }
     if (isBalance) {
-      const detail = !!row.auxiliary || page === '辅助余额'
+      const source = row.rowKind === 'aux' ? row : row.raw ?? row
+      const periods = source.auxPeriodKeys
+      const detail = !!periods?.length || !!row.auxiliary || page === '辅助余额'
+      const members = periods?.length
+        ? [...new Set(periods.map(([, key]) => key))]
+        : source.auxKeys
       navigate(
         detail ? '辅助明细' : '明细',
         {
@@ -1610,7 +1621,7 @@ function Pane({
               ? info?.children?.get(code)?.dimBy
               : undefined,
           ...restrictions,
-          ...(detail
+          ...(detail && !periods?.length
             ? auxLink(
                 row.auxiliary ??
                   (page === '辅助余额' && row.rowId
@@ -1619,6 +1630,14 @@ function Pane({
                   '',
                 q.dimFilters,
               )
+            : {}),
+          ...(detail && members?.length
+            ? {
+                aux: members[0],
+                auxKeys: members,
+                auxPeriodKeys: periods,
+                exactAux: true,
+              }
             : {}),
           exactCode: detail,
           side: ['dr', '借方发生'].includes(field)
@@ -1901,6 +1920,7 @@ function Pane({
             tabId={tabId}
             estimate={book.estimate}
             periods={book.periods.flat()}
+            yearRanges={book.years}
             bookPath={book.path}
             changeCategory={(name) => updateTab({ initial: name, title: name })}
             initialCode={tab.view.q.code}
@@ -1929,7 +1949,7 @@ function Pane({
               navigate(
                 params.voucher
                   ? '凭证'
-                  : params.aux || params.dimFilters?.length
+                  : params.aux || params.auxKeys?.length || params.dimFilters?.length
                     ? '辅助明细'
                     : '明细',
                 params,
@@ -2316,7 +2336,7 @@ function Pane({
                   drill={(code, name, aux) =>
                     navigate(
                       aux ? '辅助明细' : '明细',
-                      { code, aux: aux || '', exactAux: !!aux },
+                      { code, ...auxLink(aux || '') },
                       name,
                     )
                   }
