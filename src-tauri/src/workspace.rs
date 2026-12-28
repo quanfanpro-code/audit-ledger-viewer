@@ -47,6 +47,8 @@ struct Tab {
 pub(crate) struct Session {
     directory: Option<query::VoucherIndex>,
     aux_cache: Arc<AuxCache>,
+    reports: crate::analysis::ReportCache,
+    suites: crate::analysis::Cache<String, crate::analysis::Suite>,
     tabs: std::collections::VecDeque<Tab>,
     revision: u64,
     serial: u64,
@@ -81,6 +83,14 @@ fn rects(a: &Value) -> Result<Vec<Rect>> {
     Ok(serde_json::from_value(a["rects"].clone())?)
 }
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn cached_analysis(&self) -> Option<(Arc<Value>, Arc<crate::analysis::Suite>)> {
+        Some((
+            self.reports.front()?.1.clone(),
+            self.suites.front()?.1.clone(),
+        ))
+    }
+
     fn activate(&mut self, a: &Value) -> &mut Tab {
         let id = tab_id(a);
         let tab = self
@@ -237,6 +247,16 @@ impl Session {
             || op == "reports"
                 && a["readOnly"] != true
                 && (a["save"] == true || a["edits"].is_array());
+        // 修订和账套切换都不能跨用旧结果。首次打开报表也可能写入年度表样。
+        if changed
+            || matches!(op, "mark" | "template")
+            || op == "split" && a["auto"].is_boolean()
+            || op == "reports" && a["readOnly"] != true
+            || op == "finance" && a["force"] == true
+        {
+            self.reports.clear();
+            self.suites.clear();
+        }
         let result = self.execute(op, a, job)?;
         if changed {
             self.revision += 1;
@@ -321,13 +341,20 @@ impl Session {
             "analysisPrefs" => crate::analysis::settings(c, &a),
             "partyImport" => crate::analysis::import(c),
             "finance" => {
-                let suite = crate::analysis::Suite::build(c, &a)?;
+                let mut request = a;
+                let fields = request.as_object_mut().context("分析请求格式无效")?;
+                fields.remove("tabId");
+                fields.remove("force");
+                request.sort_all_objects();
+                let suite = crate::analysis::cached(&mut self.suites, request.to_string(), || {
+                    crate::analysis::Suite::build_cached(c, &request, &mut self.reports)
+                })?;
                 let mut data = suite.data();
                 self.serial += 1;
                 self.tabs[0].finance_id = self.serial;
                 data["revision"] = json!(self.revision);
                 data["ticket"] = json!(self.tabs[0].finance_id);
-                self.tabs[0].finance = Some(Arc::new(suite));
+                self.tabs[0].finance = Some(suite);
                 Ok(data)
             }
             "explain" => {

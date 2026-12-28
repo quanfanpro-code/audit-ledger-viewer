@@ -9,7 +9,8 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
+use std::sync::Arc;
 mod graph;
 mod period;
 mod rules;
@@ -278,6 +279,24 @@ fn trace_scope(r: &Value, entry: &Value, from: i64, to: i64) -> (i64, i64, i64) 
     (period.unwrap_or(from), period.unwrap_or(to), sign)
 }
 
+pub(crate) type Cache<K, T> = VecDeque<(K, Arc<T>)>;
+pub(crate) type ReportCache = Cache<(i64, i64, Option<bool>), Value>;
+
+pub(crate) fn cached<K: PartialEq, T>(
+    cache: &mut Cache<K, T>,
+    key: K,
+    build: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    let value = if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
+        cache.remove(i).unwrap().1
+    } else {
+        Arc::new(build()?)
+    };
+    cache.push_front((key, value.clone()));
+    cache.truncate(16);
+    Ok(value)
+}
+
 fn frame(
     labels: &mut BusinessLabels,
     c: &mut Connection,
@@ -286,11 +305,11 @@ fn frame(
     a: &Value,
     align: &Map<String, String>,
     parties: &parties::Aliases,
-    mut cached: Option<Value>,
+    report: &mut impl FnMut(&mut Connection, i64, i64) -> Result<Arc<Value>>,
 ) -> Result<Frame> {
     let mut f = Frame::default();
     let mut flows = Map::<String, Vec<Id>>::new();
-    let mut last = Value::Null;
+    let mut last = Arc::new(Value::Null);
     let mut source = Map::<String, Vec<Value>>::new();
     let mut businesses = Map::new();
     let mut accounts = Map::new();
@@ -305,14 +324,7 @@ fn frame(
     for y in p.from / 100..=p.to / 100 {
         let from = p.from.max(y * 100 + 1);
         let to = p.to.min(y * 100 + 12);
-        let r = if let Some(value) = cached.take() {
-            value
-        } else {
-            reports::run(
-                c,
-                &json!({"from":from,"to":to,"reclass":a["reclass"],"readOnly":true}),
-            )?
-        };
+        let r = report(c, from, to)?;
         let v = strv(&r["version"]);
         f.version = v.into();
         let mut order = arr(&r["balance"])
@@ -620,7 +632,9 @@ fn frame(
             missing_revenue |= parties::revenue(&r).is_none();
             parties::collect(c, &mut f, g, &r, from, to, parties, a)?
         }
-        presentation.extend_from_slice(arr(&r["presentationParts"]));
+        if cross {
+            presentation.extend_from_slice(arr(&r["presentationParts"]));
+        }
         last = r;
     }
     for key in &changed {
@@ -705,7 +719,9 @@ fn frame(
             f.ids.insert(k.clone(), g.input(&k, &money(n)));
         }
     }
-    last["presentationParts"] = Value::Array(presentation);
+    if cross {
+        Arc::make_mut(&mut last)["presentationParts"] = Value::Array(presentation);
+    }
     connect(g, &mut f.ids, &last, same_forms && !blocked)?;
     for k in ["资产合计", "权益合计", "负债合计"] {
         let key = format!("期初{k}");

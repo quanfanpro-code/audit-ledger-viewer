@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const OPTION: &str = "无余额表按零推算";
 pub(crate) const NAME_CONFLICT: &str = "科目名称冲突待核";
+const UNLISTED_ZERO: &str = "原表未列·红冲归零";
 pub const SOURCE: &str = "假设期初为0由序时账推算";
 pub const NOTICE: &str =
     "当前启用了无余额表按期初为0推算，未提供余额表的科目由序时账跨年滚算，请结合建账时点核实期初";
@@ -415,7 +416,8 @@ fn closing(
         "缺少已核实余额或中间分录"
     }
     .to_owned();
-    if let Some(carry) = a.carry.get(&y) {
+    if let Some((&start, carry)) = a.carry.range(y..=end).next_back() {
+        at = start;
         (base, label) = carry.clone();
     }
     let mut anchored = false;
@@ -606,6 +608,7 @@ fn amount_at(
             source = format!("{SOURCE} · {source}");
         }
         for note in [
+            UNLISTED_ZERO,
             "跨年滚算",
             "含调整期数据",
             "损益跨年清零",
@@ -654,6 +657,69 @@ fn add_parents(accounts: &mut Accounts) {
         }
     }
     accounts.extend(missing);
+}
+
+// 快速保存只查当年科目和名称，按余额查询相同的时点与上级路径校验。
+pub(crate) fn mapping_names<'a>(
+    c: &Connection,
+    to: i64,
+    codes: impl Iterator<Item = &'a str>,
+) -> Result<BTreeMap<String, String>> {
+    let end = if to % 100 == 12 { to + 87 } else { to };
+    let year = to / 100;
+    let mut accounts = Accounts::new();
+    let mut stmt = c.prepare(
+        "SELECT code,name,p,1,0 FROM flows WHERE p BETWEEN ?1 AND ?2
+         UNION ALL SELECT code,name,p,cover>=0,1 FROM entries WHERE k='B' AND p BETWEEN ?1 AND ?2",
+    )?;
+    let mut rows = stmt.query([year * 100 + 1, year * 100 + 99])?;
+    while let Some(r) = rows.next()? {
+        accounts
+            .entry((r.get(0)?, String::new()))
+            .or_default()
+            .record_name(r.get(1)?, r.get(2)?, end, r.get(3)?, r.get(4)?);
+    }
+    add_parents(&mut accounts);
+    let branches = parents(accounts.keys().map(|k| k.0.as_str()));
+    let hierarchy = if to % 100 < 12 {
+        AccountNames::load(c, year)?
+    } else {
+        AccountNames::default()
+    };
+    let mut result = BTreeMap::new();
+    let mut conflict = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE k='J' AND code=? AND p=? AND name<>'' AND name<>?)")?;
+    for code in codes {
+        let a = accounts
+            .get(&(code.to_owned(), String::new()))
+            .filter(|a| {
+                a.name_rank.is_some() && !branches.contains(code) && !summary_label(code, &a.name)
+            })
+            .context("当前年度无此末级科目")?;
+        let mut path = Vec::new();
+        for k in ancestors(code).chain([code]) {
+            let Some(part) = accounts.get(&(k.to_owned(), String::new())) else {
+                continue;
+            };
+            if let Some((_, p, false)) = part.name_rank {
+                anyhow::ensure!(
+                    !conflict.query_row(rusqlite::params![k, p.abs(), part.name], |r| r
+                        .get::<_, bool>(0))?,
+                    "{NAME_CONFLICT}"
+                );
+            }
+            anyhow::ensure!(part.name != NAME_CONFLICT, "{NAME_CONFLICT}");
+            path.push(part.name.as_str());
+        }
+        let name = hierarchy.full(c, code, &a.name)?.unwrap_or_else(|| {
+            path.into_iter()
+                .take_while(|n| !a.name.starts_with(n))
+                .chain([a.name.as_str()])
+                .collect::<Vec<_>>()
+                .join("/")
+        });
+        result.insert(code.to_owned(), name);
+    }
+    Ok(result)
 }
 
 fn retained(name: &str) -> bool {
@@ -1860,17 +1926,19 @@ fn build_inner(
         }
     }
     if !aux {
-        // 体检已用独立上级四项核平。只承认起点为零，各月仍按实际分录滚算。
+        // 只承认体检已核实的区间起点为零，各月仍按实际分录滚算。
         for r in super::audit::sets(c, &format!("SELECT code,json_extract(evidence,'$.from'),
-            (SELECT name FROM flows WHERE code=i.code AND p BETWEEN json_extract(i.evidence,'$.from') AND i.p ORDER BY p LIMIT 1)
+            (SELECT name FROM flows WHERE code=i.code AND p BETWEEN json_extract(i.evidence,'$.from') AND i.p ORDER BY p LIMIT 1),
+            json_extract(evidence,'$.parent')
             FROM issues i WHERE item='红冲归零' AND p BETWEEN {to} AND {to}/100*100+12
             AND json_extract(evidence,'$.kind')='B' AND json_extract(evidence,'$.balanceZero')=1
-            AND json_extract(evidence,'$.from')={to}/100*100+1 AND {}", code_filter(q)))? {
+            AND json_extract(evidence,'$.from') BETWEEN {to}/100*100+1 AND max({to}/100*100+1,{from}) AND {}", code_filter(q)))? {
             let a = accounts.entry((r[0].clone(), String::new())).or_default();
             if a.name.is_empty() {
                 a.name = r[2].clone();
             }
-            a.carry.insert(to / 100 * 100, (Some(0), "独立上级原表四项核平，红冲归零".into()));
+            let label = if r[3].is_empty() { UNLISTED_ZERO } else { "独立上级原表四项核平，红冲归零" };
+            a.carry.insert(r[1].parse::<i64>()? - 1, (Some(0), label.into()));
         }
         add_parents(&mut accounts);
     }
@@ -2089,7 +2157,9 @@ fn build_inner(
                     "红冲归零" if from == *f && to == *p => {
                         open = Some(0);
                         close = *verified;
-                        label = "独立上级原表四项核平，红冲归零".into();
+                        if let Some((_, source)) = a.carry.get(&(from - 1)) {
+                            label = source.clone();
+                        }
                         if close != Some(0) {
                             label.push_str("后追加未覆盖调整期");
                         }

@@ -1016,6 +1016,9 @@ export function Finance({
     rankMode,
     reclass,
   }
+  const currentKey = JSON.stringify([revision, request])
+  const loadedKey = useRef('')
+  const loadingKey = useRef('')
   const tag = useRef(0)
   const reset = () => {
     anchor.current = [0, 0]
@@ -1042,14 +1045,16 @@ export function Finance({
     }
   }, [revision])
   const ready = loadedRev === revision
-  const load = async () => {
+  const load = async (force = false) => {
     const n = ++tag.current
+    loadingKey.current = currentKey
     wait(true)
     err('')
     reset()
     try {
-      const x = await call<Data>('finance', request)
+      const x = await call<Data>('finance', force ? { ...request, force } : request)
       if (n === tag.current) {
+        loadedKey.current = currentKey
         setData(x)
         setPeriod(x.periods.length - 1)
         setRow(-1)
@@ -1060,16 +1065,22 @@ export function Finance({
         err(String(e))
       }
     } finally {
-      if (n === tag.current) wait(false)
+      if (n === tag.current) {
+        loadingKey.current = ''
+        wait(false)
+      }
     }
   }
   useEffect(() => {
-    if (!ready || !visible) return
-    setData(undefined)
-    tag.current++
-    const t = setTimeout(() => void load(), 160)
-    return () => clearTimeout(t)
-  }, [ready, visible, revision, JSON.stringify(request)])
+    if (loadingKey.current && loadingKey.current !== currentKey) {
+      tag.current++
+      loadingKey.current = ''
+      wait(false)
+    }
+    if (d && loadedKey.current === currentKey) return
+    if (d) setData(undefined)
+    if (ready && visible && loadingKey.current !== currentKey) void load()
+  }, [ready, visible, currentKey])
   const prefs = async (patch: object) => {
     try {
       if (!ready || baseRev == null) throw Error('正在更新分析偏好，请稍后重试')
@@ -1723,7 +1734,7 @@ export function Finance({
           <option value="true">各期统一重分类</option>
           <option value="false">原账</option>
         </select>
-        <button disabled={busy} onClick={() => void load()}>
+        <button disabled={busy || !ready} onClick={() => void load(true)}>
           刷新
         </button>
       </div>

@@ -465,6 +465,30 @@ async function finance(
         +document.querySelector('[aria-label="分析类别"]').selectedIndex,
   )
 }
+test('分析切回保留原表，刷新强制重算，修订后重新取偏好和数据', async () => {
+  await page.evaluate(() => { window.calls = [] })
+  await finance(3)
+  const counts = () => page.evaluate(() => [
+    calls.filter(({ op }) => op === 'analysisPrefs').length,
+    calls.filter(({ op }) => op === 'finance').map(({ a }) => !!a.force),
+  ])
+  const toggle = (visible) => page.evaluate((visible) => new Promise((done) => {
+    updateBook({ visible })
+    requestAnimationFrame(() => requestAnimationFrame(() => done()))
+  }), visible)
+  const row = await page.locator('.finance tbody tr').first().elementHandle()
+  await toggle(false)
+  await toggle(true)
+  await page.waitForTimeout(220)
+  assert.ok(await row.evaluate((el) => el.isConnected))
+  assert.deepEqual(await counts(), [1, [false]])
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  assert.deepEqual(await counts(), [1, [false, true]])
+  await page.evaluate(() => updateBook({ revision: 2 }))
+  await page.waitForFunction(() => calls.filter(({ op }) => op === 'finance').length === 3)
+  assert.deepEqual(await counts(), [2, [false, true, false]])
+})
+
 const yearSelect = (label) => page.getByLabel(label, { exact: true })
 async function checkYears(first, last) {
   await page.waitForFunction(
@@ -2435,7 +2459,12 @@ async function mappingFixture(t) {
       '工序' + (i + 1),
     ])
     const names = Object.fromEntries([...leaves, ['1002', '银行存款'], ['6999', '零发生']])
-    const catalog = { 存货: { kind: '资产' }, 营业成本: { kind: '费用' } }
+    const catalog = Object.fromEntries(
+      Object.entries({
+        资产: ['无形资产', '存货', '货币资金', '商誉'],
+        负债: ['应付账款'], 权益: ['实收资本'], 收入: ['营业收入'], 费用: ['管理费用', '营业成本'],
+      }).flatMap(([kind, items]) => items.map((item) => [item, { kind, item, side: 1, show: 1, add: 1 }])),
+    )
     const maps = {}
     window.__TAURI_INTERNALS__.invoke = async (cmd, { op, a }) => {
       calls.push({ op, a })
@@ -2466,8 +2495,8 @@ async function mappingFixture(t) {
               settings: { maps: { ...maps }, forms: {}, groups: [] },
               version: '一般企业',
               versions: { 一般企业: [2000, 2099] },
-              income: [],
-              balance: [],
+              income: [['营业收入'], ['营业成本'], ['管理费用']],
+              balance: [['货币资金'], ['存货'], ['资产合计'], ['无形资产'], ['应付账款'], ['实收资本']],
               trace: [],
             },
           ],
@@ -2487,8 +2516,15 @@ async function mappingFixture(t) {
           else delete maps[code]
         }
       }
-      if (op === 'previewMapping' || op === 'patchMapping')
-        return { baseRev: String(writes.length), changes: [], profitDelta: '0.00' }
+      if (op === 'patchMapping') return { baseRev: String(writes.length) }
+      if (op === 'previewMapping')
+        return {
+          baseRev: String(writes.length),
+          changes: [{ item: '存货', before: '12.34', after: '56.78', formula: false }],
+          profitDelta: '0.00',
+        }
+      if (op === 'reports' && a.from === 202501)
+        return { names, accounts: { 1002: { item: '存货' } } }
       return originalInvoke(cmd, { op, a })
     }
   })
@@ -2543,6 +2579,7 @@ test('映射表整类归属、明细覆盖和撤销均保留预览', async (t) =
   async function change(row, item) {
     await row.getByText('改归属').click()
     await page.getByLabel('归入项目').selectOption(item)
+    await action('预览影响').click()
     await page.getByText('净利润影响').waitFor()
     await action('确认修改').click()
   }
@@ -2563,6 +2600,89 @@ test('映射表整类归属、明细覆盖和撤销均保留预览', async (t) =
   )
   await action('撤销修改').click()
   await parent.getByText('存货', { exact: true }).waitFor()
+})
+
+test('选择归属后直接快速保存，无自动预览', async (t) => {
+  await mappingFixture(t)
+  await mappingRow('5501').getByText('改归属').click()
+  await page.getByLabel('归入项目').selectOption('存货')
+  assert.ok(await action('确认修改').isEnabled())
+  await action('确认修改').click()
+  await mappingRow('5501').getByText('存货', { exact: true }).waitFor()
+  assert.deepEqual(
+    await page.evaluate(() => calls.filter(({ op }) => op.endsWith('Mapping'))
+      .map(({ op, a }) => [op, a.fast, a.baseRev])),
+    [['patchMapping', true, '0']],
+  )
+})
+
+test('归属手动预览后改选或修改方向清空旧结果', async (t) => {
+  await mappingFixture(t)
+  await mappingRow('1002').getByText('改归属').click()
+  const select = page.getByLabel('归入项目')
+  await select.selectOption('存货')
+  for (const next of ['无形资产', '方向']) {
+    await action('预览影响').click()
+    await page.getByText('改前 → 改后', { exact: false }).waitFor()
+    await page.getByText('12.34', { exact: true }).waitFor()
+    await page.getByText('56.78', { exact: true }).waitFor()
+    await page.getByText('净利润影响').waitFor()
+    if (next === '方向') {
+      await page.getByText('高级设置').click()
+      await page.getByLabel('取数方向').selectOption('-1')
+    } else await select.selectOption(next)
+    assert.equal(await page.getByText('净利润影响').count(), 0)
+  }
+  assert.equal(await page.evaluate(() => calls.filter(({ op }) => op === 'previewMapping').length), 2)
+  await page.keyboard.press('Escape')
+})
+
+test('沿用上年、恢复默认和取消映射都能直接确认，迟到的预览丢弃', async (t) => {
+  await mappingFixture(t)
+  await mappingRow('1002').getByText('改归属').click()
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      if (args.op === 'previewMapping')
+        await new Promise((resolve) => { window.releasePreview = resolve })
+      return invoke(cmd, args)
+    }
+  })
+  await action('沿用上年').click()
+  await action('确认修改').waitFor()
+  assert.equal(await page.getByLabel('归入项目').inputValue(), '存货')
+  await action('预览影响').click()
+  assert.ok(await action('确认修改').isEnabled())
+  for (const name of ['恢复默认', '取消映射']) {
+    await action(name).click()
+    assert.equal(await page.getByLabel('归入项目').inputValue(), name)
+    assert.ok(await action('确认修改').isEnabled())
+  }
+  await page.evaluate(() => releasePreview())
+  await page.waitForFunction(() => calls.some(({ op }) => op === 'previewMapping'))
+  assert.equal(await page.getByText('净利润影响').count(), 0)
+  await page.keyboard.press('Escape')
+})
+
+test('归属项目推荐置顶、按报表分组排序，筛选保留选择', async (t) => {
+  await mappingFixture(t)
+  await mappingRow('1002').getByText('改归属').click()
+  const select = page.getByLabel('归入项目')
+  const groups = () => select.locator('optgroup').evaluateAll((els) =>
+    els.map((g) => [g.label, ...Array.from(g.children, (o) => o.value)]))
+  const all = [
+    ['推荐', '货币资金'], ['资产', '货币资金', '存货', '无形资产', '商誉'],
+    ['负债', '应付账款'], ['权益', '实收资本'], ['收入', '营业收入'], ['费用', '营业成本', '管理费用'],
+  ]
+  assert.deepEqual(await groups(), all)
+  await select.selectOption('存货')
+  const filter = page.getByLabel('筛选报表项目')
+  await filter.fill('无形')
+  assert.deepEqual(await groups(), [['资产', '无形资产']])
+  assert.equal(await select.inputValue(), '存货')
+  await filter.fill('')
+  assert.deepEqual(await groups(), all)
+  await page.keyboard.press('Escape')
 })
 
 test('映射表大批量清单可滚动且无需滚屏就能确认', async (t) => {

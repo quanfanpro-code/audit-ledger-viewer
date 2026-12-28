@@ -84,6 +84,14 @@ pub(super) fn chart_metric(g: &mut Graph, fs: &[Frame], ps: &[Period], kind: usi
 
 impl Suite {
     pub fn build(c: &mut Connection, a: &Value) -> Result<Self> {
+        Self::build_cached(c, a, &mut ReportCache::new())
+    }
+
+    pub(crate) fn build_cached(
+        c: &mut Connection,
+        a: &Value,
+        cache: &mut ReportCache,
+    ) -> Result<Self> {
         let align = group_accounts(a)?;
         let mut options = json!({});
         let mut aliases = Map::new();
@@ -107,35 +115,42 @@ impl Suite {
         g.blank("不适用", State::不适用, "该制度或比较期间不适用");
         let mut frames = vec![];
         let mut labels = BusinessLabels::default();
-        let ranges = ps.iter().map(|p| (p.from, p.to)).collect::<Vec<_>>();
-        let mut prefetched = if ranges.iter().all(|(f, t)| f / 100 == t / 100) {
-            db::resources::parallel_read(c, &ranges, |db, part| {
-                part.iter()
-                    .map(|&(from, to)| {
-                        reports::run(
-                            db,
-                            &json!({"from":from,"to":to,"reclass":a["reclass"],"readOnly":true}),
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?
-            .unwrap_or_default()
+        let reclass = a["reclass"].as_bool();
+        let run = |db: &mut Connection, from: i64, to: i64| {
+            reports::run(
+                db,
+                &json!({"from":from,"to":to,"reclass":reclass,"readOnly":true}),
+            )
+        };
+        // 只并行预取缺失区间，跨年区间由 frame 按年度拆开后走同一缓存。
+        let missing = ps
+            .iter()
+            .map(|p| (p.from, p.to))
+            .filter(|&(f, t)| {
+                f / 100 == t / 100 && !cache.iter().any(|(k, _)| *k == (f, t, reclass))
+            })
+            .collect::<Set<_>>()
             .into_iter()
-            .flatten()
-        } else {
-            Vec::new().into_iter().flatten()
+            .collect::<Vec<_>>();
+        let mut prefetched = db::resources::parallel_read(c, &missing, |db, part| {
+            part.iter()
+                .map(|&(f, t)| Ok(((f, t), run(db, f, t)?)))
+                .collect::<Result<Vec<_>>>()
+        })?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect::<Map<_, _>>();
+        let mut report = |db: &mut Connection, from, to| {
+            cached(cache, (from, to, reclass), || {
+                match prefetched.remove(&(from, to)) {
+                    Some(value) => Ok(value),
+                    None => run(db, from, to),
+                }
+            })
         };
         for p in &mut ps {
-            let mut f = frame(
-                &mut labels,
-                c,
-                &mut g,
-                p,
-                a,
-                &align,
-                &aliases,
-                prefetched.next(),
-            )?;
+            let mut f = frame(&mut labels, c, &mut g, p, a, &align, &aliases, &mut report)?;
             if months
                 .range(p.from..=if p.to % 100 == 12 { p.to + 87 } else { p.to })
                 .next()
@@ -252,10 +267,6 @@ impl Suite {
                     let mut row = if months.contains(&period)
                         || m == 12 && months.range(period + 1..=period + 87).next().is_some()
                     {
-                        let report = reports::run(
-                            c,
-                            &json!({"from":period,"to":period,"readOnly":true,"reclass":a["reclass"]}),
-                        )?;
                         let mut p = Period::new(period, period, &flows, false)?;
                         let f = frame(
                             &mut labels,
@@ -265,7 +276,7 @@ impl Suite {
                             &Value::Null,
                             &align,
                             &aliases,
-                            Some(report),
+                            &mut report,
                         )?;
                         let rev = f.id("营业收入");
                         let cost = f.id("营业成本");
@@ -295,10 +306,7 @@ impl Suite {
                 let mut warnings = Vec::new();
                 let mut coverage = Vec::new();
                 for &(from, to) in &ranges {
-                    let report = reports::run(
-                        c,
-                        &json!({"from":from,"to":to,"readOnly":true,"reclass":a["reclass"]}),
-                    )?;
+                    let report = report(c, from, to)?;
                     for (sum, n) in totals.iter_mut().zip(amounts(&report)) {
                         *sum = sum.zip(n).map(|(x, y)| x + y);
                     }

@@ -605,12 +605,12 @@ pub fn refresh(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
     for p in &affected {
         run(c, *p)?;
     }
+    reconcile(c, &affected)?;
     for &p in &affected {
         if p % 100 <= 12 {
             compare(c, p)?;
         }
     }
-    reconcile(c, &affected)?;
     let saved = super::setting(c, ACKS)?;
     if !saved.is_empty() && saved != "{}" {
         let reviews = Reviews::load(c, "", &saved, true)?;
@@ -819,6 +819,7 @@ fn original_zero(
 
 fn independent(
     c: &Connection,
+    cache: &mut BTreeMap<i64, (crate::importer::read::Sheet, crate::importer::mapping::Card)>,
     source: &Value,
     code: &str,
     first: i64,
@@ -832,9 +833,10 @@ fn independent(
     let (Some(id), Some(line)) = (source[1].as_i64(), source[2].as_u64()) else {
         return Ok(false);
     };
-    let Ok((s, card)) = raw(c, id) else {
-        return Ok(false);
-    };
+    if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(id) {
+        e.insert(raw(c, id)?);
+    }
+    let (s, card) = &cache[&id];
     let Some(row) = s.rows.get((line as usize).wrapping_sub(1)) else {
         return Ok(false);
     };
@@ -941,6 +943,7 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
         let mut journal = BTreeMap::<String, JournalTotal>::new();
         let mut months = BTreeSet::new();
         let mut unknown = false;
+        let mut uncovered = false;
         let until = if p % 100 == 12 { year + 99 } else { p };
         let mut stmt=c.prepare("SELECT e.id,src,line,rawp,dr,cr,p,code,z.why,z.amt FROM entries e LEFT JOIN closing z ON z.id=e.id WHERE k='J' AND p BETWEEN ? AND ? ORDER BY p,code,e.id")?;
         let mut rows = stmt.query((first, until))?;
@@ -950,6 +953,7 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
             if m > p {
                 unknown |= cover == 0;
                 if !included.contains(&raw) && (m > cover || raw != m.to_string()) {
+                    uncovered = true;
                     continue;
                 }
             } else {
@@ -1000,6 +1004,8 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
             )?;
             continue;
         }
+        let mut originals = BTreeMap::new();
+        let mut verified = None;
         let keys = journal
             .keys()
             .chain(balances.keys().filter(|k| !parents.contains_key(*k)))
@@ -1047,7 +1053,8 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                     .max_by_key(|k| k.len());
                 let original = parent.is_some_and(|k| {
                     controls[k].1
-                        && independent(c, &refs[k], k, first, p, balances[k]).unwrap_or(false)
+                        && independent(c, &mut originals, &refs[k], k, first, p, balances[k])
+                            .unwrap_or(false)
                 });
                 let single = parent.is_some_and(|k| {
                     journal
@@ -1069,14 +1076,61 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                 let exact = original_zero(c, code, first, until, p, cover, &r[2])?;
                 let clean=!c.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=?1 AND p/100=?2 AND (cover<0 OR opening!=0 OR closing!=0)
                  UNION ALL SELECT 1 FROM issues WHERE code=?1 AND p/100=?2 AND status IN ('有差异','待核实') AND item NOT IN ('账表发生核对','跨年衔接','辅助跨年衔接','年初依据','年初冲突','期末冲突'))",params![code,p/100],|x|x.get::<_,bool>(0))?;
-                let proof = [
-                    reliable,
-                    exact,
-                    clean && complete,
-                    original,
-                    known,
-                    single && original && clean,
-                ];
+                // 缺上级但仍有兄弟科目时，整表平衡不能替代上级独立取证。
+                let proof = if parent.is_none() {
+                    let root = super::balance::ancestors(code).next().unwrap_or(code);
+                    let absent = !c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND p/100=?1/100
+                         AND (code=?3 OR (code>?3 AND code<?3||char(1114111) AND is_child_code(?3,code)))
+                         AND ((p=?1 AND firstp=?2) OR cover<0 OR opening<>0 OR closing<>0))",
+                        params![p, first, root], |r| r.get::<_,bool>(0))?;
+                    if absent && reliable && !uncovered && verified.is_none() {
+                        let balanced = c.query_row(
+                            "SELECT count(DISTINCT item)=3 AND min(status='已相符') FROM issues
+                             WHERE p=?1 AND json_extract(evidence,'$.from')=?2
+                             AND item IN ('余额表期初平衡','余额表发生平衡','余额表期末平衡')",
+                            params![p, first],
+                            |r| r.get::<_, bool>(0),
+                        )?;
+                        let conflict = c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND p=?1 AND firstp=?2
+                                AND (cover<>?3 OR included<>?4)
+                             UNION ALL SELECT 1 FROM issues WHERE p/100=?1/100 AND (
+                                (item IN ('年初冲突','期末冲突') AND json_extract(evidence,'$.kind')='B')
+                                OR (p=?1 AND item LIKE '余额表%平衡' AND status<>'已相符')
+                                OR (p=?1 AND item='科目余额变动' AND json_extract(evidence,'$.kind')='B'))
+                             UNION ALL SELECT 1 FROM entries WHERE k='B' AND p BETWEEN ?1+1 AND ?5
+                                AND (p>?3 OR rawp<>CAST(p AS TEXT))
+                                AND rawp NOT IN (SELECT value FROM json_each(?4)))",
+                            params![p, first, cover, r[2], until], |r| r.get::<_,bool>(0))?;
+                        verified = Some(
+                            balanced
+                                && !conflict
+                                && controls.values().all(|x| x.1)
+                                && balances.iter().all(|(k, &amount)| {
+                                    independent(c, &mut originals, &refs[k], k, first, p, amount)
+                                        .unwrap_or(false)
+                                }),
+                        );
+                    }
+                    [
+                        reliable && !uncovered,
+                        exact,
+                        clean,
+                        absent && verified == Some(true),
+                        known,
+                        absent,
+                    ]
+                } else {
+                    [
+                        reliable,
+                        exact,
+                        clean && complete,
+                        original,
+                        known,
+                        single && original && clean,
+                    ]
+                };
                 ev["proof"] = json!(proof);
                 ev["parent"] = json!(parent);
                 ev["control"] = json!(parent.map(|k| controls[k].0));
@@ -1091,7 +1145,11 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                         p,
                         "红冲归零",
                         "说明",
-                        "上级原表扣除其余下级，唯一期初及期末余数均为零",
+                        if parent.is_none() {
+                            "原表未列·红冲归零，整棵一级科目未列且原表三项平衡"
+                        } else {
+                            "上级原表扣除其余下级，唯一期初及期末余数均为零"
+                        },
                         code,
                         ev.clone(),
                     )?;

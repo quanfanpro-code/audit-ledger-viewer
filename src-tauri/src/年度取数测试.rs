@@ -1136,3 +1136,370 @@ fn 真实借贷不平和父子差额分别告警() {
     assert_eq!(t["parentChildDiff"][0]["code"], "1002");
     assert_eq!(t["parentChildDiff"][0]["dr"], "2.00");
 }
+
+fn 整棵红冲(月: i64, 情形: &str) -> Connection {
+    let mut c = fresh();
+    let 单月 = 月 == 10;
+    let mut j = String::from("期间,日期,凭证号,科目编码,科目名称,借方,贷方");
+    for m in (if 单月 { 月 } else { 1 })..=月 {
+        if 情形 == "缺月" && m == 3 {
+            continue;
+        }
+        j.push_str(&format!("\n2026{m:02},2026{m:02}01,1,1002,银行存款,1,0\n2026{m:02},2026{m:02}01,1,6001,主营业务收入,0,1"));
+    }
+    for (m, v, n) in [
+        (if 单月 { 10 } else { 9 }, 2, "595.95"),
+        (
+            10,
+            3,
+            if 情形 == "差一分" {
+                "-595.94"
+            } else {
+                "-595.95"
+            },
+        ),
+    ] {
+        j.push_str(&format!("\n2026{m:02},2026{m:02}02,{v},1473.02.01,合同资产_外部_经营应收账款,{n},0\n2026{m:02},2026{m:02}02,{v},1002,银行存款,0,{n}"));
+    }
+    if 情形 == "未覆盖调整" {
+        j.push_str("\n2026-AA,20261231,4,1473.02.01,合同资产_外部_经营应收账款,1,0\n2026-AA,20261231,4,1002,银行存款,0,1");
+    }
+    if 情形.is_empty() && 月 == 11 {
+        j.push_str(
+            "
+202609,20260903,5,1406,发出商品,25,0
+202609,20260903,5,1002,银行存款,0,25
+202610,20261003,6,1406,发出商品,-25,0
+202610,20261003,6,1002,银行存款,0,-25",
+        );
+    }
+    let n = if 单月 { 1 } else { 月 };
+    let fields = if 单月 {
+        "期初余额,借方发生额,贷方发生额"
+    } else {
+        "年初余额,累计借方,累计贷方"
+    };
+    let opening = if 情形 == "期初不平" {
+        "1"
+    } else if 情形 == "不完整" {
+        ""
+    } else {
+        "0"
+    };
+    let closing = n + i64::from(情形 == "期末不平");
+    let dr = n + i64::from(情形 == "发生不平");
+    let b = format!("期间,科目编码,科目名称,{fields},期末余额\n2026{月},1002,银行存款,{opening},{dr},0,{closing}\n2026{月},6001,主营业务收入,0,0,{n},-{n}");
+    save(&mut c, vec![sheet("序时账", &j), sheet("余额不含调整", &b)]);
+    c
+}
+
+#[test]
+fn 整棵未列红冲在累计全年和单月均核平() {
+    for 月 in [11, 12, 10] {
+        let c = 整棵红冲(月, "");
+        let from = if 月 == 10 { 202610 } else { 202601 };
+        let to = 202600 + 月;
+        let t = query(
+            &c,
+            &Query {
+                from,
+                to,
+                level: 99,
+                ..q("余额")
+            },
+        )
+        .unwrap();
+        for code in ["1473", "1473.02", "1473.02.01"]
+            .into_iter()
+            .chain((月 == 11).then_some("1406"))
+        {
+            let r = t.rows.iter().find(|r| r[0] == code).unwrap();
+            assert_eq!((&r[5][..], &r[9][..]), ("0.00", "0.00"), "{月} {r:?}");
+            assert!(r[13].contains("原表未列·红冲归零"), "{r:?}");
+        }
+        let totals = &t.info()["fullTotals"];
+        for k in ["openingBalanced", "movementBalanced", "closingBalanced"] {
+            assert_eq!(totals[k], true, "{totals}");
+        }
+        assert_eq!(totals["parentChildUnchecked"], json!([]));
+        let detail = query(
+            &c,
+            &Query {
+                from,
+                to,
+                code: "1473.02.01".into(),
+                ..q("明细")
+            },
+        )
+        .unwrap();
+        assert_eq!(detail.ids.first().unwrap().1, Some(5959500));
+        assert_eq!(detail.ids.last().unwrap().1, Some(0));
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM issues WHERE item='红冲归零' AND code='1473.02.01'"
+            ),
+            1
+        );
+    }
+}
+
+#[test]
+fn 旧账重开复核未列分支且按原始月续算红冲() {
+    let c = 整棵红冲(11, "旧账");
+    let path = PathBuf::from(c.path().unwrap());
+    c.execute_batch("DELETE FROM config WHERE key='按整棵未列科目复核红冲';
+        DELETE FROM issues WHERE item='红冲归零';
+        UPDATE issues SET status='待核实',result='未匹配',evidence=json_set(evidence,'$.balanceZero',0)
+        WHERE item='账表发生核对' AND code='1473.02.01'").unwrap();
+    drop(c);
+    let c = db::open(&path).unwrap();
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM issues WHERE item='红冲归零'"),
+        1
+    );
+    for (m, bal) in [("202609", 5959500), ("202610", 0)] {
+        let detail = query(
+            &c,
+            &Query {
+                raw_period: m.into(),
+                code: "1473.02.01".into(),
+                exact_code: true,
+                ..q("明细")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            detail.ids.last().unwrap().1,
+            Some(bal),
+            "{m} {}",
+            detail.note
+        );
+    }
+}
+
+#[test]
+fn 整棵未列红冲缺依据或差一分仍报警() {
+    for 情形 in [
+        "期初不平",
+        "期末不平",
+        "发生不平",
+        "不完整",
+        "缺月",
+        "未覆盖调整",
+        "差一分",
+        "原表丢失",
+        "来源冲突",
+        "跨表年初冲突",
+        "一级另有余额",
+    ] {
+        let c = 整棵红冲(12, 情形);
+        if 情形 == "原表丢失" {
+            c.execute_batch(
+                "UPDATE sources SET raw=NULL WHERE id IN(SELECT src FROM entries WHERE k='B')",
+            )
+            .unwrap();
+        }
+        if 情形 == "一级另有余额" {
+            c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,opening,dr,cr,closing,src,line,qty,unit,price)
+                SELECT k,202601,'202601',202601,0,'1473','合同资产',10000,0,0,10000,src,line,'','',''
+                FROM entries WHERE k='B' AND code='1002'").unwrap();
+        }
+        if 情形 == "跨表年初冲突" {
+            c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,cover,code,name,opening,dr,cr,closing,src,line,qty,unit,price)
+                SELECT k,202601,'202601',202601,0,code,name,10000,10000,0,20000,src,line,'','',''
+                FROM entries WHERE k='B' AND code='1002'").unwrap();
+        }
+        if 情形 == "来源冲突" {
+            c.execute_batch("UPDATE entries SET cover=-1 WHERE k='B' AND code='1002'")
+                .unwrap();
+        }
+        db::audit::refresh_where(&c, "1").unwrap();
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM issues WHERE item='红冲归零'"),
+            0,
+            "{情形}"
+        );
+        let t = query(
+            &c,
+            &Query {
+                from: 202601,
+                to: 202612,
+                level: 99,
+                ..q("余额")
+            },
+        )
+        .unwrap();
+        let r = t.rows.iter().find(|r| r[0] == "1473.02.01").unwrap();
+        assert!(r[5].is_empty() && r[9].is_empty(), "{情形} {r:?}");
+        assert!(
+            t.info()["fullTotals"]["openingBalanced"].is_null(),
+            "{情形}"
+        );
+    }
+}
+
+#[test]
+fn 明确备抵归属仅限本制度且笼统坏账仍待核() {
+    let cases = [
+        ("无形资产累计摊销", "无形资产"),
+        ("固定资产累计折旧", "固定资产"),
+        ("投资性房地产累计折旧", "投资性房地产"),
+        ("投资性房地产累计摊销", "投资性房地产"),
+        ("投资性房地产减值准备", "投资性房地产"),
+        ("长期股权投资减值准备", "长期股权投资"),
+        ("在建工程减值准备", "在建工程"),
+        ("商誉减值准备", "商誉"),
+        ("商品进销差价", "存货"),
+        ("材料成本差异", "存货"),
+        ("工程物资减值准备", "工程物资"),
+        ("生产性生物资产累计折旧", "生产性生物资产"),
+        ("生产性生物资产减值准备", "生产性生物资产"),
+        ("债权投资减值准备", "债权投资"),
+        ("持有至到期投资减值准备", "持有至到期投资"),
+        ("可供出售金融资产减值准备", "可供出售金融资产"),
+        ("坏账准备_应收款坏账准备", ""),
+    ];
+    let rows = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| format!("202601,{},{name},-1,0,0,-1", 1900 + i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for v in ["一般企业·新准则", "一般企业·旧准则"] {
+        let r = 映射报表(v, &rows, 202601);
+        for (i, (name, item)) in cases.iter().enumerate() {
+            let code = (1900 + i).to_string();
+            let available = !r["catalog"][item].is_null();
+            assert_eq!(
+                r["pending"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["code"] == code),
+                !available,
+                "{v} {name}"
+            );
+            if available {
+                assert_eq!(r["accounts"][&code]["item"], *item, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn 快速归属保存校验修订号末级和方向并兼容原预览() {
+    let mut c = 年账();
+    let mut a =
+        json!({"year":2026,"version":"一般企业·新准则","patch":{"1002.01":"存货"},"fast":true});
+    let preview = reports::preview_mapping_change(&mut c, &a).unwrap();
+    assert!(preview["changes"].is_array() && preview.get("profitDelta").is_some());
+    a["baseRev"] = preview["baseRev"].clone();
+    for bad in [
+        json!({"1002":"存货"}),
+        json!({"9999":"存货"}),
+        json!({"1002.01":{"item":"存货","side":0,"kind":"资产","show":1,"add":1}}),
+    ] {
+        let mut b = a.clone();
+        b["patch"] = bad;
+        assert!(reports::patch_mapping(&mut c, &b).is_err());
+    }
+    let start = Instant::now();
+    let saved = reports::patch_mapping(&mut c, &a).unwrap();
+    eprintln!("快速保存耗时 {:?}", start.elapsed());
+    assert_ne!(saved["baseRev"], a["baseRev"]);
+    assert_eq!(
+        saved,
+        json!({"year":2026,"version":a["version"],"baseRev":saved["baseRev"]})
+    );
+    assert!(reports::patch_mapping(&mut c, &a)
+        .unwrap_err()
+        .to_string()
+        .contains("映射已变化"));
+    let report = reports::run(
+        &mut c,
+        &json!({"version":a["version"],"from":202601,"to":202612,"readOnly":true}),
+    )
+    .unwrap();
+    assert_eq!(report["accounts"]["1002.01"]["item"], "存货");
+    let slow = json!({"year":2026,"version":a["version"],"baseRev":saved["baseRev"],"patch":{"1002.01":"恢复默认"}});
+    let old = reports::patch_mapping(&mut c, &slow).unwrap();
+    assert!(old["changes"].is_array() && old.get("profitDelta").is_some());
+}
+
+#[test]
+fn 分析切表共用基础报表且修订后重新取数() {
+    let mut s = workspace::Session::default();
+    s.db = Some(年账());
+    let desk = workspace::Desk::default();
+    let a = json!({"tabId":"甲","from":202601,"to":202612,"kind":0});
+    let first = s.act("finance", a.clone(), &desk).unwrap();
+    let (base, suite) = s.cached_analysis().unwrap();
+    for kind in [3, 4] {
+        let mut b = a.clone();
+        b["kind"] = json!(kind);
+        s.act("finance", b, &desk).unwrap();
+        assert!(Arc::ptr_eq(&base, &s.cached_analysis().unwrap().0));
+    }
+    let mut b = a.clone();
+    b["tabId"] = json!("乙");
+    let again = s.act("finance", b, &desk).unwrap();
+    assert!(Arc::ptr_eq(&suite, &s.cached_analysis().unwrap().1));
+    assert_ne!(first["ticket"], again["ticket"]);
+    let i = again["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|x| x == "货币资金")
+        .unwrap();
+    let cell = &again["rows"][i][0];
+    assert_eq!(cell[1], 220.0);
+    let explain = json!({"tabId":"乙","ticket":again["ticket"],"index":cell[0]});
+    assert!(
+        !s.act("explain", explain.clone(), &desk).unwrap()["sources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(analysis::excel::render(
+        &suite.graph,
+        &suite.sheets,
+        &json!({"exportScope":"整表"}),
+        |_| Ok(())
+    )
+    .unwrap()
+    .starts_with(b"PK"));
+    let mut refresh = a.clone();
+    refresh["force"] = json!(true);
+    s.act("finance", refresh, &desk).unwrap();
+    let (updated, fresh) = s.cached_analysis().unwrap();
+    assert!(!Arc::ptr_eq(&base, &updated) && !Arc::ptr_eq(&suite, &fresh));
+    let report = s
+        .act(
+            "reports",
+            json!({"from":202601,"to":202612,"readOnly":true}),
+            &desk,
+        )
+        .unwrap();
+    s.act("patchMapping",json!({"year":2026,"version":report["version"],"baseRev":report["baseRev"],"patch":{"1002.01":"存货"},"fast":true}),&desk).unwrap();
+    assert!(s.cached_analysis().is_none());
+    assert!(s.act("explain", explain, &desk).is_err());
+    let changed = s.act("finance", a.clone(), &desk).unwrap();
+    assert_ne!(changed["revision"], first["revision"]);
+    let i = changed["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|x| x == "存货")
+        .unwrap();
+    assert_eq!(changed["rows"][i][0][1], 220.0);
+    s.act("analysisPrefs", json!({"save":true,"alerts":true}), &desk)
+        .unwrap();
+    assert!(s.cached_analysis().is_none());
+    assert_ne!(
+        s.act("finance", a, &desk).unwrap()["revision"],
+        changed["revision"]
+    );
+    s.act("close", json!({}), &desk).unwrap();
+    assert!(s.cached_analysis().is_none());
+}

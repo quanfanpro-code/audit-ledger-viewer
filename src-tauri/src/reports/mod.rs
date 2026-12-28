@@ -206,6 +206,28 @@ pub fn allowance(s: &str) -> bool {
         || s.contains("合同资产减值准备"))
 }
 
+fn contra_asset(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "固定资产累计折旧" => "固定资产",
+        "无形资产累计摊销" => "无形资产",
+        "投资性房地产累计折旧" | "投资性房地产累计摊销" | "投资性房地产减值准备" => {
+            "投资性房地产"
+        }
+        "在建工程减值准备" => "在建工程",
+        "工程物资减值准备" => "工程物资",
+        "生产性生物资产累计折旧" | "生产性生物资产减值准备" => {
+            "生产性生物资产"
+        }
+        "长期股权投资减值准备" => "长期股权投资",
+        "商誉减值准备" => "商誉",
+        "债权投资减值准备" => "债权投资",
+        "持有至到期投资减值准备" => "持有至到期投资",
+        "可供出售金融资产减值准备" => "可供出售金融资产",
+        "商品进销差价" | "材料成本差异" => "存货",
+        _ => return None,
+    })
+}
+
 fn default_rule(m: &Catalog, s: &str, v: &str) -> Option<Rule> {
     if allowance(s) {
         // 只抵减明细明确指向的资产。不能用科目编码猜测准备归属。
@@ -279,7 +301,7 @@ fn default_rule(m: &Catalog, s: &str, v: &str) -> Option<Rule> {
                 "非限定性净资产"
             }
         }
-        _ => n,
+        _ => contra_asset(n).unwrap_or(n),
     };
     m.get(name).cloned()
 }
@@ -349,6 +371,7 @@ fn is_balance_only(cat: &Catalog, code: &str, name: &str, v: &str) -> bool {
 }
 fn infer_by_code(code: &str, name: &str) -> bool {
     if allowance(name)
+        || contra_asset(root(name)).is_some()
         || matches!(
             root(name),
             "合同履约成本"
@@ -1927,7 +1950,7 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
     let to = a["to"].as_i64().unwrap_or(y * 100 + 12);
     ensure!(from / 100 == y && to / 100 == y, "映射期间与年度不符");
     let mut req = json!({"from":from,"to":to,"version":v,"readOnly":true});
-    let before = run_inner(&tx, &req)?;
+    let fast = save && a["fast"] == true;
     let mut cfg = config(&tx, y, v)?;
     let original = serde_json::to_string(&cfg)?;
     let cat = catalog(v);
@@ -1965,6 +1988,15 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
         }
     }
     ensure!(!patch.is_empty(), "请选择映射");
+    let before = if fast {
+        ensure!(
+            from <= to && from % 100 >= 1 && to % 100 <= 12,
+            "报表请选择同一年度内有效月份"
+        );
+        json!({"names":balance::mapping_names(&tx, to, patch.keys().copied())?})
+    } else {
+        run_inner(&tx, &req)?
+    };
     for (code, value) in patch {
         let name = before["names"][code]
             .as_str()
@@ -1999,8 +2031,26 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
         cfg.maps.insert(code.into(), rule);
         cfg.map_names.insert(code.into(), name.into());
     }
-    req["settings"] = json!(cfg);
-    let after = run_inner(&tx, &req)?;
+    let after = if fast {
+        Value::Null
+    } else {
+        req["settings"] = json!(cfg);
+        run_inner(&tx, &req)?
+    };
+    if save {
+        let key = format!("表样:{v}:{y}");
+        tx.execute(
+            "INSERT OR IGNORE INTO config VALUES(?,?)",
+            [format!("沿用:{key}"), original],
+        )?;
+        db::put(&tx, &key, &serde_json::to_string(&cfg)?)?;
+        db::put(&tx, &format!("修订:{v}:{y}"), rev.as_str().unwrap())?;
+    }
+    if fast {
+        let result = json!({"year":y,"version":v,"baseRev":revision(&tx,y,v)?});
+        tx.commit()?;
+        return Ok(result);
+    }
     let mut changes = vec![];
     for table in ["balance", "income"] {
         let old = items(&before[table]);
@@ -2010,15 +2060,6 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
                 changes.push(json!({"table":table,"item":k,"before":old.get(k),"after":new.get(k),"formula":cfg.forms.contains_key(k)}));
             }
         }
-    }
-    if save {
-        let key = format!("表样:{v}:{y}");
-        tx.execute(
-            "INSERT OR IGNORE INTO config VALUES(?,?)",
-            [format!("沿用:{key}"), original],
-        )?;
-        db::put(&tx, &key, &serde_json::to_string(&cfg)?)?;
-        db::put(&tx, &format!("修订:{v}:{y}"), rev.as_str().unwrap())?;
     }
     let delta = match (before["profit"].as_str(), after["profit"].as_str()) {
         (Some(x), Some(z)) => val(z)?.checked_sub(val(x)?).map(money),

@@ -11,6 +11,7 @@ const CLOSING_REFRESH: &str = "按序时账补齐零余额明细结转";
 const DIM_RECHECK: &str = "核对原文辅助标记";
 const DIM_REFRESH: &str = "辅助维度转义迁移";
 const CHILD_REFRESH: &str = "三位及四位科目下级结转复核";
+const ZERO_REFRESH: &str = "按整棵未列科目复核红冲";
 const AUDIT_REFRESH: &str = "按统一层级复核体检";
 const QTY_REFRESH: &str = "保留分录缺失数量";
 const EQUITY_REFRESH: &str = "按权益根科目核对结转";
@@ -107,6 +108,7 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
         && setting(db, QTY_REFRESH)? == "1"
         && !pending(db)?
         && !audit_pending(db)?
+        && setting(db, ZERO_REFRESH)? == "1"
     {
         return Ok(());
     }
@@ -139,7 +141,22 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
             prior.restore_adjustments(&tx)?;
         }
         put(&tx, AUDIT_REFRESH, "1")?;
+    } else if setting(&tx, ZERO_REFRESH)? != "1" {
+        // 旧账只重核曾因缺上级而待核的期间。
+        let periods = audit::sets(
+            &tx,
+            "SELECT DISTINCT p FROM issues WHERE item='账表发生核对'
+            AND status='待核实' AND json_extract(evidence,'$.parent') IS NULL
+            AND json_extract(evidence,'$.proof') IS NOT NULL",
+        )?
+        .into_iter()
+        .map(|r| r[0].parse())
+        .collect::<Result<std::collections::BTreeSet<i64>, _>>()?;
+        if !periods.is_empty() {
+            audit::refresh(&tx, &periods)?;
+        }
     }
+    put(&tx, ZERO_REFRESH, "1")?;
     tx.commit()?;
     Ok(())
 }
@@ -225,6 +242,7 @@ fn migrate(db: &mut Connection, upgrade: bool) -> Checked<()> {
     put(&tx, EQUITY_REFRESH, "1")?;
     put(&tx, CHILD_REFRESH, "1")?;
     put(&tx, AUDIT_REFRESH, "1")?;
+    put(&tx, ZERO_REFRESH, "1")?;
     put(&tx, DIM_REFRESH, "1")?;
     put(&tx, DIM_RECHECK, "1")?;
     tx.execute_batch("UPDATE schema_version SET version=7 WHERE id=1")?;

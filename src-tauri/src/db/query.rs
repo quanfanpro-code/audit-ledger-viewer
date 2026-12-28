@@ -1155,9 +1155,13 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                 base.to = to.min(year * 100 + 12);
                 if !is_aux && has_balance {
                     let p = base.from;
-                    let start=c.query_row(&format!("SELECT max(firstp) FROM entries WHERE k='B' AND cover>=0 AND opening IS NOT NULL
-                        AND firstp BETWEEN ?1 AND ?2 AND p/100=?2/100 AND {}", balance::code_filter(q)),
-                        params![year*100+1,p],|r|r.get::<_,Option<i64>>(0))?;
+                    let start=c.query_row(&format!("SELECT max(firstp) FROM (
+                        SELECT firstp FROM entries WHERE k='B' AND cover>=0 AND opening IS NOT NULL
+                        AND firstp BETWEEN ?1 AND ?2 AND p/100=?2/100 AND {scope}
+                        UNION ALL SELECT json_extract(evidence,'$.from') FROM issues WHERE ?3 AND item='红冲归零'
+                        AND p BETWEEN ?2 AND ?1+11 AND json_extract(evidence,'$.balanceZero')=1
+                        AND json_extract(evidence,'$.from') BETWEEN ?1 AND ?2 AND {scope})", scope=balance::code_filter(q)),
+                        params![year*100+1,p,target.is_some()],|r|r.get::<_,Option<i64>>(0))?;
                     if target.is_some() && start.is_none() {
                         t.note = "缺少可靠期初，逐笔余额留空".into();
                         continue;

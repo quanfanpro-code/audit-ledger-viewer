@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useLayoutEffect, useRef } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { allowedItems, call } from '../Import'
 import { useAccounts, amount } from '../format'
@@ -66,7 +66,10 @@ export function useMapping() {
     wait(true)
     warn('')
     try {
-      const r = await call<Preview>('patchMapping', req)
+      const r = await call<{ baseRev: string }>('patchMapping', {
+        ...req,
+        fast: true,
+      })
       set(inverse ? { ...req, baseRev: r.baseRev, patch: inverse } : undefined)
       return true
     } catch (e) {
@@ -110,7 +113,22 @@ export function Mapping({
     [preview, set] = useState<Preview>(),
     [error, warn] = useState('')
   const account = useAccounts()
+  const [filter, search] = useState('')
   const choices = optionsFor(r, codes)
+  const ordered = new Set([...r.balance, ...r.income].map(([name]) => name))
+  for (const name of choices) ordered.add(name)
+  const matches = [...ordered].filter(
+    (name) => choices.includes(name) && name.includes(filter.trim()),
+  )
+  const suggested = r.accounts[codes[0]]?.item
+  const recommend =
+    matches.includes(suggested) &&
+    codes.every(
+      (code) => !r.settings.maps[code] && r.accounts[code]?.item === suggested,
+    )
+  const groups = ['资产', '负债', '权益', '收入', '费用']
+  const seq = useRef(0)
+  const [previewing, setPreviewing] = useState(false)
   const pending = new Set(r.pending.map((a) => a.code))
   const key = codes.join(',')
   type Rule = Report['accounts'][string]
@@ -121,30 +139,45 @@ export function Mapping({
     const base = old?.item === item ? old : rule
     return { code, item: base && rule ? { ...base, item, ...custom } : item }
   })
-  useEffect(() => {
-    let live = true
+  useLayoutEffect(() => {
     set(undefined)
     warn('')
-    if (item)
-      call<Preview>('previewMapping', { year, from, to, version, patch })
-        .then((v) => {
-          if (live) {
-            if (v.baseRev !== r.baseRev) warn('映射已变化，请刷新后重新预览')
-            else set(v)
-          }
-        })
-        .catch((e) => live && warn(String(e)))
+    setPreviewing(false)
     return () => {
-      live = false
+      seq.current++
     }
   }, [item, key, r, custom])
+  async function previewImpact() {
+    const id = ++seq.current
+    warn('')
+    setPreviewing(true)
+    try {
+      const v = await call<Preview>('previewMapping', {
+        year,
+        from,
+        to,
+        version,
+        patch,
+      })
+      if (id !== seq.current) return
+      if (v.baseRev !== r.baseRev) warn('映射已变化，请刷新后重新预览')
+      else set(v)
+    } catch (e) {
+      if (id === seq.current) warn(String(e))
+    } finally {
+      if (id === seq.current) setPreviewing(false)
+    }
+  }
   async function prior() {
+    const id = ++seq.current
+    setPreviewing(false)
     try {
       const x = await call<Report>('reports', {
         from: (year - 1) * 100 + 1,
         to: (year - 1) * 100 + 12,
         readOnly: true,
       })
+      if (id !== seq.current) return
       const old = x.accounts[codes[0]]?.item
       if (
         !old ||
@@ -157,7 +190,7 @@ export function Mapping({
       change({})
       choose(old)
     } catch (e) {
-      warn(String(e))
+      if (id === seq.current) warn(String(e))
     }
   }
   return (
@@ -174,6 +207,19 @@ export function Mapping({
         ))}
       </div>
       <div className="pair">
+        <input
+          type="search"
+          aria-label="筛选报表项目"
+          placeholder="筛选报表项目"
+          value={filter}
+          onChange={(e) => search(e.target.value)}
+        />
+        <span role="status">
+          {filter.trim() &&
+            (matches.length === 1 ? matches[0] : `匹配 ${matches.length} 项`)}
+        </span>
+      </div>
+      <div className="pair">
         归入项目
         <select
           aria-label="归入项目"
@@ -183,11 +229,44 @@ export function Mapping({
             choose(e.target.value)
           }}
         >
-          {['', '恢复默认', '取消映射', ...choices].map((k) => (
+          {['', '恢复默认', '取消映射'].map((k) => (
             <option value={k} key={k}>
               {k || '请选择报表项目'}
             </option>
           ))}
+          {rule && !matches.includes(item) && (
+            <option hidden value={item}>
+              {item}
+            </option>
+          )}
+          {recommend && (
+            <optgroup label="推荐">
+              <option value={suggested}>{suggested}</option>
+            </optgroup>
+          )}
+          {groups.map((kind) => {
+            const items = matches.filter(
+              (name) => r.catalog[name].kind === kind,
+            )
+            return (
+              items.length > 0 && (
+                <optgroup
+                  key={kind}
+                  label={
+                    kind === '权益' && version.startsWith('民非')
+                      ? '净资产'
+                      : kind
+                  }
+                >
+                  {items.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </optgroup>
+              )
+            )
+          })}
         </select>
       </div>
       <div className="bar">
@@ -228,6 +307,38 @@ export function Mapping({
         <button onClick={() => choose('恢复默认')}>恢复默认</button>
         <button onClick={() => choose('取消映射')}>取消映射</button>
       </div>
+      {item && (
+        <div className="bar">
+          <button
+            className="primary"
+            disabled={actions.busy}
+            onClick={async () => {
+              if (
+                await actions.save(
+                  {
+                    year,
+                    from,
+                    to,
+                    version,
+                    patch,
+                    baseRev: preview?.baseRev ?? r.baseRev,
+                  },
+                  codes.map((code) => ({
+                    code,
+                    item: r.settings.maps[code] ?? null,
+                  })),
+                )
+              )
+                done()
+            }}
+          >
+            确认修改
+          </button>
+          <button disabled={previewing || actions.busy} onClick={previewImpact}>
+            {previewing ? '预览中…' : '预览影响'}
+          </button>
+        </div>
+      )}
       {error && <div className="fault">{error}</div>}
       {preview && (
         <>
@@ -249,24 +360,6 @@ export function Mapping({
             <b>净利润影响</b>
             <Money v={preview.profitDelta} />
           </div>
-          <button
-            className="primary"
-            disabled={actions.busy}
-            onClick={async () => {
-              if (
-                await actions.save(
-                  { year, from, to, version, patch, baseRev: preview.baseRev },
-                  codes.map((code) => ({
-                    code,
-                    item: r.settings.maps[code] ?? null,
-                  })),
-                )
-              )
-                done()
-            }}
-          >
-            确认修改
-          </button>
         </>
       )}
       {actions.error && <div className="fault">{actions.error}</div>}

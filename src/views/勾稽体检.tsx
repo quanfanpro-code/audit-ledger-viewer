@@ -1128,14 +1128,14 @@ export function Checks(p: Props) {
           <p>{checkText(selected[2])}</p>
           {selected.proof && (
             <p>
-              独立上级 {selected.parent}　
+              {selected.parent ? '独立上级 ' + selected.parent : '一级分支核对'}　
               {[
                 '期间完整',
                 '借贷各自归零',
                 '无其他未决差异',
-                '上级四项相符',
+                selected.parent ? '上级四项相符' : '原表完整且三项平衡',
                 '结转明确',
-                '余额独立证实',
+                selected.parent ? '余额独立证实' : '整棵一级科目未列',
               ]
                 .map(
                   (k, i) => k + ' ' + (selected.proof![i] ? '通过' : '未通过'),
