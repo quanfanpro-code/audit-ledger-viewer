@@ -59,7 +59,7 @@ export function withPeriods(
 }
 
 // 多年接口按同一月份区间查询。残年独立查询，再按最新表样并入历史专属项目。
-async function read(periods: Years, reclass?: boolean) {
+export async function readReports(periods: Years, reclass?: boolean) {
   const groups = new Map<string, typeof periods>()
   for (const p of periods) {
     const key = p.fromMonth + '-' + p.toMonth
@@ -233,7 +233,7 @@ export const Statements = withPeriods((p) => {
     warn('')
     set(undefined)
     sessionStorage.setItem(key, years.join(','))
-    read(
+    readReports(
       all.filter((x) => years.includes(x.year)),
       p.override,
     )

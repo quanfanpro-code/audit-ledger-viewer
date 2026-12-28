@@ -1,11 +1,12 @@
 import { useAccounts } from '../format'
-import { useState, useEffect } from 'react'
+import { Fragment, useState, useEffect } from 'react'
 import type { Report } from '../Stage'
 import { call, type History } from '../Import'
 import { Mapping, useMapping, Money } from '../components/报表归属'
 import { readAll, type Info } from '../Workspace'
 import { Drawer } from '../components/Drawer'
-import { withPeriods } from './财务报表'
+import { readReports, withPeriods } from './财务报表'
+import { decimal4, project, units4 } from './科目余额表'
 export function Dimensions({ inline = false }: { inline?: boolean }) {
   const account = useAccounts()
   type Item = {
@@ -111,7 +112,9 @@ export const RulesCenter = withPeriods((p) => {
     [codes, mark] = useState<string[]>([]),
     [edit, show] = useState(false),
     [error, warn] = useState(''),
-    [q, find] = useState('')
+    [q, find] = useState(''),
+    [onlyPending, filterPending] = useState(false),
+    [expanded, expand] = useState<Set<string>>()
   const [name, label] = useState(''),
     [formula, write] = useState(''),
     [pending, preview] = useState<Report>(),
@@ -127,24 +130,27 @@ export const RulesCenter = withPeriods((p) => {
     [alias, rename] = useState(''),
     [limit, threshold] = useState(20)
   const [balances, put] = useState(new Map<string, string[]>())
+  const r = data.find((r) => r.year === year)
+  const coverage = r?.coverage
   useEffect(() => {
-    if (!p.visible || group !== 1) return
+    if (!p.visible || group !== 1 || !coverage) return
     let live = true
     const tabId = p.tabId + '-balance'
     put(new Map())
     call<Info>('query', {
       tabId,
-      q: { page: '余额', from: year * 100 + 1, to: year * 100 + 12, level: 99 },
+      q: { page: '余额', from: coverage.from, to: coverage.to, level: 99 },
     })
       .then(async (info) => {
-        const at = (key: string) => info.colKeys!.indexOf(key)
+        const keys = info.colKeys!
+        const fields = ['opening', 'dr', 'cr', 'closing']
         const list = await readAll(tabId, info)
         if (live)
           put(
             new Map(
-              list.map((x) => [
-                x[at('code')],
-                ['opening', 'dr', 'cr', 'closing'].map((k) => x[at(k)]),
+              list.map((x, i) => [
+                x[keys.indexOf('code')],
+                project(x, keys, fields, i, true),
               ]),
             ),
           )
@@ -153,7 +159,7 @@ export const RulesCenter = withPeriods((p) => {
     return () => {
       live = false
     }
-  }, [year, group, p.revision, p.visible])
+  }, [coverage?.from, coverage?.to, group, p.revision, p.visible, p.tabId])
   const actions = useMapping()
   const [src, source] = useState(''),
     [dir, direction] = useState(-1),
@@ -161,9 +167,7 @@ export const RulesCenter = withPeriods((p) => {
   useEffect(() => {
     let live = true
     if (p.visible) {
-      call<{ columns: (Report & { year: number })[] }>('reportsMultiYear', {
-        years: years.map((x) => x.year),
-      })
+      readReports(years)
         .then((x) => live && set(x.columns))
         .catch((e) => live && warn(String(e)))
       call<History>('history')
@@ -182,31 +186,111 @@ export const RulesCenter = withPeriods((p) => {
       live = false
     }
   }, [p.revision, p.visible])
-  const r = data.find((r) => r.year === year)
   if (!r) return <div className="stage">{error || '正在读取规则…'}</div>
-  const cfg = r.settings,
-    from = year * 100 + 1,
-    to = year * 100 + 12
+  const cfg = r.settings
+  const { from, to } = r.coverage
   const amounts = new Map(r.pending.map((x) => [x.code, x]))
-  const weight = (k: string) => {
+  const values = (k: string) => {
     const a = amounts.get(k)
     return a
-      ? Math.max(
-          ...[a.opening, a.closing, a.dr, a.cr].map((v) => Math.abs(Number(v))),
-        )
-      : 0
+      ? [a.opening, a.dr, a.cr, a.closing]
+      : (balances.get(k) ?? [null, null, null, null])
   }
-  const names = Object.keys(r.names)
-    .filter(
-      (c) =>
-        (c + r.names[c]).includes(q) ||
-        account.label(c, r.names[c]).includes(q),
+  const attribution = (k: string) =>
+    r.accounts[k]?.item || (amounts.has(k) ? '待映射' : '余额为零 · 免映射')
+  type Root = {
+    code: string
+    name: string
+    leaves: string[]
+    count: number
+    pending: number
+    weight: number
+  }
+  const roots = new Map<string, Root>()
+  for (const k of group === 1 ? Object.keys(r.names) : []) {
+    const info = account.rootInfo(k)
+    let root = roots.get(info.code)
+    if (!root) {
+      root = { ...info, leaves: [], count: 0, pending: 0, weight: 0 }
+      roots.set(info.code, root)
+    }
+    root.count++
+    if (onlyPending && !amounts.has(k)) continue
+    if (
+      q &&
+      !info.name.includes(q) &&
+      !account.label(k, r.names[k]).includes(q) &&
+      !(k + r.names[k]).includes(q)
     )
+      continue
+    root.leaves.push(k)
+    if (amounts.has(k)) root.pending++
+    root.weight += Math.max(...values(k).map((v) => Math.abs(Number(v) || 0)))
+  }
+  const visible = [...roots.values()]
+    .filter((g) => g.leaves.length)
     .sort(
       (a, b) =>
-        Number(amounts.has(b)) - Number(amounts.has(a)) ||
-        weight(b) - weight(a),
+        Number(!!b.pending) - Number(!!a.pending) || b.weight - a.weight,
     )
+  const leaves = visible.flatMap((g) => g.leaves)
+  const branches = visible.filter((g) => g.count > 1).map((g) => g.code)
+  const opened = expanded ?? new Set(q || onlyPending ? branches : [])
+  const allOpen = branches.every((code) => opened.has(code))
+  const selected = new Set(codes)
+  function checkbox(keys: string[], label: string) {
+    const count = keys.reduce((n, k) => n + Number(selected.has(k)), 0)
+    return (
+      <input
+        type="checkbox"
+        aria-label={label}
+        disabled={!keys.length}
+        checked={!!count && count === keys.length}
+        ref={(el) => {
+          if (el) el.indeterminate = count > 0 && count < keys.length
+        }}
+        onChange={(e) => {
+          const next = new Set(selected)
+          for (const k of keys) {
+            if (e.target.checked) next.add(k)
+            else next.delete(k)
+          }
+          mark([...next])
+        }}
+      />
+    )
+  }
+  function changeButton(keys: string[]) {
+    return (
+      <button
+        onClick={() => {
+          mark(keys)
+          show(true)
+        }}
+      >
+        改归属
+      </button>
+    )
+  }
+  function cells(keys: string[]) {
+    const rows = keys.map(values)
+    return rows[0].map((v, i) => {
+      if (rows.length > 1) {
+        let total: bigint | undefined
+        for (const row of rows) {
+          const value = row[i]?.replaceAll(',', '')
+          if (value && /^-?\d+(\.\d+)?$/.test(value))
+            total = (total ?? 0n) + units4(value)
+        }
+        v = total === undefined ? null : decimal4(total)
+      }
+      return (
+        <td key={i} className="num">
+          <Money v={v} />
+        </td>
+      )
+    })
+  }
   async function trial(settings: Report['settings']) {
     try {
       warn('')
@@ -333,6 +417,7 @@ export const RulesCenter = withPeriods((p) => {
           onChange={(e) => {
             choose(+e.target.value)
             mark([])
+            expand(undefined)
             remember(undefined)
             write('')
             label('')
@@ -405,13 +490,35 @@ export const RulesCenter = withPeriods((p) => {
         )}
         {group === 1 && (
           <>
-            <div className="bar">
-              <b>报表科目映射</b> 待映射 {r.pending.length} 项
+            <div className="bar mapping-bar">
+              <b>报表科目映射</b> 待映射 {amounts.size} 项
               <input
                 placeholder="搜索科目"
                 value={q}
-                onChange={(e) => find(e.target.value)}
+                onChange={(e) => {
+                  find(e.target.value)
+                  expand(undefined)
+                  mark([])
+                }}
               />
+              <label>
+                <input
+                  type="checkbox"
+                  checked={onlyPending}
+                  onChange={(e) => {
+                    filterPending(e.target.checked)
+                    expand(undefined)
+                    mark([])
+                  }}
+                />
+                只看待映射
+              </label>
+              <button
+                disabled={!branches.length}
+                onClick={() => expand(new Set(allOpen ? [] : branches))}
+              >
+                {branches.length && allOpen ? '全部收起' : '全部展开'}
+              </button>
               <button disabled={!codes.length} onClick={() => show(true)}>
                 批量改归属 {codes.length}
               </button>
@@ -487,10 +594,11 @@ export const RulesCenter = withPeriods((p) => {
                 </div>
               ))}
             </details>
-            <table>
+            <table className="mapping-table">
               <thead>
                 <tr>
-                  {'选择 科目编码 末级科目 期初余额 借方发生 贷方发生 期末余额 归属项目 状态 操作'
+                  <th>{checkbox(leaves, '全选当前筛选科目')}</th>
+                  {'科目编码 科目名称 期初余额 借方发生 贷方发生 期末余额 归属项目 状态 操作'
                     .split(' ')
                     .map((h) => (
                       <th key={h}>{h}</th>
@@ -498,48 +606,72 @@ export const RulesCenter = withPeriods((p) => {
                 </tr>
               </thead>
               <tbody>
-                {names.map((k) => {
-                  const a = amounts.get(k)
+                {visible.map(({ code, name, leaves, count, pending }) => {
+                  const branch = count > 1
+                  const open = opened.has(code)
+                  const items = new Set(leaves.map(attribution))
                   return (
-                    <tr key={k} className={a ? 'bad' : ''}>
-                      <td>
-                        <input
-                          type="checkbox"
-                          checked={codes.includes(k)}
-                          onChange={() =>
-                            mark(
-                              codes.includes(k)
-                                ? codes.filter((x) => x !== k)
-                                : [...codes, k],
-                            )
-                          }
-                        />
-                      </td>
-                      <td>{k}</td>
-                      <td title={account.path(k, r.names[k])}>
-                        {account.name(k, r.names[k])}
-                      </td>
-                      {(a
-                        ? [a.opening, a.dr, a.cr, a.closing]
-                        : (balances.get(k) ?? Array(4).fill(null))
-                      ).map((v, i) => (
-                        <td key={i} className="num">
-                          <Money v={v} />
-                        </td>
-                      ))}
-                      <td>{r.accounts[k]?.item || '待映射'}</td>
-                      <td>{a ? '待映射' : cfg.maps[k] ? '人工' : '自动'}</td>
-                      <td>
-                        <button
-                          onClick={() => {
-                            mark([k])
-                            show(true)
-                          }}
-                        >
-                          改归属
-                        </button>
-                      </td>
-                    </tr>
+                    <Fragment key={code}>
+                      {branch && (
+                        <tr className="sub">
+                          <td>{checkbox(leaves, '选择整类 ' + code)}</td>
+                          <td>
+                            <button
+                              aria-label={(open ? '收起 ' : '展开 ') + code}
+                              aria-expanded={open}
+                              onClick={() => {
+                                const next = new Set(opened)
+                                if (open) next.delete(code)
+                                else next.add(code)
+                                expand(next)
+                              }}
+                            >
+                              {open ? '−' : '+'}
+                            </button>{' '}
+                            <b>{code}</b>
+                          </td>
+                          <td title={name}>
+                            <b>{name || '一级科目'}</b> · {leaves.length} 个明细
+                          </td>
+                          {cells(leaves)}
+                          <td>
+                            {pending
+                              ? `待映射 ${pending} / ${leaves.length} 项`
+                              : items.size === 1
+                                ? attribution(leaves[0])
+                                : `多项归属（${items.size} 项）`}
+                          </td>
+                          <td className={pending ? 'bad' : ''}>
+                            待映射 {pending}
+                          </td>
+                          <td>{changeButton(leaves)}</td>
+                        </tr>
+                      )}
+                      {(!branch || open) &&
+                        leaves.map((k) => (
+                          <tr key={k} className={amounts.has(k) ? 'bad' : ''}>
+                            <td>{checkbox([k], '选择 ' + k)}</td>
+                            <td className={branch ? 'mapping-child' : ''}>
+                              {k}
+                            </td>
+                            <td title={account.path(k, r.names[k])}>
+                              {account.name(k, r.names[k])}
+                            </td>
+                            {cells([k])}
+                            <td>{attribution(k)}</td>
+                            <td>
+                              {amounts.has(k)
+                                ? '待映射'
+                                : !r.accounts[k]?.item
+                                  ? '免映射'
+                                  : cfg.maps[k]
+                                    ? '人工'
+                                    : '自动'}
+                            </td>
+                            <td>{changeButton([k])}</td>
+                          </tr>
+                        ))}
+                    </Fragment>
                   )
                 })}
               </tbody>

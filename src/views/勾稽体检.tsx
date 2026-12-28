@@ -382,7 +382,9 @@ export function Checks(p: Props) {
   const [rows, set] = useState<Evidence[]>([]),
     [selected, show] = useState<Evidence>(),
     [filter, choose] = useState(''),
-    [checked, mark] = useState<string[]>([]),
+    [batch, mark] = useState<Evidence[]>([]),
+    [allPages, selectAll] = useState(false),
+    [loadingAll, loadAll] = useState(false),
     [confirming, confirm] = useState<Evidence[]>([]),
     [note, edit] = useState(''),
     [saving, save] = useState(false),
@@ -394,6 +396,7 @@ export function Checks(p: Props) {
   const [busy, wait] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
   const version = useRef(p.revision)
+  const scope = useRef(0)
   function refresh() {
     show(undefined)
     summary(undefined)
@@ -573,6 +576,8 @@ export function Checks(p: Props) {
         { revision: p.revision, ...args },
       )
       version.current = detail.revision
+      mark([])
+      selectAll(false)
       confirm([])
       say(revoke ? '已撤销核实' : '核实记录已保存')
       window.dispatchEvent(new CustomEvent('ledger-revision', { detail }))
@@ -622,11 +627,20 @@ export function Checks(p: Props) {
     }
     throw Error(expired)
   }
+  // 搜索结果在本地翻页，也要清掉选区并作废上次的跨页请求。
+  useEffect(() => {
+    mark([])
+    selectAll(false)
+    loadAll(false)
+    confirm([])
+    return () => {
+      scope.current++
+    }
+  }, [overview, item, filter, query, offset, p.visible, p.revision, account])
   useEffect(() => {
     let live = true
     set([])
     next(false)
-    mark([])
     show(undefined)
     if (!item || !p.visible || !overview || overview.revision !== p.revision)
       return
@@ -684,10 +698,41 @@ export function Checks(p: Props) {
   const hasMore = query ? offset + pageSize < rows.length : more
   const selectable = (r: Evidence) =>
     r.ackStatus === (undo ? '已核实' : '待核实')
-  const available = [
-    ...new Map(list.filter(selectable).map((r) => [r.groupKey, r])).values(),
+  const unique = (items: Evidence[]) => [
+    ...new Map(items.filter(selectable).map((r) => [r.groupKey, r])).values(),
   ]
-  const batch = available.filter((r) => checked.includes(r.groupKey))
+  const available = unique(list)
+  const checked = new Set(batch.map((r) => r.groupKey))
+  const pageSelected =
+    !!available.length && available.every((r) => checked.has(r.groupKey))
+  async function readAllPages(review: boolean) {
+    const current = scope.current
+    loadAll(true)
+    say('')
+    try {
+      const { result } = await read(
+        0,
+        true,
+        () =>
+          current === scope.current && version.current === overview!.revision,
+      )
+      if (current !== scope.current) return
+      const items = unique(result)
+      if (!items.length)
+        say(undo ? '当前筛选下没有可撤销事项' : '当前筛选下没有待核实事项')
+      else if (review) startReview(items)
+      else {
+        mark(items)
+        selectAll(true)
+      }
+    } catch (e) {
+      if (current !== scope.current) return
+      if (String(e).includes('账套已更新')) refresh()
+      else say(String(e))
+    } finally {
+      if (current === scope.current) loadAll(false)
+    }
+  }
   const exportHeaders = [
     '核对项目',
     ...headers,
@@ -745,10 +790,16 @@ export function Checks(p: Props) {
         />
         <div className="spacer" />
         <button
-          disabled={!batch.length || saving}
-          onClick={() => (undo ? submit(batch, true) : startReview(batch))}
+          disabled={!batch.length || saving || loadingAll}
+          onClick={() => startReview(batch)}
         >
           {undo ? '批量撤销' : '批量标为已核实'}
+        </button>
+        <button
+          disabled={busy || saving || loadingAll || (!list.length && !offset)}
+          onClick={() => readAllPages(true)}
+        >
+          {undo ? '全部撤销' : '全部标为已核实'}
         </button>
         <button
           disabled={busy}
@@ -785,7 +836,19 @@ export function Checks(p: Props) {
       </div>
       <div className="band">
         {busy ? '读取中…' : '本页 ' + countText(list.length) + ' 项'}
-        {!!batch.length && ' · 已选 ' + countText(batch.length) + ' 项'}
+        {!!batch.length &&
+          (allPages ? ' · 已选全部页共 ' : ' · 已选 ') +
+            countText(batch.length) +
+            ' 项'}
+        {loadingAll
+          ? '正在读取全部页…'
+          : (hasMore || offset > 0) &&
+            pageSelected &&
+            !allPages && (
+              <button disabled={saving} onClick={() => readAllPages(false)}>
+                全选当前筛选全部页
+              </button>
+            )}
         <span>
           {cross
             ? '跨年差额＝本年年初－上年年末，借方为正、贷方为负。'
@@ -812,13 +875,12 @@ export function Checks(p: Props) {
                 <input
                   type="checkbox"
                   aria-label="全选本页"
-                  disabled={!available.length}
-                  checked={!!batch.length && batch.length === available.length}
-                  onChange={(e) =>
-                    mark(
-                      e.target.checked ? available.map((r) => r.groupKey) : [],
-                    )
-                  }
+                  disabled={!available.length || loadingAll}
+                  checked={pageSelected}
+                  onChange={(e) => {
+                    selectAll(false)
+                    mark(e.target.checked ? available : [])
+                  }}
                 />
               </th>
               {headers.map((h) => (
@@ -850,14 +912,16 @@ export function Checks(p: Props) {
                     <input
                       type="checkbox"
                       aria-label={'选择 ' + subject(r)}
-                      checked={checked.includes(r.groupKey)}
-                      onChange={(e) =>
+                      checked={checked.has(r.groupKey)}
+                      disabled={loadingAll}
+                      onChange={(e) => {
+                        selectAll(false)
                         mark(
                           e.target.checked
-                            ? [...checked, r.groupKey]
-                            : checked.filter((k) => k !== r.groupKey),
+                            ? [...batch, r]
+                            : batch.filter((x) => x.groupKey !== r.groupKey),
                         )
-                      }
+                      }}
                     />
                   )}
                 </td>
@@ -902,14 +966,17 @@ export function Checks(p: Props) {
                   )}
                   <button onClick={() => show(r)}>核对依据</button>
                   {r.acked ? (
-                    <button disabled={saving} onClick={() => submit([r], true)}>
+                    <button
+                      disabled={saving || loadingAll}
+                      onClick={() => submit([r], true)}
+                    >
                       撤销
                     </button>
                   ) : (
                     selectable(r) && (
                       <button
                         className="primary"
-                        disabled={saving}
+                        disabled={saving || loadingAll}
                         onClick={() => startReview([r])}
                       >
                         标为已核实
@@ -955,33 +1022,36 @@ export function Checks(p: Props) {
           <form
             onSubmit={(e) => {
               e.preventDefault()
-              void submit(confirming)
+              void submit(confirming, undo)
             }}
           >
-            <h3>标为已核实</h3>
+            <h3>{undo ? '撤销核实' : '标为已核实'}</h3>
             <div>
-              {item} ·{' '}
-              {confirming.length > 1
-                ? countText(confirming.length) + ' 项'
-                : cols(confirming[0])
+              {item} · 共 {countText(confirming.length)} 项
+              {confirming.length === 1 &&
+                ' · ' +
+                  cols(confirming[0])
                     .map((s, i) => displayCell(confirming[0], s, headers[i]))
                     .filter(Boolean)
                     .join(' · ')}
             </div>
-            <label>
-              核实备注（选填）
-              <input
-                autoFocus
-                placeholder="可以留空，直接确定"
-                value={note}
-                onChange={(e) => edit(e.target.value)}
-              />
-            </label>
-            {tags.map((tag) => (
-              <button key={tag} type="button" onClick={() => edit(tag)}>
-                {tag}
-              </button>
-            ))}
+            {!undo && (
+              <label>
+                核实备注（选填）
+                <input
+                  autoFocus
+                  placeholder="可以留空，直接确定"
+                  value={note}
+                  onChange={(e) => edit(e.target.value)}
+                />
+              </label>
+            )}
+            {!undo &&
+              tags.map((tag) => (
+                <button key={tag} type="button" onClick={() => edit(tag)}>
+                  {tag}
+                </button>
+              ))}
             <footer>
               <button type="button" onClick={() => confirm([])}>
                 取消

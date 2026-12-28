@@ -52,6 +52,8 @@ type Preview = {
 }
 type Change = {
   year: number
+  from: number
+  to: number
   version: string
   baseRev: string
   patch: { code: string; item: string | null | Report['accounts'][string] }[]
@@ -101,13 +103,15 @@ export function Mapping({
   actions: ReturnType<typeof useMapping>
   done: () => void
 }) {
-  const year = Math.floor(r.coverage.to / 100),
+  const { from, to } = r.coverage
+  const year = Math.floor(to / 100),
     version = r.version
   const [item, choose] = useState(''),
     [preview, set] = useState<Preview>(),
     [error, warn] = useState('')
   const account = useAccounts()
   const choices = optionsFor(r, codes)
+  const pending = new Set(r.pending.map((a) => a.code))
   const key = codes.join(',')
   type Rule = Report['accounts'][string]
   const [custom, change] = useState<Partial<Rule>>({})
@@ -122,7 +126,7 @@ export function Mapping({
     set(undefined)
     warn('')
     if (item)
-      call<Preview>('previewMapping', { year, version, patch })
+      call<Preview>('previewMapping', { year, from, to, version, patch })
         .then((v) => {
           if (live) {
             if (v.baseRev !== r.baseRev) warn('映射已变化，请刷新后重新预览')
@@ -159,12 +163,16 @@ export function Mapping({
   return (
     <section>
       <h3>修改归属 · 仅影响 {year} 年</h3>
-      {codes.map((c) => (
-        <div key={c} className="pair">
-          <span>{account.label(c, r.names[c])}</span>
-          {r.accounts[c]?.item || '待映射'}
-        </div>
-      ))}
+      {codes.length > 5 && <b>已选 {codes.length} 个科目</b>}
+      <div className={codes.length > 5 ? 'mapping-list' : undefined}>
+        {codes.map((c) => (
+          <div key={c} className="pair">
+            <span>{account.label(c, r.names[c])}</span>
+            {r.accounts[c]?.item ||
+              (pending.has(c) ? '待映射' : '余额为零 · 免映射')}
+          </div>
+        ))}
+      </div>
       <div className="pair">
         归入项目
         <select
@@ -247,7 +255,7 @@ export function Mapping({
             onClick={async () => {
               if (
                 await actions.save(
-                  { year, version, patch, baseRev: preview.baseRev },
+                  { year, from, to, version, patch, baseRev: preview.baseRev },
                   codes.map((code) => ({
                     code,
                     item: r.settings.maps[code] ?? null,

@@ -1,6 +1,7 @@
 .stage {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   flex: 1;
   background: var(--surface, white);
@@ -73,6 +74,7 @@
   max-width: 250px;
 }
 .stage .sheet {
+  min-width: 0;
   overflow: auto;
   flex: 1;
   min-height: 160px;
@@ -506,8 +508,19 @@
 .audit-extra > div {
   padding: 8px 12px;
 }
-.audit-detail .bar {
+.audit-detail .bar,
+.audit-detail .band,
+.center .mapping-bar {
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
+  white-space: normal;
+}
+.audit-detail button {
+  white-space: nowrap;
+}
+.audit-detail .band button {
+  flex: none;
 }
 .audit-detail table :is(td, th) {
   padding: 5px 7px;
@@ -584,6 +597,16 @@
 }
 .center .sheet td {
   max-width: 205px;
+}
+.center .mapping-table .mapping-child {
+  padding-left: 40px;
+}
+.center .mapping-table .sub td {
+  max-width: none;
+}
+.mapping-list {
+  max-height: min(25vh, 180px);
+  overflow: auto;
 }
 
 .finance .sheet tr[aria-current='true'] > td:first-child {

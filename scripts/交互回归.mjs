@@ -63,7 +63,8 @@ before(async () => {
         window.link=null
         const tab=makeTab(name)
         const book={periods,years,start:Object.values(years)[0].from,end:Object.values(years).at(-1).to,revision:1}
-        root.render(<Pane key={tab.id} visible active tab={tab} book={book} updateTab={()=>{}} add={next=>window.link=next.view.q}/>)
+        window.refreshStage=(revision)=>root.render(<Pane key={tab.id} visible active tab={tab} book={{...book,revision}} updateTab={()=>{}} add={next=>window.link=next.view.q}/>)
+        refreshStage(1)
       }
       window.ledger=(patch={})=>{
         window.clip=null
@@ -2395,4 +2396,354 @@ test('升级 凭证查阅支持整行拖拽重排分录与恢复原序', async (
   await page.getByRole('button', { name: '恢复原序' }).click()
   assert.deepEqual(await order(), ['r1', 'r2', 'r3', 'r4'])
   assert.equal(await page.getByRole('button', { name: '恢复原序' }).count(), 0)
+})
+
+async function stageFixture(t, name, setup) {
+  const viewport = page.viewportSize()
+  const styles = []
+  t.after(async () => {
+    await page.evaluate(() => {
+      window.__TAURI_INTERNALS__.invoke = window.originalInvoke
+      window.removeEventListener('ledger-revision', window.refreshFixture)
+    })
+    for (const style of styles) await style.evaluate((el) => el.remove())
+    await page.setViewportSize(viewport)
+  })
+  for (const file of ['style', 'stage', 'workspace'])
+    styles.push(await page.addStyleTag({ path: 'src/' + file + '.css' }))
+  await page.evaluate(() => {
+    window.originalInvoke = window.__TAURI_INTERNALS__.invoke
+    window.writes = []
+    window.refreshFixture = () => refreshStage(1 + writes.length)
+    window.addEventListener('ledger-revision', refreshFixture)
+  })
+  await page.evaluate(setup)
+  await page.evaluate((tab) => {
+    stageView(tab, ['202601', '202611'], { 2026: { from: 202601, to: 202611 } })
+  }, name)
+}
+
+const action = (name) => page.getByRole('button', { name, exact: true })
+const mappingRow = (code) =>
+  page.locator('.center tbody tr').filter({
+    has: page.getByText(code, { exact: true }),
+  })
+async function mappingFixture(t) {
+  await stageFixture(t, '科目映射', () => {
+    const leaves = Array.from({ length: 24 }, (_, i) => [
+      '5501.' + String(i + 1).padStart(2, '0'),
+      '工序' + (i + 1),
+    ])
+    const names = Object.fromEntries([...leaves, ['1002', '银行存款'], ['6999', '零发生']])
+    const catalog = { 存货: { kind: '资产' }, 营业成本: { kind: '费用' } }
+    const maps = {}
+    window.__TAURI_INTERNALS__.invoke = async (cmd, { op, a }) => {
+      calls.push({ op, a })
+      if (op === 'accountNames') return [['5501', '服务成本'], ...Object.entries(names)]
+      if (op === 'history') return { templates: [], batches: [] }
+      if (op === 'analysisPrefs') return { baseRev: 1 }
+      if (op === 'reportsMultiYear') {
+        const coverage = { from: 202600 + (a.fromMonth ?? 1), to: 202600 + (a.toMonth ?? 12) }
+        return {
+          columns: [
+            {
+              year: 2026,
+              coverage,
+              names,
+              catalog,
+              baseRev: String(writes.length),
+              accounts: { 1002: { item: '货币资金' }, 5501.03: { item: '存货' }, ...maps },
+              pending: leaves
+                .slice(0, 2)
+                .filter(([code]) => !maps[code])
+                .map(([code], i) => ({
+                  code,
+                  opening: '0',
+                  dr: '1',
+                  cr: '0',
+                  closing: i ? '0.01' : '90071992547409.91',
+                })),
+              settings: { maps: { ...maps }, forms: {}, groups: [] },
+              version: '一般企业',
+              versions: { 一般企业: [2000, 2099] },
+              income: [],
+              balance: [],
+              trace: [],
+            },
+          ],
+        }
+      }
+      if (op === 'query')
+        return { count: 2, epoch: 1, colKeys: ['code', 'opening', 'dr', 'cr', 'dir', 'closing'] }
+      if (op === 'page')
+        return [
+          ['1002', '2', '3', '1', '借', '4.00'],
+          ['5501.03', '0', '0', '1', '贷', '1.00'],
+        ]
+      if (op === 'patchMapping') {
+        writes.push(a.patch)
+        for (const { code, item } of a.patch) {
+          if (item) maps[code] = item
+          else delete maps[code]
+        }
+      }
+      if (op === 'previewMapping' || op === 'patchMapping')
+        return { baseRev: String(writes.length), changes: [], profitDelta: '0.00' }
+      return originalInvoke(cmd, { op, a })
+    }
+  })
+  await mappingRow('1002').waitFor()
+}
+
+test('映射表按年中实际区间读取报表和期末余额', async (t) => {
+  await mappingFixture(t)
+  await mappingRow('1002').getByText('4.00').waitFor()
+  assert.deepEqual(
+    await page.evaluate(() =>
+      calls.filter(({ op }) => op === 'query').map(({ a }) => [a.q.from, a.q.to]),
+    ),
+    [[202601, 202611]],
+  )
+})
+
+test('映射表一级默认折叠、定点汇总、全选和半选', async (t) => {
+  await mappingFixture(t)
+  const parent = mappingRow('5501')
+  assert.equal(await page.locator('.center tbody tr').count(), 3)
+  assert.match(await page.locator('.center tbody tr').first().innerText(), /待映射 2 \/ 24 项/)
+  assert.match(await parent.innerText(), /90,071,992,547,408\.92/)
+  await page.locator('.center thead input').check()
+  await action('批量改归属 26').waitFor()
+  await parent.getByRole('checkbox').uncheck()
+  await action('批量改归属 2').waitFor()
+  await action('全部展开').click()
+  await mappingRow('5501.01').getByRole('checkbox').check()
+  assert.ok(await parent.getByRole('checkbox').evaluate((el) => el.indeterminate))
+  await action('全部收起').click()
+  assert.equal(await mappingRow('5501.01').count(), 0)
+})
+
+test('映射表免映射、只看待映射和搜索仅选择命中明细', async (t) => {
+  await mappingFixture(t)
+  assert.match(await mappingRow('6999').innerText(), /余额为零 · 免映射/)
+  await page.getByLabel('只看待映射').check()
+  assert.equal(await mappingRow('6999').count(), 0)
+  await page.locator('.center thead input').check()
+  await action('批量改归属 2').waitFor()
+  await page.getByPlaceholder('搜索科目').fill('工序2')
+  await mappingRow('5501.02').waitFor()
+  assert.equal(await mappingRow('5501.01').count(), 0)
+  await page.locator('.center thead input').check()
+  await action('批量改归属 1').waitFor()
+})
+
+test('映射表整类归属、明细覆盖和撤销均保留预览', async (t) => {
+  await mappingFixture(t)
+  const parent = mappingRow('5501')
+  async function change(row, item) {
+    await row.getByText('改归属').click()
+    await page.getByLabel('归入项目').selectOption(item)
+    await page.getByText('净利润影响').waitFor()
+    await action('确认修改').click()
+  }
+  await change(parent, '存货')
+  await parent.getByText('存货', { exact: true }).waitFor()
+  await parent.locator('button[aria-expanded]').click()
+  await change(mappingRow('5501.02'), '营业成本')
+  await parent.getByText('多项归属（2 项）').waitFor()
+  assert.match(await mappingRow('5501.01').innerText(), /存货/)
+  assert.match(await mappingRow('5501.02').innerText(), /营业成本/)
+  assert.deepEqual(await page.evaluate(() => writes.map((x) => x.length)), [24, 1])
+  assert.ok(
+    await page.evaluate(() =>
+      calls
+        .filter(({ op }) => op === 'previewMapping' || op === 'patchMapping')
+        .every(({ a }) => a.from === 202601 && a.to === 202611),
+    ),
+  )
+  await action('撤销修改').click()
+  await parent.getByText('存货', { exact: true }).waitFor()
+})
+
+test('映射表大批量清单可滚动且无需滚屏就能确认', async (t) => {
+  await mappingFixture(t)
+  await page.setViewportSize({ width: 1024, height: 650 })
+  await mappingRow('5501').getByText('改归属').click()
+  await page.getByLabel('归入项目').selectOption('存货')
+  await action('确认修改').waitFor()
+  assert.ok(
+    await page
+      .locator('dialog')
+      .evaluate(
+        (el) =>
+          el.scrollTop === 0 &&
+          el.querySelector('.primary').getBoundingClientRect().bottom <= innerHeight &&
+          [...el.querySelectorAll('div')].some(
+            (d) => d.scrollHeight > d.clientHeight && getComputedStyle(d).overflowY === 'auto',
+          ),
+      ),
+  )
+  await page.keyboard.press('Escape')
+})
+
+async function auditFixture(t) {
+  await stageFixture(t, '体检', () => {
+    const item = '科目余额变动'
+    const acked = new Set()
+    const keys = Array.from({ length: 501 }, (_, i) => '组' + i)
+    window.__TAURI_INTERNALS__.invoke = async (cmd, { op, a }) => {
+      const revision = 1 + writes.length
+      if (op === 'accountNames') return []
+      if (op === 'auditOverview') {
+        const pending = keys.length - acked.size
+        return {
+          revision,
+          coverage: [],
+          pending,
+          acked: acked.size,
+          groups: [
+            { item, status: '有差异', pending, acked: acked.size, count: keys.length, rowCount: 502 },
+          ],
+        }
+      }
+      if (op === 'auditPage') {
+        calls.push({ op, a })
+        const groups = [...keys, keys[0]].filter((k) =>
+          a.auditStatus === '已核实' ? acked.has(k) : a.auditStatus !== '待处理' || !acked.has(k),
+        )
+        if (a.auditStatus === '') groups.push('说明')
+        return {
+          revision,
+          hasMore: a.offset + a.limit < groups.length,
+          rows: groups.slice(a.offset, a.offset + a.limit).map((groupKey, i) => ({
+            cells: ['202601', item, '有差异', groupKey === '组1' ? '乙' : '甲', '', '', '', '', ''],
+            groupKey,
+            issueId: a.offset + i,
+            rowCount: 1,
+            fingerprint: '证据' + groupKey,
+            acked: acked.has(groupKey),
+            ackStatus: groupKey === '说明' ? '无需核实' : acked.has(groupKey) ? '已核实' : '待核实',
+          })),
+        }
+      }
+      if (op === 'auditAck' || op === 'auditUnack') {
+        writes.push({ op, a })
+        for (const { groupKey } of a.items ?? []) acked.add(groupKey)
+        for (const key of a.groupKeys ?? []) acked.delete(key)
+        return { revision: revision + 1, pending: keys.length - acked.size }
+      }
+      return originalInvoke(cmd, { op, a })
+    }
+  })
+  await action('去核实').click()
+  await page.locator('.audit-detail tbody tr').first().waitFor()
+}
+
+async function confirmAudit(count) {
+  const dialog = page.locator('dialog.audit-ack[open]')
+  assert.ok((await dialog.innerText()).includes(count + ' 项'))
+  await dialog.getByText('确定', { exact: true }).click()
+  await dialog.waitFor({ state: 'hidden' })
+}
+
+test('体检全部核实和全部撤销按当前筛选跨页去重', async (t) => {
+  await auditFixture(t)
+  await action('全部').click()
+  await action('全部标为已核实').click()
+  await confirmAudit(501)
+  await action('已核实').click()
+  await action('全部撤销').click()
+  await confirmAudit(501)
+  const [add, undo] = await page.evaluate(() => writes)
+  assert.equal(add.op, 'auditAck')
+  assert.equal(undo.op, 'auditUnack')
+  const keys = Array.from({ length: 501 }, (_, i) => '组' + i)
+  assert.deepEqual(
+    add.a.items,
+    keys.map((groupKey) => ({ groupKey, fingerprint: '证据' + groupKey })),
+  )
+  assert.deepEqual(undo.a.groupKeys, keys)
+  assert.ok(
+    await page.evaluate(() => calls.some(({ a }) => a.offset === 500 && a.auditItem === '科目余额变动')),
+  )
+})
+
+test('体检全选当前筛选全部页后批量核实和撤销遵守搜索范围', async (t) => {
+  await auditFixture(t)
+  await page.getByPlaceholder('搜索检查结果').fill('甲')
+  for (const undo of [false, true]) {
+    if (undo) await action('已核实').click()
+    await page.getByLabel('全选本页').check()
+    await action('全选当前筛选全部页').click()
+    await page.locator('.band').filter({ hasText: '已选全部页共 500 项' }).waitFor()
+    await action(undo ? '批量撤销' : '批量标为已核实').click()
+    await confirmAudit(500)
+  }
+  const submitted = await page.evaluate(() =>
+    writes.map(({ a }) => a.groupKeys ?? a.items.map((x) => x.groupKey)),
+  )
+  assert.equal(submitted.length, 2)
+  assert.deepEqual(submitted[0], submitted[1])
+  assert.equal(new Set(submitted[0]).size, 500)
+  assert.ok(!submitted[0].includes('组1'))
+})
+
+test('体检全页选区在切页、切筛、搜索和刷新时清除', async (t) => {
+  await auditFixture(t)
+  for (const change of [
+    () => action('下一页').click(),
+    () => action('全部').click(),
+    () => page.getByPlaceholder('搜索检查结果').fill('甲'),
+    () => action('下一页').click(),
+    () => action('刷新体检').click(),
+  ]) {
+    await page.getByLabel('全选本页').check()
+    await action('全选当前筛选全部页').click()
+    await page.locator('.band').filter({ hasText: '已选全部页共' }).waitFor()
+    await change()
+    await page.locator('.band').filter({ hasText: '已选全部页共' }).waitFor({ state: 'hidden' })
+    assert.ok(await action('批量标为已核实').isDisabled())
+  }
+})
+
+test('体检窄窗工具栏完整可见且只有明细表横向滚动', async (t) => {
+  await auditFixture(t)
+  for (const width of [1100, 800, 640]) {
+    await page.setViewportSize({ width, height: 680 })
+    const bar = page.locator('.audit-detail > .bar').first()
+    assert.ok(await bar.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    for (const name of ['批量标为已核实', '全部标为已核实', '导出 XLSX']) {
+      const box = await action(name).boundingBox()
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 680, name)
+    }
+  }
+  assert.ok(
+    await page
+      .locator('.audit-detail .sheet')
+      .evaluate(
+        (el) => el.scrollWidth > el.clientWidth && el.getBoundingClientRect().right <= innerWidth,
+      ),
+  )
+})
+
+test('体检切换筛选后迟到的全部页结果不能弹出旧确认框', async (t) => {
+  await auditFixture(t)
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__
+    const read = api.invoke
+    api.invoke = async (cmd, args) => {
+      if (args.op === 'auditPage' && args.a.limit === 500)
+        await new Promise((resolve) => {
+          window.releasePage = resolve
+        })
+      return read(cmd, args)
+    }
+  })
+  await action('全部标为已核实').click()
+  await page.locator('.band').filter({ hasText: '正在读取全部页' }).waitFor()
+  await action('已核实').click()
+  await page.evaluate(() => releasePage())
+  await page.getByText('当前筛选下没有事项。').waitFor()
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  assert.equal(await page.evaluate(() => writes.length), 0)
 })

@@ -75,6 +75,14 @@ export function accountDisplay(h: Hierarchy) {
   const raw = (code: string) => h.get(code)?.name ?? ''
   return {
     raw,
+    rootInfo(code: string) {
+      const item = h.get(code) ?? h.get(parentCode(code, h) ?? '')
+      if (item) return { code: item.rootCode, name: item.rootName }
+      const root = code.split(/[.-]/, 1)[0]
+      const key =
+        root === code && /^\d{6,}$/.test(code) ? code.slice(0, 4) : root || code
+      return { code: key, name: raw(key) }
+    },
     root: (code: string) => {
       const item = h.get(code) ?? h.get(parentCode(code, h) ?? '')
       return item?.rootCode !== code ? item?.rootName : undefined

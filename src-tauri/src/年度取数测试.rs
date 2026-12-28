@@ -151,6 +151,175 @@ fn 应付利息股利按适用制度列报() {
     }
 }
 
+fn 映射报表(制度: &str, 明细: &str, 月: i64) -> serde_json::Value {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            &format!("期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n{明细}"),
+        )],
+    );
+    db::put(&c, &format!("制度:{}", 月 / 100), 制度).unwrap();
+    reports::run(&mut c, &json!({"from":月,"to":月})).unwrap()
+}
+
+#[test]
+fn 各制度归零时按编码区分成本与损益() {
+    for v in reports::VERSIONS.as_object().unwrap().keys() {
+        let 月 = if v == "民非·原制度" {
+            202501
+        } else {
+            202601
+        };
+        let 明细 = ["1999", "2999", "3999", "4999", "5999", "6999"]
+            .map(|code| format!("{月},{code},测试项目,0,1,1,0"))
+            .join("\n");
+        let r = 映射报表(v, &明细, 月);
+        let 待映射: Vec<_> = r["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["code"].as_str().unwrap())
+            .collect();
+        let 预期 = match v.as_str() {
+            "民非·原制度" | "民非·2026新制度" => vec!["4999", "5999", "6999"],
+            "小企业会计准则" | "农村集体经济组织" => vec!["5999", "6999"],
+            _ => vec!["6999"],
+        };
+        assert_eq!(待映射, 预期, "{v}");
+    }
+}
+
+#[test]
+fn 成本默认按名称和企业编码归入存货() {
+    let r = 映射报表(
+        "一般企业·新准则",
+        "202601,5502,制造费用,0,2,0,2
+202601,5503,劳务成本,0,3,0,3
+202601,5001.01,甲,0,4,0,4
+202601,5101.01,乙,0,5,0,5
+202601,5201.01,丙,0,6,0,6",
+        202601,
+    );
+    for code in ["5502", "5503", "5001.01", "5101.01", "5201.01"] {
+        assert_eq!(r["accounts"][code]["item"], "存货", "{code}");
+    }
+}
+
+#[test]
+fn 成本归零免映射但非零余额必须待映射() {
+    for (贷, 期末) in [(10, 0), (9, 1)] {
+        let r = 映射报表(
+            "一般企业·新准则",
+            &format!("202601,5501,服务成本,0,10,{贷},{期末}"),
+            202601,
+        );
+        assert_eq!(r["names"]["5501"], "服务成本");
+        assert_eq!(r["pending"].as_array().unwrap().is_empty(), 期末 == 0);
+        assert_eq!(r["incomePending"], false);
+        assert!(r["reliability"]["5501"]["opening"].is_null());
+        if 期末 == 0 {
+            assert!(r["reliability"]["5501"].is_null());
+            assert!(!r["warnings"].to_string().contains("5501"));
+        }
+    }
+}
+
+#[test]
+fn 成本年中已结清仍保留非零年初待映射() {
+    let r = 映射报表(
+        "一般企业·新准则",
+        "202601,5501,服务成本,10,0,10,0\n202602,5501,服务成本,0,2,2,0",
+        202602,
+    );
+    assert_eq!(r["pending"][0]["code"], "5501");
+    assert_eq!(r["pending"][0]["opening"], "0.00");
+    assert_eq!(r["incomePending"], false);
+}
+
+#[test]
+fn 成本缺年初或期末余额不能按零免映射() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            "期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额
+202601,5501,一月项目,0,2,2,0
+202602,5502,二月项目,0,3,3,0",
+        )],
+    );
+    let r = reports::run(&mut c, &json!({"from":202601,"to":202602})).unwrap();
+    let pending = r["pending"].as_array().unwrap();
+    for (code, key) in [("5501", "closing"), ("5502", "opening")] {
+        let a = pending.iter().find(|a| a["code"] == code).unwrap();
+        assert!(a[key].is_null(), "{a}");
+        assert_eq!(r["reliability"][code][key], "缺依据");
+    }
+}
+
+#[test]
+fn 成本编码中损益或研发字样不得按资产免映射() {
+    for 名称 in ["待核损益", "研发支出", "费用化支出"] {
+        let r = 映射报表(
+            "一般企业·新准则",
+            &format!("202601,5501,{名称},0,3,3,0"),
+            202601,
+        );
+        assert_eq!(r["pending"][0]["code"], "5501", "{名称}");
+        assert_eq!(r["incomePending"], true, "{名称}");
+    }
+}
+
+#[test]
+fn 年中映射预览按实际期末余额计算变动() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            "期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额
+202611,5501,服务成本,0,8,0,8",
+        )],
+    );
+    let req = json!({"year":2026,"from":202601,"to":202611,"version":"一般企业·新准则","patch":{"5501":"存货"}});
+    let preview = reports::preview_mapping_change(&mut c, &req).unwrap();
+    assert!(
+        preview["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["item"] == "存货" && x["after"] == "8.00"),
+        "{preview}"
+    );
+}
+
+#[test]
+fn 损益全零免映射有发生须核实并区分制度() {
+    for (制度, 编码) in [
+        ("一般企业·新准则", "6999"),
+        ("小企业会计准则", "5001.01"),
+        ("民非·2026新制度", "4999"),
+        ("农村集体经济组织", "5999"),
+    ] {
+        for 发生 in [0, 7] {
+            let r = 映射报表(
+                制度,
+                &format!("202601,{编码},自定义项目,0,{发生},{发生},0"),
+                202601,
+            );
+            assert!(r["accounts"][编码].is_null(), "{制度}");
+            assert_eq!(
+                r["pending"].as_array().unwrap().is_empty(),
+                发生 == 0,
+                "{制度}"
+            );
+            assert_eq!(r["incomePending"], 发生 != 0, "{制度}");
+        }
+    }
+}
+
 #[test]
 fn 无关待映射不截断已核实的营业收入() {
     let mut c = 年账();

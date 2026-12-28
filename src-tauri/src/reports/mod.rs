@@ -255,7 +255,7 @@ fn default_rule(m: &Catalog, s: &str, v: &str) -> Option<Rule> {
         "研发支出" if s.contains("资本化") && !s.contains("费用化") => "开发支出",
         "研发支出" if s.contains("费用化") && !s.contains("资本化") => "研发费用",
         "库存商品" | "原材料" | "周转材料" | "生产成本" | "在产品" | "存货跌价准备"
-        | "材料采购" | "发出商品" | "生产" => "存货",
+        | "材料采购" | "发出商品" | "生产" | "制造费用" | "劳务成本" => "存货",
         "累计折旧" | "固定资产减值准备" | "固定资产清理" => "固定资产",
         "累计摊销" | "无形资产减值准备" => "无形资产",
         "利润分配" | "本年利润" => "未分配利润",
@@ -317,6 +317,7 @@ fn by_code(m: &Catalog, code: &str, v: &str) -> Option<Rule> {
         "4002" => "资本公积",
         "4101" => "盈余公积",
         "4103" | "4104" => "未分配利润",
+        "5001" | "5101" | "5201" if !v.starts_with("小企业") => "存货",
         "6001" | "6051" => "营业收入",
         "6401" | "6402" => "营业成本",
         "6601" => "销售费用",
@@ -326,6 +327,25 @@ fn by_code(m: &Catalog, code: &str, v: &str) -> Option<Rule> {
         _ => return None,
     };
     m.get(n).cloned()
+}
+fn is_balance_only(cat: &Catalog, code: &str, name: &str, v: &str) -> bool {
+    if name.contains("损益")
+        || name.contains("研发支出")
+        || name.contains("费用化")
+        || crate::closing::income(name)
+    {
+        return false;
+    }
+    if by_code(cat, code, v).is_some_and(|r| matches!(r.kind.as_str(), "资产" | "负债" | "权益"))
+    {
+        return true;
+    }
+    match code.as_bytes().first() {
+        Some(b'1'..=b'3') => true,
+        Some(b'4') => !v.starts_with("民非"),
+        Some(b'5') => !v.starts_with("小企业") && !v.starts_with("民非") && !v.starts_with("农村"),
+        _ => false,
+    }
 }
 fn infer_by_code(code: &str, name: &str) -> bool {
     if allowance(name)
@@ -799,6 +819,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         }
     }
     let mut mapped = BTreeMap::<String, BTreeMap<i64, String>>::new();
+    let mut nonzero_open = BTreeSet::new();
     for &point in &points {
         let open = point == year || point == from - 1;
         let q = Query {
@@ -860,25 +881,51 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 cfg.check_name(code, name);
             }
             let (rule, inferred) = resolve(&cat, &cfg, v, code, name);
-            if open && name.split('/').any(|part| part == balance::NAME_CONFLICT) {
-                pending.push(json!({"point":point,"code":code,"name":name,"opening":signed(r,4)?.map(money)}));
+            let name_conflict = name.split('/').any(|part| part == balance::NAME_CONFLICT);
+            let open_bal = signed(r, 4)?;
+            if open {
+                // 年中查询也要保留年初非零或缺失的证据。
+                if open_bal != Some(0) {
+                    nonzero_open.insert(code.clone());
+                } else if rule.is_none() && !name_conflict {
+                    continue;
+                }
+                if name_conflict {
+                    pending.push(json!({"point":point,"code":code,"name":name,"opening":open_bal.map(money)}));
+                }
             }
             if inferred {
                 warnings.insert(format!("{code} {name} 按编码推断，请复核"));
             }
-            if point == to && (inferred || rule.as_ref().is_none_or(|x| x.kind == "取消")) {
-                pending.push(json!({"code":code,"name":name,"opening":signed(r,4)?.map(money),"closing":signed(r,8)?.map(money),"dr":r[6],"cr":r[7]}));
-            }
+            let balance = if open { open_bal } else { signed(r, 8)? };
+            let pending_row = || {
+                json!({
+                    "code":code, "name":name, "opening":open_bal.map(money),
+                    "closing":balance.map(money), "dr":r[6], "cr":r[7]
+                })
+            };
             let cancelled = rule.as_ref().is_some_and(|x| x.kind == "取消");
             let Some(rule) = rule.filter(|_| !cancelled) else {
                 if point == to {
                     // 期初的旧映射不能代替期末未能确认的映射。
                     accounts.remove(code);
                     idle.remove(code);
-                }
-                let amount = signed(r, if open { 4 } else { 8 })?;
-                if root(name) == "以前年度损益调整" && amount == Some(0) && !cancelled {
-                    continue;
+                    let balance_only = is_balance_only(&cat, code, name, v);
+                    let movement = val(&r[6])? != 0 || val(&r[7])? != 0;
+                    if !cancelled
+                        && !name_conflict
+                        && !nonzero_open.contains(code)
+                        && open_bal == Some(0)
+                        && balance == Some(0)
+                        && (balance_only || !movement)
+                    {
+                        continue;
+                    }
+                    pending.push(pending_row());
+                    if !balance_only && movement {
+                        invalid_income.insert(profit.into());
+                        uncertain = true;
+                    }
                 }
                 let reason = if cancelled {
                     "已取消映射"
@@ -886,21 +933,14 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                     "未映射"
                 };
                 warnings.insert(format!("{code} {name} {reason}"));
-                let class = by_code(&cat, code, v).map(|x| x.kind);
-                if amount != Some(0) {
+                if balance != Some(0) {
+                    let class = by_code(&cat, code, v).map(|x| x.kind);
                     match class.as_deref() {
                         Some(k @ ("资产" | "负债" | "权益")) => {
                             unavailable.insert(format!("{k}合计"));
                         }
                         _ => incomplete = true,
                     }
-                }
-                if point == to
-                    && (val(&r[6])? != 0 || val(&r[7])? != 0)
-                    && !matches!(class.as_deref(), Some("资产" | "负债" | "权益"))
-                {
-                    invalid_income.insert(profit.into());
-                    uncertain = true;
                 }
                 if point == to || point == from - 1 {
                     let axis = if point == to { "closing" } else { "opening" };
@@ -915,6 +955,9 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 }
                 continue;
             };
+            if point == to && inferred {
+                pending.push(pending_row());
+            }
             let item = rule.item.as_str();
             ensure!(
                 cat.get(item).is_some_and(|x| x.kind == rule.kind)
@@ -925,7 +968,6 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             );
             local.insert(code.clone(), rule.clone());
             accounts.insert(code.clone(), rule.clone());
-            let balance = signed(r, if open { 4 } else { 8 })?;
             // 仅在同一编码实际取到余额的时点间补零，不覆盖缺依据或其他科目的金额。
             if !rule.profit() && balance.is_some() {
                 let history = mapped.entry(code.clone()).or_default();
@@ -1881,7 +1923,10 @@ fn mapping(c: &mut Connection, a: &Value, save: bool) -> Result<Value> {
     })?;
     let rev = revision(&tx, y, v)?;
     ensure!(!save || rev == a["baseRev"], "映射已变化，请重新预览");
-    let mut req = json!({"from":y*100+1,"to":y*100+12,"version":v,"readOnly":true});
+    let from = a["from"].as_i64().unwrap_or(y * 100 + 1);
+    let to = a["to"].as_i64().unwrap_or(y * 100 + 12);
+    ensure!(from / 100 == y && to / 100 == y, "映射期间与年度不符");
+    let mut req = json!({"from":from,"to":to,"version":v,"readOnly":true});
     let before = run_inner(&tx, &req)?;
     let mut cfg = config(&tx, y, v)?;
     let original = serde_json::to_string(&cfg)?;
