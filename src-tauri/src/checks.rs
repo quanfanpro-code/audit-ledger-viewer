@@ -1,4 +1,6 @@
 use super::*;
+#[path = "年度取数测试.rs"]
+mod 年度取数;
 #[path = "任意调整期测试.rs"]
 mod adjustments;
 #[path = "business_tests.rs"]

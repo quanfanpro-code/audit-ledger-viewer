@@ -95,7 +95,8 @@ export function Chart({
     return (
       (Math.abs(n) >= 1e7 || Math.abs(n) < 0.001
         ? n.toExponential(2)
-        : String(+n.toPrecision(6))) + (u === '%' ? '%' : '')
+        : n.toLocaleString('en-US', { maximumSignificantDigits: 6 })) +
+      (u === '%' ? '%' : '')
     )
   }
   const width = (dual ? 955 : 1050) - 130,

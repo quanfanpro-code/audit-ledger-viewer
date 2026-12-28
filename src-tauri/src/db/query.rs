@@ -227,7 +227,7 @@ pub struct Table {
     pub summaries: std::collections::BTreeSet<String>,
     pub aux_members: HashMap<(String, String), std::collections::BTreeSet<(i64, String)>>,
     pub(super) aux_transfers: HashMap<(String, String), std::collections::BTreeSet<(i64, String)>>,
-    pub(super) aux_starts: HashMap<(String, String), Vec<(i64, Option<i64>)>>,
+    pub(super) running_starts: HashMap<(String, String), Vec<(i64, Option<i64>)>>,
     pub incomplete_flows: HashSet<(String, String)>,
     pub cols: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -1176,9 +1176,13 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                         t.note = "账表余额冲突待核，逐笔余额留空".into();
                         continue;
                     }
-                    if target.is_some() && start<p && !c.query_row(&format!("WITH prior AS (
+                    // 月份覆盖按整本序时账判断，科目当月无分录时仍须核对原表的零发生。
+                    if target.is_some() && start<p && !c.query_row(&format!("WITH actual AS (
                         SELECT p,sum(ifnull(dr,0)) d,sum(ifnull(cr,0)) t FROM entries
                         WHERE {original_scope} AND p>=?1 AND p<?2 GROUP BY p),
+                        prior AS (SELECT p,ifnull(d,0) d,ifnull(t,0) t FROM
+                            (SELECT DISTINCT p FROM flows WHERE p>=?1 AND p<?2)
+                            LEFT JOIN actual USING(p)),
                         anchor AS (SELECT min(opening) lo,max(opening) hi FROM entries
                             WHERE k='B' AND code=?3 AND firstp=?1 AND p/100=?2/100 AND cover>=0),
                         checks AS (SELECT b.id,b.dr,b.cr,b.opening,b.closing,sum(j.d) d,sum(j.t) t,
@@ -1246,7 +1250,7 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                             continue;
                         }
                         let mut starts = balances
-                            .aux_starts
+                            .running_starts
                             .get(&key)
                             .into_iter()
                             .flatten()
@@ -1301,6 +1305,7 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                     continue;
                 }
                 let mut begin = (!balances.rows.is_empty()).then_some(0i64);
+                let mut starts = std::collections::BTreeMap::new();
                 let parents = balance::parents(balances.rows.iter().map(|r| r[0].as_str()));
                 for row in &balances.rows {
                     if !q.exact_code && parents.contains(row[0].as_str()) {
@@ -1308,19 +1313,34 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                     }
                     let val = crate::reports::signed(row, 4)?;
                     begin = begin.and_then(|b| b.checked_add(val?));
+                    if let Some(values) = balances
+                        .running_starts
+                        .get(&(row[0].clone(), String::new()))
+                    {
+                        for &(p, value) in values {
+                            let sum = starts.entry(p).or_insert(Some(0i64));
+                            *sum = sum.and_then(|n| n.checked_add(value?));
+                        }
+                    }
                 }
                 if base.from == from && q.raw_period.is_empty() {
                     t.opening = begin;
                 }
-                let Some(mut v) = begin else {
-                    t.note = "缺少有效期初，对应年度逐笔余额留空".into();
-                    continue;
-                };
                 let mut st = c.prepare(&format!(
-                    "SELECT id,dr,cr,rawp FROM entries WHERE {original_scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"
+                    "SELECT id,dr,cr,rawp,p FROM entries WHERE {original_scope} AND p BETWEEN ? AND ? ORDER BY p,rawp,day,id"
                 ))?;
                 let mut rows = st.query([base.from, target.unwrap_or(year * 100 + 99)])?;
+                let mut starts = starts.into_iter().peekable();
                 while let Some(r) = rows.next()? {
+                    // 断点当期可能没有本科目分录，跳号调整也要应用此前的断点。
+                    let p = r.get::<_, i64>(4)?;
+                    while let Some((_, value)) = starts.next_if(|&(start, _)| start <= p) {
+                        begin = value;
+                    }
+                    let Some(mut v) = begin else {
+                        t.note = "缺少有效期初或中间月份分录，对应逐笔余额留空".into();
+                        continue;
+                    };
                     let visible =
                         q.raw_period.is_empty() || r.get_ref(3)?.as_str()? == q.raw_period;
                     if visible && !q.raw_period.is_empty() {
@@ -1332,6 +1352,7 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                         .checked_add(dr)
                         .and_then(|x| x.checked_sub(cr))
                         .ok_or_else(|| anyhow::anyhow!("余额超限"))?;
+                    begin = Some(v);
                     if visible {
                         running.insert(r.get::<_, i64>(0)?, v);
                     }
@@ -1346,10 +1367,7 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
             rules.push(format!("{col}{op}{}", quote(s)))
         }
     }
-    for (col, s) in [
-        ("word||'-'||no", &q.number),
-        ("memo", &q.include),
-    ] {
+    for (col, s) in [("word||'-'||no", &q.number), ("memo", &q.include)] {
         if !s.is_empty() {
             rules.push(format!("instr({col},{})>0", quote(s)))
         }

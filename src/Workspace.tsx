@@ -1959,7 +1959,10 @@ function Pane({
         借方合计: info?.debit,
         贷方合计: info?.credit,
       }
-    : { dr: info?.filteredTotals?.dr, cr: info?.filteredTotals?.cr }
+    : {
+        dr: info?.filteredTotals?.dr ?? undefined,
+        cr: info?.filteredTotals?.cr ?? undefined,
+      }
   const totals: Total[] = cross
     ? [{ label: <>{info?.note}</>, values: info?.cross ?? {} }]
     : page === '余额' && info?.fullTotals

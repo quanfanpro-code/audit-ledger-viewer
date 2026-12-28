@@ -9,12 +9,16 @@ import { dimParts, dimText } from './辅助账'
 import './账簿.css'
 
 export type Totals = {
-  openingDr: string
-  openingCr: string
-  dr: string
-  cr: string
-  closingDr: string
-  closingCr: string
+  openingDr: string | null
+  openingCr: string | null
+  dr: string | null
+  cr: string | null
+  closingDr: string | null
+  closingCr: string | null
+  openingBalanced: boolean | null
+  movementBalanced: boolean | null
+  closingBalanced: boolean | null
+  parentChildUnchecked?: string[]
   balanceReason?: string
   parentChildDiff?: (Amounts & { code: string })[]
   complete: boolean
@@ -456,22 +460,21 @@ export function balanceTotals(
   stat?: Record<string, number>,
 ): Total[] {
   function total(t: Totals, full: boolean) {
-    const values: Total['values'] = { dr: t.dr, cr: t.cr }
+    const values: Total['values'] = { dr: t.dr ?? '', cr: t.cr ?? '' }
     const tip = ['期初借方', '期初贷方', '期末借方', '期末贷方']
       .map(
-        (s, i) =>
-          s +
-          ' ' +
-          amount([t.openingDr, t.openingCr, t.closingDr, t.closingCr][i], prefs)
-            .text,
+        (s, i) => {
+          const v = [t.openingDr, t.openingCr, t.closingDr, t.closingCr][i]
+          return s + ' ' + (v == null ? '无法核对' : amount(v, prefs).text)
+        },
       )
       .join('　')
     for (const [k, d, a, b] of [
       ['opening', 'openDir', t.openingDr, t.openingCr],
       ['closing', 'dir', t.closingDr, t.closingCr],
-    ]) {
-      const net = units4(a) - units4(b)
-      if (t.complete) {
+    ] as const) {
+      if (a != null && b != null) {
+        const net = units4(a) - units4(b)
         values[k] = decimal4(!q.net && net < 0n ? -net : net)
         values[d] = net < 0n ? '贷' : net > 0n ? '借' : '平'
       }
@@ -480,16 +483,23 @@ export function balanceTotals(
     const ok =
       t.complete && t.balanced === true && !diffs.length && !t.balanceReason
     const reason = [
-      t.balanceReason,
+      [t.openingBalanced, t.movementBalanced, t.closingBalanced]
+        .map((v, i) =>
+          ['期初', '发生', '期末'][i] +
+          (v == null ? '无法核对' : v ? '平衡' : '存在差额'),
+        )
+        .join('，'),
+      t.parentChildUnchecked?.length &&
+        '上下级无法完整核对 ' + t.parentChildUnchecked.join('、'),
       ...diffs.map(
         (d) =>
           d.code +
           ' 父减子（元） ' +
           (['opening', 'dr', 'cr', 'closing'] as const)
             .map((k, i) =>
-              d[k] != null && Number(d[k]) === 0
+              d[k] == null || Number(d[k]) === 0
                 ? ''
-                : ['期初', '借方', '贷方', '期末'][i] + (d[k] ?? '未提供'),
+                : ['期初', '借方', '贷方', '期末'][i] + d[k],
             )
             .filter(Boolean)
             .join(' '),
@@ -497,7 +507,6 @@ export function balanceTotals(
     ]
       .filter(Boolean)
       .join('；')
-    const status = !t.complete ? '资料不全' : ok ? '借贷平衡' : '存在差额'
     return {
       label: (
         <span title={tip + ' ' + reason}>
@@ -505,14 +514,14 @@ export function balanceTotals(
             <>
               {'全账套合计　'}
               <b className={ok ? 'balanced' : 'negative'}>
-                ● {reason || status}
+                ● {reason}
               </b>{' '}
               · {prefs.金额单位}
             </>
           ) : (
             <>
               当前筛选合计{' '}
-              {reason && <small className="negative">{reason}</small>}
+              <small className={ok ? 'balanced' : 'negative'}>{reason}</small>
               {stat && (
                 <small>
                   选区 {stat.count}　合计 {amount(stat.sum, prefs).text}　平均{' '}

@@ -245,6 +245,10 @@ fn default_rule(m: &Catalog, s: &str, v: &str) -> Option<Rule> {
     let name = match n {
         "银行存款" | "库存现金" | "现金" | "其他货币资金" => "货币资金",
         "预付账款" => "预付款项",
+        "应付股利" if m.contains_key("应付利润") => "应付利润",
+        "应付利息" | "应付股利" if !m.contains_key(n) && v.starts_with("一般企业") => {
+            "其他应付款"
+        }
         "合同履约成本" | "合同履约成本减值准备" => "存货",
         "应收款" if !m.contains_key(n) => "应收账款",
         "使用权资产累计折旧" | "使用权资产减值准备" => "使用权资产",
@@ -305,6 +309,8 @@ fn by_code(m: &Catalog, code: &str, v: &str) -> Option<Rule> {
         "2203" => "预收账款",
         "2211" => "应付职工薪酬",
         "2221" => "应交税费",
+        "2231" => return default_rule(m, "应付利息", v),
+        "2232" => return default_rule(m, "应付股利", v),
         "2241" => "其他应付款",
         "2501" => "长期借款",
         "4001" => "实收资本",
@@ -1065,12 +1071,13 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             let incomplete_flow = table
                 .incomplete_flows
                 .contains(&(code.clone(), String::new()));
+            // 缺月仍列已知发生额，独立标记资料不完整。调整期口径不明时金额本身不可用。
             let flow_missing =
-                incomplete_flow || ambiguous || r[6].is_empty() && !idle.contains_key(code);
+                ambiguous || r[6].is_empty() && (incomplete_flow || !idle.contains_key(code));
             let closing_missing =
                 pending_close.contains(code) || rule.profit() && dr != jd && cr != jc;
             if point == to {
-                reliability[code]["movement"] = json!(if flow_missing {
+                reliability[code]["movement"] = json!(if flow_missing || incomplete_flow {
                     "缺依据"
                 } else {
                     "有效数值"
@@ -1085,14 +1092,17 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 } else {
                     "不适用"
                 });
-                if flow_missing {
-                    reliability[code]["movementReason"] = json!(if incomplete_flow {
-                        "调整期借贷发生额缺依据"
-                    } else if ambiguous {
-                        "同码异名，分月用途待核"
-                    } else {
-                        "缺少区间发生额"
-                    });
+                if flow_missing || incomplete_flow {
+                    reliability[code]["movementReason"] =
+                        json!(if r[13].contains("发生额资料不全") {
+                            "发生额资料不全"
+                        } else if incomplete_flow {
+                            "调整期借贷发生额缺依据"
+                        } else if ambiguous {
+                            "同码异名，分月用途待核"
+                        } else {
+                            "缺少区间发生额"
+                        });
                 }
                 if closing_missing {
                     reliability[code]["closingTransferReason"] = json!("结转凭证或金额待核");

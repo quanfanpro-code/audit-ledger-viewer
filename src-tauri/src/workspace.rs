@@ -694,16 +694,20 @@ impl AuxCache {
         if q.page == "辅助明细" || q.from == 0 || !q.raw_period.is_empty() {
             terms.push(format!("p>={}", q.from));
         } else {
+            // 余额查询保留本年滚算用到的分录标签，即使原表未单列该组合。
+            let jan = q.from / 100 * 100 + 1;
             terms.push(format!(
-                "(p>={} OR (k='H' AND p>={} AND closing IS NOT NULL))",
-                q.from,
-                q.from / 100 * 100 + 1
+                "(p>={} OR (p>={jan} AND ((k='H' AND closing IS NOT NULL) OR
+                  (k!='H' AND code IN (SELECT code FROM entries WHERE k='H' AND cover>=0
+                    AND p BETWEEN {jan} AND {jan}+11 AND firstp BETWEEN {jan} AND {} AND firstp<p)))))",
+                q.from, q.from
             ));
         }
         if q.to > 0 {
+            let end = q.to + if q.to % 100 == 12 { 87 } else { 0 };
             terms.push(format!(
-                "p<={}",
-                q.to + if q.to % 100 == 12 { 87 } else { 0 }
+                "(p<={end} OR (k='H' AND opening IS NOT NULL AND {}))",
+                db::balance::cumulative_basis(end)
             ));
         }
         if !q.code.is_empty() {

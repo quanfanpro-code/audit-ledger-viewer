@@ -544,7 +544,10 @@ fn closing(
         }
     }
     if !added.is_empty() && base.is_some() && (!estimate || anchored) {
-        label = format!("由序时账推算，基准 {at}，追加 {}", added.join("、"));
+        label.push_str(&format!(
+            " · 由序时账推算，基准 {at}，追加 {}",
+            added.join("、")
+        ));
     }
     if adjusted {
         label.push_str(" · 含调整期数据");
@@ -593,7 +596,8 @@ fn amount_at(
     let mut total = 0i64;
     let mut source = "下级余额汇总".to_owned();
     for child in &a.children {
-        let (value, label) = amount_at(accounts, &accounts[child], periods, end, true, opening)?;
+        let (value, label) =
+            amount_at(accounts, &accounts[child], periods, end, estimate, opening)?;
         let Some(n) = value else {
             return Ok((None, label));
         };
@@ -1343,6 +1347,11 @@ pub(crate) fn aux_subtotals(c: &Connection, table: &str, scope: &str) -> Result<
     Ok(skip)
 }
 
+// 未来累计表只提供本年已覆盖的起点和目录，不扩大分录区间。
+pub(crate) fn cumulative_basis(end: i64) -> String {
+    format!("(p>{end} AND p<={end}/100*100+12 AND firstp BETWEEN {end}/100*100+1 AND {end} AND cover>=0)")
+}
+
 pub fn build(c: &Connection, q: &Query, aux: bool) -> Result<Table> {
     build_inner(c, q, aux, false, false)
 }
@@ -1384,7 +1393,7 @@ fn build_inner(
     let name_at = if opening_names { from } else { end };
     let start = if estimate { 0 } else { from / 100 * 100 + 1 };
     let until = if estimate { to / 100 * 100 + 99 } else { end };
-    let mut cond = format!("p BETWEEN {start} AND {until}");
+    let mut cond = String::new();
     if !estimate || aux {
         if q.exact_code && !q.code.is_empty() && until >= start / 100 * 100 + 13 {
             // 精确筛选限制展示，判断十二月覆盖仍需看到真实下级的调整期。
@@ -1407,8 +1416,20 @@ fn build_inner(
             ))
         }
     }
+    let window = format!("p BETWEEN {start} AND {until}");
+    let cross_year = from / 100 != to / 100;
+    let jan = to / 100 * 100 + 1;
+    let count_year = aux && !estimate && !cross_year && q.raw_period.is_empty();
+    let basis = if count_year {
+        format!("({window} OR (p BETWEEN {jan} AND {jan}+11 AND firstp>={jan} AND cover>=0)){cond}")
+    } else {
+        format!("({window} OR {}){cond}", cumulative_basis(until))
+    };
+    let filters = cond;
+    let cond = format!("{window}{filters}");
     let selected = |ds: &str| q.matches_aux(ds) && (!aux || q.matches_dims(ds));
     let mut anchored = BTreeSet::new();
+    let mut cumulative_codes = BTreeSet::new();
     if aux && estimate && !q.dim_filters.is_empty() {
         for row in super::audit::sets(c,&format!("SELECT DISTINCT code,p/100 FROM entries WHERE k='B' AND {cond} AND cover>=0 AND coalesce(opening,closing) IS NOT NULL"))? {
             anchored.insert((row[0].clone(),row[1].parse::<i64>()?));
@@ -1416,24 +1437,39 @@ fn build_inner(
     }
     let mut index = AuxIndex::default();
     let skip = if aux {
-        aux_leaves(c, &cond)?
+        aux_leaves(c, &basis)?
     } else {
         String::new()
     };
+    let mut table_keys = BTreeSet::new();
     // 同一截止月只保留一种口径。跨年时，后续年度也应优先选取已完整覆盖的累计数。
-    let cross_year = from / 100 != to / 100;
     let priority = if cross_year {
         format!("(firstp BETWEEN {from} AND p-1 AND firstp/100=p/100 AND cover>=0 AND coalesce(dr,cr) IS NOT NULL) DESC,")
     } else {
         String::new()
     };
-    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included FROM entries h WHERE k='{kind}' AND {cond}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,id"))?;
+    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,id"))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let key: (String, String) = (r.get(0)?, r.get(1)?);
         let p: i64 = r.get(2)?;
         if aux && r.get::<_, i64>(9)? >= 0 {
+            let first: i64 = r.get(8)?;
+            // 后续独立月表只参与同年未列户计数，不带入当期余额或目录。
+            if count_year && p <= jan + 11 {
+                table_keys.insert(key.clone());
+                if p > until && first > until {
+                    continue;
+                }
+            }
             anchored.insert((key.0.clone(), p / 100));
+            if p / 100 == from / 100
+                && p % 100 <= 12
+                && first < p
+                && (from / 100 * 100 + 1..=from).contains(&first)
+            {
+                cumulative_codes.insert(key.0.clone());
+            }
             index.insert(p / 100, &key.0, &key.1);
         }
         let rawp: String = r.get(15)?;
@@ -1478,6 +1514,32 @@ fn build_inner(
         x.price = r.get(14)?;
     }
 
+    // 以后月份只参与累计勾稽，不能进入当期的分录、名称、数量或余额。
+    let through = accounts
+        .values()
+        .filter_map(|a| a.points.last_key_value().map(|(k, _)| k.0))
+        .max()
+        .unwrap_or(until)
+        .max(until);
+    let cond = format!("p BETWEEN {start} AND {through}{filters}");
+    // through 只限制读取范围。每个科目和分户按自己的累计原表核对。
+    let cutoffs = accounts
+        .iter()
+        .filter_map(|(key, a)| {
+            a.points
+                .range(normal(jan + 1)..normal(jan + 12))
+                .rev()
+                .find(|(_, x)| x.b && x.cover >= 0 && x.first == jan)
+                .map(|((p, _), _)| (key.clone(), *p))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut checks = BTreeMap::<(String, String), (i128, i128)>::new();
+    let annual_codes = cutoffs
+        .iter()
+        .filter_map(|((code, _), &p)| (aux && p == jan + 11).then_some(code))
+        .collect::<BTreeSet<_>>();
+    let mut annual_checks = BTreeMap::new();
+    let mut monthly_checks = BTreeMap::new();
     let sql = if aux {
         let dim = super::audit::effective("entries");
         format!("SELECT code,{dim},p,CASE WHEN min(name)=max(name) THEN min(name) ELSE '{NAME_CONFLICT}' END,sum(dr),sum(cr),min(src),min(line),CASE WHEN count(*) FILTER(WHERE (ifnull(dr,0)<>0 OR ifnull(cr,0)<>0) AND nullif(trim(qty),'') IS NULL)=0 THEN sum(CAST(qty AS REAL)) END,min(unit),max(unit),rawp FROM entries WHERE {types} AND {cond} GROUP BY code,{dim},rawp")
@@ -1516,7 +1578,7 @@ fn build_inner(
             }) {
                 if selected(parent) || !selected(&key.1) {
                     key.1 = parent.to_owned();
-                } else if q.page == "辅助展开" {
+                } else if q.page == "辅助展开" && p <= until {
                     let a = accounts
                         .get_mut(&(key.0.clone(), parent.to_owned()))
                         .unwrap();
@@ -1527,6 +1589,39 @@ fn build_inner(
                     }
                 }
             }
+        }
+        if !cross_year && p / 100 == to / 100 && p % 100 <= 12 {
+            let d = i128::from(r.get::<_, Option<i64>>(4)?.unwrap_or_default());
+            let t = i128::from(r.get::<_, Option<i64>>(5)?.unwrap_or_default());
+            let accumulate = |sums: &mut (i128, i128)| {
+                sums.0 += d;
+                sums.1 += t;
+            };
+            // 年度缺户也要核到十二月，不能按该户另有的中期表提前截止。
+            if aux && !estimate && annual_codes.contains(&key.0) {
+                accumulate(annual_checks.entry(key.clone()).or_default());
+            }
+            if aux && !estimate && for_moves && p <= to {
+                // 历史分户也参与缺户计数，只有当月发生额参与月表核对。
+                let sums = monthly_checks.entry(key.clone()).or_default();
+                if p == to {
+                    accumulate(sums);
+                }
+            }
+            let mut add = |k| {
+                if cutoffs.get(&k).is_some_and(|last| p <= *last) {
+                    accumulate(checks.entry(k).or_default());
+                }
+            };
+            add(key.clone());
+            if !aux {
+                for parent in ancestors(&key.0) {
+                    add((parent.to_owned(), String::new()));
+                }
+            }
+        }
+        if p > until {
+            continue;
         }
         periods.insert(period.clone());
         let a = accounts.entry(key).or_default();
@@ -1589,11 +1684,112 @@ fn build_inner(
     for r in super::audit::sets(
         c,
         &format!(
-            "SELECT DISTINCT p,rawp FROM flows WHERE p BETWEEN {} AND {end}",
+            "SELECT DISTINCT p,rawp FROM flows WHERE p BETWEEN {} AND {through}",
             start
         ),
     )? {
         periods.insert((r[0].parse()?, r[1].clone()));
+    }
+    let gaps = (from..=to)
+        .filter(|m| (1..=12).contains(&(m % 100)) && !periods.contains(&normal(*m)))
+        .collect::<Vec<_>>();
+    let complete_journal = !cross_year && gaps.is_empty();
+    let full_year = complete_journal && (jan..=jan + 11).all(|m| periods.contains(&normal(m)));
+    let mut reversed_month = BTreeSet::new();
+    let mut annual_verified = BTreeSet::new();
+    let mut conflicts = BTreeSet::new();
+    // 按科目选择核平原表。独立月表只证明当月冲净，不能据此推年初。
+    for (first, last, flows) in [(jan, jan + 11, annual_checks), (to, to, monthly_checks)] {
+        let annual = first != last;
+        if !aux || !q.raw_period.is_empty() || !annual && flows.is_empty() {
+            continue;
+        }
+        let can_verify = !flows.is_empty() && (!annual || full_year);
+        let mut verified = BTreeSet::new();
+        // 缺项保留 NULL。四项中任一明确不等即冲突，只有四项全齐且相等才核平。
+        for r in super::audit::sets(c, &format!("WITH detail AS (
+            SELECT code,
+                CASE WHEN count(*)=count(opening) THEN sum(opening) END o,
+                CASE WHEN count(*)=count(dr) THEN sum(dr) END d,
+                CASE WHEN count(*)=count(cr) THEN sum(cr) END t,
+                CASE WHEN count(*)=count(closing) THEN sum(closing) END e
+            FROM entries h WHERE k='H' AND p={last} AND firstp={first} AND cover>=0 {skip}
+            GROUP BY code HAVING max(cover)<={last} AND max(included)='[]'
+        ) SELECT b.code,(b.opening,b.dr,b.cr,b.closing)=(h.o,h.d,h.t,h.e),
+            NOT EXISTS(SELECT 1 FROM issues i WHERE i.code=b.code AND i.p={last} AND i.item='年初依据')
+            AND NOT EXISTS(SELECT 1 FROM entries j WHERE j.code=b.code AND j.p BETWEEN {jan}+12 AND {jan}+98)
+            AND NOT EXISTS(SELECT 1 FROM issues i WHERE i.code=b.code AND i.p IN ({last},{jan}+11)
+              AND i.item IN ('年初冲突','期末冲突'))
+          FROM entries b JOIN detail h ON h.code=b.code
+          WHERE b.k='B' AND b.p={last} AND b.firstp={first} AND b.cover BETWEEN 0 AND {last} AND b.included='[]'"))? {
+            // 缺年度主账可另核月表，已知的账表差额不能由月表消除。
+            if r[1] == "0" {
+                conflicts.insert(r[0].clone());
+            } else if can_verify && r[1] == "1" && r[2] == "1"
+                && !conflicts.contains(&r[0]) && !annual_verified.contains(&r[0])
+            {
+                verified.insert(r[0].clone());
+            }
+        }
+        if !can_verify {
+            continue;
+        }
+        for (key, a) in &accounts {
+            let (d, t) = flows.get(key).copied().unwrap_or_default();
+            if let Some(x) = a.points.get(&normal(last)).filter(|x| x.b) {
+                if x.first != first || x.cover < 0 {
+                    verified.remove(&key.0);
+                } else if (x.has_flow || x.open.is_some() && x.close.is_some())
+                    && !x.matches_flow(d, t)
+                {
+                    conflicts.insert(key.0.clone());
+                }
+            }
+        }
+        verified.retain(|code| !conflicts.contains(code));
+        let listed = |a: &Account| {
+            a.points.get(&normal(last)).is_some_and(|x| {
+                x.b && x.first == first && (0..=last).contains(&x.cover) && x.included.is_empty()
+            })
+        };
+        let mut omitted = BTreeMap::new();
+        // 先合并分录和原表分户，再按本次核验期间排除已列户。
+        let table_only = table_keys.iter().filter(|k| !flows.contains_key(*k));
+        for key in flows.keys().chain(table_only) {
+            let (code, ds) = key;
+            if !verified.contains(code) || accounts.get(key).is_some_and(listed) {
+                continue;
+            }
+            if omitted.insert(code, key).is_some()
+                || flows.get(key) != Some(&(0, 0))
+                || ds.is_empty()
+                || index.matching(to / 100, code, ds).any(|other| {
+                    accounts
+                        .get(&(code.clone(), other.to_owned()))
+                        .is_some_and(listed)
+                })
+            {
+                verified.remove(code);
+            }
+        }
+        for (code, key) in omitted {
+            if verified.contains(code) {
+                let Some(a) = accounts.get_mut(key) else {
+                    continue;
+                };
+                if annual {
+                    a.carry.insert(
+                        jan - 1,
+                        (Some(0), "分户全年红冲归零，主账与分户四项核平".into()),
+                    );
+                } else {
+                    reversed_month.insert(key.clone());
+                }
+            }
+        }
+        if annual {
+            annual_verified = verified;
+        }
     }
     let mut coverage = BTreeMap::new();
     if aux && !index.0.is_empty() {
@@ -1661,8 +1857,22 @@ fn build_inner(
                     }
                 }
             }
-            add_parents(&mut accounts);
         }
+    }
+    if !aux {
+        // 体检已用独立上级四项核平。只承认起点为零，各月仍按实际分录滚算。
+        for r in super::audit::sets(c, &format!("SELECT code,json_extract(evidence,'$.from'),
+            (SELECT name FROM flows WHERE code=i.code AND p BETWEEN json_extract(i.evidence,'$.from') AND i.p ORDER BY p LIMIT 1)
+            FROM issues i WHERE item='红冲归零' AND p BETWEEN {to} AND {to}/100*100+12
+            AND json_extract(evidence,'$.kind')='B' AND json_extract(evidence,'$.balanceZero')=1
+            AND json_extract(evidence,'$.from')={to}/100*100+1 AND {}", code_filter(q)))? {
+            let a = accounts.entry((r[0].clone(), String::new())).or_default();
+            if a.name.is_empty() {
+                a.name = r[2].clone();
+            }
+            a.carry.insert(to / 100 * 100, (Some(0), "独立上级原表四项核平，红冲归零".into()));
+        }
+        add_parents(&mut accounts);
     }
     // 下级原表只能证明有调整，不能把下级余额再加到上级原表。
     let mut adjusted_parents = BTreeSet::new();
@@ -1699,13 +1909,11 @@ fn build_inner(
         let mut children: BTreeMap<String, Vec<_>> = BTreeMap::new();
         for ((code, _), a) in &accounts {
             let ancestors = ancestors(code).filter_map(|s| stack.get(s));
-            if estimate {
-                if let Some(parent) = ancestors.clone().next_back() {
-                    children
-                        .entry(parent.clone())
-                        .or_default()
-                        .push((code.clone(), String::new()));
-                }
+            if let Some(parent) = ancestors.clone().next_back() {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push((code.clone(), String::new()));
             }
             for parent in ancestors {
                 for (p, x) in &a.points {
@@ -1737,12 +1945,17 @@ fn build_inner(
         }
     }
     let mut controls = BTreeMap::<(String, String), Vec<(String, i64, i64, Option<i64>)>>::new();
-    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included') FROM issues WHERE p BETWEEN {start} AND {until} AND item IN ('年初冲突','年初依据','期末冲突','红冲归零') AND json_extract(evidence,'$.kind')='{kind}'"))?{
+    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included') FROM issues WHERE p BETWEEN {start} AND {through} AND item IN ('年初冲突','年初依据','期末冲突','红冲归零') AND json_extract(evidence,'$.kind')='{kind}' ORDER BY item='年初冲突'"))?{
         let key=(r[0].clone(),r[1].clone());
         let p=r[3].parse()?;
         let first=r[4].parse()?;
         let Some(a)=accounts.get_mut(&key) else {continue};
         let mut value=r[5].parse().ok();
+        if matches!(r[2].as_str(), "年初冲突" | "年初依据") {
+            for x in a.points.values_mut().filter(|x| x.b && x.first == first) {
+                x.open = value;
+            }
+        }
         if r[2]=="期末冲突" {
             let x=a.points.entry(normal(p)).or_default();
             x.conflict=true;
@@ -1792,7 +2005,7 @@ fn build_inner(
         let full = names.full(c, code, &a.name)?.unwrap_or_else(|| {
             parents
                 .iter()
-                .take_while(|(_, n)| !estimate || n.is_empty() || !a.name.starts_with(*n))
+                .take_while(|(_, n)| n.is_empty() || !a.name.starts_with(*n))
                 .map(|(_, n)| *n)
                 .chain([a.name.as_str()])
                 .collect::<Vec<_>>()
@@ -1807,19 +2020,29 @@ fn build_inner(
             || aux;
         if q.exact_code && !q.code.is_empty() && code != &q.code
             || !visible
-            || estimate && !q.code.is_empty() && code != &q.code && !is_child_code(&q.code, code)
+            || !q.code.is_empty() && code != &q.code && !is_child_code(&q.code, code)
             || !(code.contains(&q.search) || full.contains(&q.search))
             || !selected(ds) && q.page != "辅助展开"
         {
             continue;
         }
-        // 分户以覆盖年度内的有效原表为准。较粗分户、其他对象及科目期初均不能分给新增标签。
+        // 历史凭证的标签也能用于本年滚算。仅保留该组合，不能拆用较粗分户的余额。
+        let historical = aux
+            && !q.dim_filters.is_empty()
+            && cumulative_codes.contains(code)
+            && from % 100 > 1
+            && a.points
+                .range(normal(from / 100 * 100 + 1)..normal(from))
+                .any(|(_, x)| x.j);
         if aux
             && !q.dim_filters.is_empty()
+            && !historical
+            && (estimate || !a.carry.contains_key(&(from / 100 * 100)))
             && !a.points.iter().any(|((p, _), x)| {
-                month(*p) <= to
-                    && (month(*p) >= from
-                        || x.b && x.cover >= 0 && *p / 100 == from / 100 && x.close.is_some())
+                x.b && x.cover >= 0 && x.first <= to && *p > end && x.open.is_some()
+                    || month(*p) <= to
+                        && (month(*p) >= from
+                            || x.b && x.cover >= 0 && *p / 100 == from / 100 && x.close.is_some())
             })
         {
             continue;
@@ -1839,6 +2062,7 @@ fn build_inner(
         let unsupported = |at: i64| {
             let year = at / 100;
             aux && !q.dim_filters.is_empty()
+                && (estimate || !a.carry.contains_key(&(year * 100)))
                 && a.inactive.range(year * 100 + 1..=at).next().is_none()
                 && (anchored.contains(&(code.clone(), year))
                     || !a.points.keys().any(|(p, _)| p / 100 == year))
@@ -1899,7 +2123,13 @@ fn build_inner(
             close = None;
         }
         // 明细按每段实际有效期取起点。分户交出余额后再次发生独立业务，才能从零起算。
-        if q.page == "辅助明细" && !a.inactive.is_empty() {
+        // 显式开启无表零起点推算时沿用原约定，已有原表的分户仍须核对覆盖。
+        let gap = gaps
+            .first()
+            .filter(|_| !estimate || a.points.values().any(|x| x.b));
+        if matches!(q.page.as_str(), "明细" | "辅助明细")
+            && (!a.inactive.is_empty() || gap.is_some())
+        {
             let mut starts = Vec::new();
             for p in from..=to {
                 if a.inactive.contains(&p) && !plan.month_end.contains(&p) {
@@ -1909,6 +2139,10 @@ fn build_inner(
                     {
                         starts.push((p, None));
                     }
+                } else if gap.is_some_and(|gap| *gap < p) {
+                    // 缺月之后逐月重新找原表依据，不能继承断点前的逐笔余额。
+                    let value = amount_at(&accounts, a, &periods, p - 1, false, true)?.0;
+                    starts.push((p, value));
                 } else if a.inactive.contains(&(p - 1)) {
                     let mut values = a
                         .points
@@ -1922,7 +2156,17 @@ fn build_inner(
                     starts.push((p, opening));
                 }
             }
-            table.aux_starts.insert((code.clone(), ds.clone()), starts);
+            if end > to && gap.is_some() && gaps.contains(&to) {
+                // 调整前只能接续明确不含调整的十二月期末，不能叠加已含调整的余额。
+                let before = a.points.get(&normal(to)).and_then(|x| {
+                    x.close
+                        .filter(|_| x.cover == to && x.included.is_empty() && !x.conflict)
+                });
+                starts.push((to + 1, before));
+            }
+            table
+                .running_starts
+                .insert((code.clone(), ds.clone()), starts);
         }
         // 余额已整体移交，区间两端只由各自当时的分户贡献。
         if a.inactive.contains(&from) && !plan.month_end.contains(&from) {
@@ -1943,12 +2187,27 @@ fn build_inner(
             label.push_str(" · 含调整期数据")
         }
         let (mut dr, mut cr) = (0i64, 0i64);
-        let mut available = estimate
-            && (!aux || q.dim_filters.is_empty())
-            && !a
-                .points
-                .iter()
-                .any(|((p, _), x)| x.b && x.first <= to && month(*p) >= from);
+        let key = (code.clone(), ds.clone());
+        let verified = complete_journal
+            && (!aux || open.is_some() && close.is_some())
+            && cutoffs.get(&key).is_none_or(|&last| {
+                let Some(x) = a.points.get(&normal(last)) else {
+                    return false;
+                };
+                let (d, t) = checks.get(&key).copied().unwrap_or_default();
+                (jan..=last).all(|m| periods.contains(&normal(m)))
+                    && x.has_flow
+                    && x.matches_flow(d, t)
+                    && x.cover <= last
+                    && x.included.is_empty()
+            });
+        let mut available = verified
+            || estimate
+                && (!aux || q.dim_filters.is_empty())
+                && !a
+                    .points
+                    .iter()
+                    .any(|((p, _), x)| x.b && x.first <= to && month(*p) >= from);
         let mut qty = 0.;
         let mut units = BTreeSet::new();
         let mut missing_qty = false;
@@ -2082,10 +2341,10 @@ fn build_inner(
                 dr = dr.checked_add(d).context("科目汇总金额超限")?;
                 cr = cr.checked_add(t).context("科目汇总金额超限")?
             }
-        } else if a
-            .points
-            .values()
-            .any(|x| x.first < from && x.b && x.first > 0 && x.first / 100 == to / 100)
+        } else if !available
+            && a.points
+                .values()
+                .any(|x| x.first < from && x.b && x.first > 0 && x.first / 100 == to / 100)
             && !a.points.values().any(|x| x.j)
         {
             label.push_str(" · 累计表无法拆月")
@@ -2108,8 +2367,11 @@ fn build_inner(
             label.push_str(" · 调整期覆盖待核，跨年发生额缺依据");
             table.incomplete_flows.insert((code.clone(), ds.clone()));
         }
-        if aux && !q.dim_filters.is_empty() {
-            if !available
+        let filtered_aux = aux && !q.dim_filters.is_empty();
+        if filtered_aux || !gaps.is_empty() && (from < to || adjusted) {
+            if filtered_aux
+                && !historical
+                && !available
                 && open.is_none()
                 && close.is_none()
                 && !a
@@ -2122,8 +2384,11 @@ fn build_inner(
             // 只加有依据的发生额。跨期缺口不把其他期间的已知数抹掉。
             let mut covered = a.inactive.clone();
             for ((p, _), x) in &a.points {
+                if p % 100 > 12 {
+                    continue;
+                }
                 if x.j {
-                    covered.insert(month(*p));
+                    covered.insert(*p);
                 }
                 if x.has_flow
                     && x.cover >= 0
@@ -2136,24 +2401,28 @@ fn build_inner(
                             .get(&(p / 100))
                             .is_some_and(|(last, _)| last == p))
                 {
-                    covered.extend(x.first..=month(*p));
+                    covered.extend(x.first..=*p);
                 }
             }
             let expected = (to / 100 - from / 100) * 12 + to % 100 - from % 100 + 1;
-            if !available || from > to || (covered.range(from..=to).count() as i64) < expected {
+            if gaps.iter().any(|p| !covered.contains(p))
+                || filtered_aux
+                    && (!available
+                        || from > to
+                        || !verified && (covered.range(from..=to).count() as i64) < expected)
+            {
                 label.push_str(" · 发生额资料不全");
                 table.incomplete_flows.insert((code.clone(), ds.clone()));
             }
         }
-        // 余额只取决于时点。不能因单查当月看不到以前的红冲，就把其他客户全部挂起。
-        // 只跳过有分户原表时的纯发生额行；原表缺值、科目差额仍由重分类核对。
-        if for_moves && itemized.contains(code) && open.is_none() && close.is_none() {
-            let movement = a.points.values().try_fold((0i128, 0i128), |(dr, cr), x| {
-                (x.j && !x.b).then_some((dr + i128::from(x.dr), cr + i128::from(x.cr)))
-            });
-            if a.flow_only || movement == Some((0, 0)) {
-                continue;
-            }
+        // 余额已另列或已证实两端为零才可跳过，未知分户交给重分类核对。
+        if for_moves
+            && itemized.contains(code)
+            && (a.flow_only
+                || reversed_month.contains(&key)
+                || open == Some(0) && close == Some(0) && !a.points.values().any(|x| x.b))
+        {
+            continue;
         }
         if q.zero && close == Some(0)
             || q.idle && dr == 0 && cr == 0
@@ -2253,6 +2522,29 @@ fn build_inner(
         ]);
     }
     if !aux {
+        // 无原表的上级也可能只有下级月表，未提供序时账。按直接下级自底向上汇总一次。
+        if accounts
+            .values()
+            .any(|a| !a.children.is_empty() && !a.points.values().any(|x| x.b))
+        {
+            let mut amounts = row_amounts(&result)?;
+            for row in result.iter_mut().rev() {
+                let a = &accounts[&(row[0].clone(), String::new())];
+                if a.children.is_empty()
+                    || a.points.values().any(|x| x.b)
+                    || !a.children.iter().all(|key| amounts.contains_key(&key.0))
+                {
+                    continue;
+                }
+                let mut total = Amounts::default();
+                for key in &a.children {
+                    total.add(amounts[&key.0], false)?;
+                }
+                row[6] = total.0[1].map(money).unwrap_or_default();
+                row[7] = total.0[2].map(money).unwrap_or_default();
+                amounts.insert(row[0].clone(), total);
+            }
+        }
         let candidates = result
             .iter()
             .filter(|r| {
@@ -2286,9 +2578,14 @@ fn row_amounts(rows: &[Vec<String>]) -> Result<BTreeMap<String, Amounts>> {
         .collect()
 }
 
-fn totals(rows: &[Vec<String>], summaries: &BTreeSet<String>) -> Result<Value> {
+fn totals(table: &Table) -> Result<Value> {
+    let rows = &table.rows;
+    let summaries = &table.summaries;
     let mut sums = [0i64; 6];
-    let mut complete = !rows.is_empty();
+    let mut known = [!rows.is_empty(); 3];
+    let mut partial = false;
+    let mut consistent = [true; 3];
+    let mut unchecked = Vec::new();
     let amounts = row_amounts(rows)?;
     let branches = non_leaves(&amounts, summaries)?;
     let mut diffs = Vec::new();
@@ -2298,11 +2595,24 @@ fn totals(rows: &[Vec<String>], summaries: &BTreeSet<String>) -> Result<Value> {
             continue;
         }
         let amount = amounts[&r[0]];
-        complete &= amount.0.iter().all(Option::is_some);
+        let [opening, debit, credit, closing] = amount.0;
+        known[0] &= opening.is_some();
+        known[1] &= debit.is_some() && credit.is_some();
+        partial |= table
+            .incomplete_flows
+            .contains(&(r[0].clone(), String::new()));
+        known[2] &= closing.is_some();
         if let Some(&total) = branches.get(&r[0]) {
             let mut delta = amount;
             delta.add(total, true)?;
-            if delta.0 != [Some(0); 4] {
+            if delta.0.contains(&None) {
+                unchecked.push(&r[0]);
+            }
+            let [o, d, c, e] = delta.0.map(|v| v.is_some_and(|n| n != 0));
+            if o || d || c || e {
+                consistent[0] &= !o;
+                consistent[1] &= !d && !c;
+                consistent[2] &= !e;
                 let mut v = delta.data(&r[1]);
                 v["code"] = json!(r[0]);
                 diffs.push(v);
@@ -2322,6 +2632,12 @@ fn totals(rows: &[Vec<String>], summaries: &BTreeSet<String>) -> Result<Value> {
         }
     }
     let [open, dr, cr, end] = leaf.0;
+    let complete = !partial && known.iter().all(|&v| v);
+    let balanced = [
+        known[0].then_some(consistent[0] && open == Some(0)),
+        (known[1] && !partial).then_some(consistent[1] && dr == cr),
+        known[2].then_some(consistent[2] && end == Some(0)),
+    ];
     let reason = if !complete {
         "资料不完整"
     } else if !diffs.is_empty() {
@@ -2331,11 +2647,16 @@ fn totals(rows: &[Vec<String>], summaries: &BTreeSet<String>) -> Result<Value> {
     } else {
         ""
     };
-    let balanced = reason.is_empty();
-    let [a, b, d, h, e, f] = sums.map(money);
-    Ok(
-        json!({"openingDr":a,"openingCr":b,"dr":d,"cr":h,"closingDr":e,"closingCr":f,"complete":complete,"balanced":complete.then_some(balanced),"parentChildDiff":diffs,"balanceReason":reason}),
-    )
+    let pair = |i: usize| [sums[2 * i], sums[2 * i + 1]].map(|v| known[i].then(|| money(v)));
+    let [a, b] = pair(0);
+    let [d, h] = pair(1);
+    let [e, f] = pair(2);
+    Ok(json!({
+        "openingDr":a,"openingCr":b,"dr":d,"cr":h,"closingDr":e,"closingCr":f,
+        "openingBalanced":balanced[0],"movementBalanced":balanced[1],"closingBalanced":balanced[2],
+        "complete":complete,"balanced":complete.then_some(reason.is_empty()),
+        "parentChildDiff":diffs,"parentChildUnchecked":unchecked,"balanceReason":reason
+    }))
 }
 fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
     let mut map = BTreeMap::<String, (String, BTreeSet<String>)>::new();
@@ -2460,7 +2781,10 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
         ..Default::default()
     };
     let mut t = build(c, &all, false)?;
-    let full = totals(&t.rows, &t.summaries)?;
+    let full = totals(&t)?;
+    if !t.incomplete_flows.is_empty() {
+        t.note = "发生额资料不全，仅列已知数".into();
+    }
     let catalog = catalog(c, "")?;
     let branches = parents(t.rows.iter().map(|r| r[0].as_str()));
     let mut seen = BTreeMap::new();
@@ -2558,7 +2882,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
             r[2] = "2".into();
         }
     }
-    t.meta = json!({"fullTotals":full,"filteredTotals":totals(&t.rows,&t.summaries)?});
+    t.meta = json!({"fullTotals":full,"filteredTotals":totals(&t)?});
     t.sort(q);
     Ok(t)
 }

@@ -191,6 +191,17 @@ pub(super) fn read_mapping(c: &Connection, path: &std::path::Path) -> Result<Val
     validate(arr(&d["objects"]), &data, &db::setting(c, "账簿")?)?;
     Ok(json!(data))
 }
+pub(super) fn revenue(r: &Value) -> Option<&str> {
+    if arr(&r["missingIncome"]).iter().any(|k| k == "营业收入") {
+        return None;
+    }
+    arr(&r["income"])
+        .iter()
+        .find(|v| v[0] == "营业收入")
+        .map(|v| strv(&v[1]))
+        .filter(|v| !v.is_empty())
+}
+
 pub fn collect(
     c: &Connection,
     f: &mut Frame,
@@ -210,7 +221,12 @@ pub fn collect(
         identity(from / 100, d)
             .filter(|x| !strv(&x["type"]).contains(if supplier { "客户" } else { "供应商" }))
     };
-    let mut add = |d: &str, code: &str, col: usize, n: i64, allocated: bool| {
+    let mut add = |d: &str,
+                   code: &str,
+                   col: usize,
+                   n: i64,
+                   allocated: bool,
+                   (from, to): (i64, i64)| {
         let Some(x) = party(d) else {
             return;
         };
@@ -268,34 +284,53 @@ pub fn collect(
         }
         for (i, j) in [(6, 1), (7, 2)] {
             if !row[i].is_empty() {
-                add(&row[3], &row[0], j, reports::val(&row[i])?, false)
+                add(
+                    &row[3],
+                    &row[0],
+                    j,
+                    reports::val(&row[i])?,
+                    false,
+                    (from, to),
+                )
             }
         }
     }
     for ((d, code), n) in sums {
-        add(&d, &code, 0, n, false)
+        add(&d, &code, 0, n, false, (from, to))
     }
-    if supplier || r["incomePending"] == true {
+    if supplier {
         return Ok(());
     }
+    let Some(revenue) = revenue(r) else {
+        return Ok(());
+    };
     let end = if to % 100 == 12 { to + 87 } else { to };
     let mut missing = false;
     let mut assigned = 0i128;
-    let mut st=c.prepare("SELECT e.id,e.code,e.dims,ifnull(cr,0)-ifnull(dr,0)+ifnull(z.amt,0),e.v FROM entries e LEFT JOIN closing z ON z.id=e.id WHERE e.k='J' AND p BETWEEN ? AND ?")?;
+    let mut sales = Map::new();
+    for entry in arr(&r["trace"]).iter().filter(|x| x[0] == "营业收入") {
+        let (start, stop, sign) = trace_scope(r, entry, from, to);
+        for p in start..=stop {
+            sales.insert((strv(&entry[1]), p), (-sign, (start, stop)));
+        }
+    }
+    let mut st=c.prepare("SELECT e.id,e.code,e.dims,ifnull(cr,0)-ifnull(dr,0)+ifnull(z.amt,0),e.v,e.p FROM entries e LEFT JOIN closing z ON z.id=e.id WHERE e.k='J' AND p BETWEEN ? AND ?")?;
     let mut alloc=c.prepare("SELECT e.dims,CASE WHEN x.i=?1 THEN -x.a ELSE -x.b END FROM allocation x JOIN entries e ON e.id=CASE WHEN x.i=?1 THEN x.j ELSE x.i END WHERE x.v=?2 AND (x.i=?1 OR x.j=?1) AND x.i!=x.j AND x.why NOT LIKE '%待核%'")?;
     let mut rows = st.query([from, end])?;
     while let Some(row) = rows.next()? {
         let code: String = row.get(1)?;
         let n: i64 = row.get(3)?;
-        if r["accounts"][&code]["item"] != "营业收入" || n == 0 {
+        let p = row.get::<_, i64>(5)?.min(to);
+        let Some(&(sign, scope)) = sales.get(&(code.as_str(), p)) else {
+            continue;
+        };
+        if n == 0 {
             continue;
         }
-        let rule = &r["accounts"][&code];
-        let sign = -rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap();
         let d: String = row.get(2)?;
         if party(&d).is_some() {
             assigned += i128::from(n) * i128::from(sign);
-            add(&d, &code, 3, n * sign, false);
+            add(&d, &code, 3, n * sign, false, scope);
             continue;
         }
         let mut matches = vec![];
@@ -312,18 +347,13 @@ pub fn collect(
         if matches.iter().map(|x| x.1).sum::<i64>() == n {
             for (d, n) in matches {
                 assigned += i128::from(n) * i128::from(sign);
-                add(&d, &code, 3, n * sign, true)
+                add(&d, &code, 3, n * sign, true, scope)
             }
         } else {
             missing = true
         }
     }
-    let total = arr(&r["income"])
-        .iter()
-        .find(|v| v[0] == "营业收入")
-        .map(|v| reports::val(strv(&v[1])))
-        .transpose()?
-        .unwrap_or(0);
+    let total = reports::val(revenue)?;
     if missing || assigned != i128::from(total) {
         f.warnings.insert(
             "部分销售收入缺少客户直挂或可靠拆分依据，仅列已归属收入，不以含税往来替代".into(),

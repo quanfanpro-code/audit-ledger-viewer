@@ -268,6 +268,16 @@ impl BusinessLabels {
             .clone()
     }
 }
+// 同码跨月改用途时，利润表追溯行保留了当月的期间和列报方向。
+fn trace_scope(r: &Value, entry: &Value, from: i64, to: i64) -> (i64, i64, i64) {
+    let period = strv(&entry[11]).parse::<i64>().ok();
+    let sign = strv(&entry[12]).parse::<i64>().unwrap_or_else(|_| {
+        let rule = &r["accounts"][strv(&entry[1])];
+        rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap()
+    });
+    (period.unwrap_or(from), period.unwrap_or(to), sign)
+}
+
 fn frame(
     labels: &mut BusinessLabels,
     c: &mut Connection,
@@ -287,6 +297,7 @@ fn frame(
     let cross = p.from / 100 != p.to / 100;
     let mut same_forms = true;
     let mut blocked = false;
+    let mut missing_revenue = false;
     let mut meanings = Map::new();
     let mut presentation = Vec::new();
     let mut changed = Set::new();
@@ -411,22 +422,19 @@ fn frame(
                 local.entry(label).or_default().push(id)
             }
         }
-        if r["incomePending"] != true && f.plain && (a["kind"] == 1 || a["batch"] == true) {
+        if f.plain && (a["kind"] == 1 || a["batch"] == true) {
             // 只用已映射的主账及核对相符的辅助行。两个维度各自展示，均不再进入营业收入或成本合计。
             let flows = db::balance::aux_flows(c)?;
             let business = db::balance::BUSINESS_ONLY;
             for entry in arr(&r["trace"]) {
                 let code = strv(&entry[1]);
-                let rule = &r["accounts"][code];
                 let item = strv(&entry[0]);
-                if !matches!(item, "营业收入" | "营业成本") {
+                if !matches!(item, "营业收入" | "营业成本")
+                    || arr(&r["missingIncome"]).iter().any(|k| k == item)
+                {
                     continue;
                 }
-                let period = strv(&entry[11]).parse::<i64>().ok();
-                let (from, to) = (period.unwrap_or(from), period.unwrap_or(to));
-                let sign = strv(&entry[12]).parse::<i64>().unwrap_or_else(|_| {
-                    rule["side"].as_i64().unwrap() * rule["show"].as_i64().unwrap()
-                });
+                let (from, to, sign) = trace_scope(&r, entry, from, to);
                 let effective = db::audit::effective("entries");
                 let linked = db::audit::verified_link("entries");
                 let covered = db::balance::aux_covered();
@@ -609,6 +617,7 @@ fn frame(
             }
         }
         if a["kind"] == 7 || a["batch"] == true {
+            missing_revenue |= parties::revenue(&r).is_none();
             parties::collect(c, &mut f, g, &r, from, to, parties, a)?
         }
         presentation.extend_from_slice(arr(&r["presentationParts"]));
@@ -620,7 +629,7 @@ fn frame(
         f.warnings
             .insert(format!("{key} 跨年名称、项目或方向不同，不合并该编码取数"));
     }
-    if blocked {
+    if missing_revenue {
         for row in f.parties.values_mut() {
             row[3] = 0;
         }

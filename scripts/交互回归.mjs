@@ -260,6 +260,8 @@ before(async () => {
               debit: 60,
               credit: 0,
               lines: a.q.page === '辅助明细',
+              fullTotals: window.balanceCheck,
+              filteredTotals: window.balanceCheck,
             }
           }
           if (op === 'page' && window.subjects) {
@@ -1453,6 +1455,27 @@ test('二轮05 月间同文专栏与组合分开选择和联查', async () => {
   ])
 })
 
+test('资料齐全仍分别显示期初发生期末平衡状态', async () => {
+  try {
+    for (const ok of [false, true]) {
+      await page.evaluate(async (ok) => {
+        window.balanceCheck = {
+          complete: true, balanced: ok, openingBalanced: ok,
+          movementBalanced: true, closingBalanced: ok,
+          balanceReason: ok ? '' : '末级科目借贷不平',
+        }
+        await ledger({ page: '余额', from: 202601, to: 202601 })
+      }, ok)
+      const state = ok ? '平衡' : '存在差额'
+      const text = `期初${state}，发生平衡，期末${state}`
+      await page.getByText('全账套合计', { exact: false }).first().waitFor()
+      assert.ok((await page.locator('body').innerText()).includes(text))
+    }
+  } finally {
+    await page.evaluate(() => { window.balanceCheck = undefined })
+  }
+})
+
 test('五轮04 科目余额展开1122按原始组合双击贷方只查对应年度', async () => {
   const key = '客户:甲；项目:A'
   try {
@@ -1942,7 +1965,7 @@ test('升级 实际样式窄窗图例换行、大额刻度不越界', async () =
     assert.deepEqual(await ticks.allTextContents(), ['亿元', '0', '0.5', '1', '1.5', '2'])
     assert.equal(await page.locator('.chart svg text[x="963"]').last().textContent(), '50%')
     assert.match(await page.locator('.chart-legend').innerText(), /右轴/)
-    for (const [unit, top] of [['万元', '20000'], ['百万元', '200']]) {
+    for (const [unit, top] of [['万元', '20,000'], ['百万元', '200']]) {
       await page.evaluate((unit) => show('Chart', {
         unit, labels: ['本期'], series: [{ name: '金额', values: [200000000] }],
       }), unit)
@@ -1956,6 +1979,21 @@ test('升级 实际样式窄窗图例换行、大额刻度不越界', async () =
       el.className = ''
       el.style.width = ''
     })
+  }
+})
+
+test('纵轴金额按千分位分组，极值保留科学计数法', async () => {
+  for (const [value, ticks] of [
+    [200000, ['0', '50,000', '100,000', '150,000', '200,000']],
+    [2e16, ['0', '5.00e+7', '1.00e+8', '1.50e+8', '2.00e+8']],
+  ]) {
+    await page.evaluate((value) => show('Chart', {
+      labels: ['本期'], series: [{ name: '刻度' + value, values: [value] }],
+    }), value)
+    await page.locator('.chart-legend').filter({ hasText: '刻度' + value }).waitFor()
+    const axis = page.locator('.chart svg text.num[x="122"]')
+    assert.deepEqual(await axis.allTextContents(), ticks)
+    assert.ok(await axis.evaluateAll(nodes => nodes.every(n => n.getBBox().x >= 0)))
   }
 })
 
