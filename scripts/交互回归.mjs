@@ -1722,6 +1722,158 @@ test('升级 结构主分母、合并、排除减项、比较与损益', async (
     /损益各项目含正负抵消/,
   )
 })
+test('对方分级按一级归集、保留展开链、逐级联查和跨页输出', async () => {
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__
+    const invoke = api.invoke
+    window.restorePairs = () => (api.invoke = invoke)
+    const accounts = [['1002', '银行存款'], ['1002.01', '甲户'], ['1002.02', '乙户']]
+    const group = (peerCode, peer, parents, hasChildren, debit, credit, count) => ({
+      code: '1002', name: '银行存款', peerCode, peer, parents, hasChildren,
+      level: parents.length + 1, debit, credit, count, voucherCount: count,
+      types: [peerCode ? '直接对应' : '尚未确定'],
+    })
+    const groups = [
+      group('', '', [], false, '0', '10', 1),
+      group('1122', '应收账款', [], true, '501', '0', 501),
+      group('1122.01', '甲类', ['1122'], true, '500', '0', 500),
+      group('1122.01.01', '甲项', ['1122', '1122.01'], false, '500', '0', 500),
+      group('1221', '其他应收款', [], true, '99', '30', 2),
+      group('122101', '个人', ['1221'], false, '99', '30', 2),
+    ]
+    const detail = (i, peer, memo, dr, cr) => [
+      '202601', '记-' + i, String(i), '2', ...accounts[i % 2 + 1], memo, '',
+      peer.peer, peer.peerCode ? '2' : '', dr, cr, '0', peer.peerCode ? '直接' : '待核',
+      'v' + i, '3', peer.peerCode,
+    ]
+    const items = Array.from({ length: 500 }, (_, i) => detail(i, groups[3], '收款' + i, '1', '0'))
+    const details = {
+      '1122': [...items, detail(500, groups[1], '一级直记', '1', '0')],
+      '1122.01': items, '1122.01.01': items,
+      '': [detail(501, groups[0], '待核付款', '0', '10')],
+    }
+    api.invoke = async (cmd, args) => {
+      const { op, a } = args
+      if (op === 'accountNames') return [...accounts, ...groups.slice(1).filter(g => g.peerCode !== '1221').map(g => [g.peerCode, g.peer])]
+      if (a?.tabId?.endsWith('-list'))
+        return op === 'query' ? { count: accounts.length, epoch: 1 } : accounts
+      if (op === 'pairGroups') {
+        if (a.accountScope === '1002.02') return {
+          groups: ['50004999999999.9999', '49995000000000.0001'].map((v, i) => ({
+            ...group(String(4000 + i), '大额' + i, [], false, v, '0', 1),
+            code: '1002.02', name: '乙户',
+          })),
+        }
+        if (a.accountScope === '1002.01') return {
+          groups: Array.from({ length: 201 }, (_, i) => ({
+            ...group(String(3000 + i), '科目' + i, [], false, '1', '0', 1),
+            code: '1002.01', name: '甲户',
+          })),
+        }
+        return { groups: a.accountScope === '1002' ? groups : [] }
+      }
+      if (op === 'pairs') {
+        const all = a.accountScope === '1002' ? details[a.peerScope] ?? [] : []
+        const rows = window.shortPage && a.offset === 500 ? [] : all.slice(a.offset, a.offset + 500)
+        return { total: String(all.length), rows, auto: false }
+      }
+      return invoke(cmd, args)
+    }
+    stageView('对方科目分析', ['202601'], { 2026: { from: 202601, to: 202601 } })
+  })
+  const levels = page.getByLabel('对方科目级次')
+  const rows = page.locator('.stage tbody tr')
+  const row = code => rows.filter({ has: page.locator('td:nth-child(2)', { hasText: code }) })
+  const button = name => page.getByRole('button', { name, exact: true })
+  async function output() {
+    await page.evaluate(() => { window.clip = window.saved = null })
+    await button('复制').click()
+    await page.waitForFunction(() => window.clip)
+    await button('导出 XLSX').click()
+    await page.waitForFunction(() => window.saved?.snapshot)
+    const { headers, rows } = await page.evaluate(() => saved.snapshot)
+    assert.equal(await page.evaluate(() => clip), [headers, ...rows].map(r => r.join('\t')).join('\r\n'))
+    return rows
+  }
+  try {
+    await page.getByLabel('本方科目').locator('option').first().waitFor({ state: 'attached' })
+    assert.equal(await levels.inputValue(), '1')
+    await button('展开 1122').waitFor()
+    assert.equal(await rows.count(), 3)
+    assert.equal(await row('1122').locator('td').nth(3).innerText(), '83.50%')
+    await button('展开 1122').click()
+    assert.equal(await levels.inputValue(), 'custom')
+    await button('展开 1122.01').click()
+    assert.equal(await row('1122.01.01').locator('td span').first().evaluate(n => n.style.paddingLeft), '28px')
+    const summary = await output()
+    assert.equal(summary.length, 5)
+    assert.equal(summary.find(r => r[1].startsWith('1122 '))[3], '83.50%')
+    assert.equal(summary.find(r => r[1].startsWith('1221 '))[5], '75.00%')
+    assert.ok(!summary.some(r => r[1].startsWith('122101')))
+    await levels.selectOption('2')
+    await button('展开 1122.01').click()
+    assert.equal(await rows.count(), 6)
+    await button('收起 1122').click()
+    assert.equal(await rows.count(), 4)
+    await levels.selectOption('leaf')
+    assert.equal(await rows.count(), 3)
+    assert.match(await row('1122.01.01').innerText(), /应收账款 \/ 甲项/)
+    assert.match(await row('122101').innerText(), /其他应收款 \/ 个人/)
+    await levels.selectOption('exact2')
+    assert.equal(await rows.count(), 2)
+    assert.match(await row('1122.01').innerText(), /应收账款 \/ 甲类/)
+    await levels.selectOption('99')
+    assert.equal(await rows.count(), 6)
+    await button('收起 1122.01').dblclick()
+    assert.equal(await button('返回去向汇总').count(), 0)
+    await levels.selectOption('reset')
+    await row('1122').dblclick()
+    await page.getByText('收款0', { exact: true }).waitFor()
+    assert.equal(await rows.count(), 500)
+    assert.equal(await page.locator('th').nth(3).innerText(), '本方科目')
+    assert.match(await rows.first().innerText(), /银行存款 \/ 甲户.*应收账款 \/ 甲项/)
+    await button('下一页').click()
+    await page.getByText('一级直记').waitFor()
+    const all = await output()
+    assert.equal(all.length, 501)
+    assert.equal(all[500][2], '一级直记')
+    assert.equal(all[1][3], '1002.02 银行存款 / 乙户')
+    await rows.first().dblclick()
+    assert.equal(await page.evaluate(() => link.voucher), 'v500')
+    await page.evaluate(() => { window.shortPage = true; window.saved = null })
+    await button('导出 XLSX').click()
+    await page.getByText(/拆分结果变化/).waitFor()
+    assert.equal(await page.evaluate(() => saved), null)
+    await page.evaluate(() => { window.shortPage = false })
+    await button('返回去向汇总').click()
+    await levels.selectOption('3')
+    for (const peer of ['1122.01 甲类', '1122.01.01 甲项']) {
+      await row(peer).dblclick()
+      await page.getByText('收款499').waitFor()
+      assert.equal(await button('下一页').count(), 0)
+      await button('返回去向汇总').click()
+    }
+    await row('尚未确定').dblclick()
+    await page.getByText('待核付款').waitFor()
+    assert.equal((await output())[0][4], '尚未确定')
+    await button('返回去向汇总').click()
+    await levels.selectOption('exact3')
+    await page.getByLabel('本方科目').selectOption('1002.01')
+    await button('下一页').click()
+    assert.equal(await levels.inputValue(), '1')
+    assert.equal(await rows.count(), 1)
+    const across = await output()
+    assert.equal(across.length, 201)
+    assert.equal(across[200][0], '1002.01 银行存款 / 甲户')
+    assert.equal(across[200][5], '无法计算')
+    await page.getByLabel('本方科目').selectOption('1002.02')
+    await row('4000').waitFor()
+    assert.equal(await row('4000').locator('td').nth(3).innerText(), '50.00%')
+  } finally {
+    await page.evaluate(() => { window.shortPage = false; restorePairs() })
+  }
+})
+
 test('全量与单张拆分无需设置时限', async () => {
   await page.evaluate(() =>
     stageView('分配明细', ['202601'], { 2026: { from: 202601, to: 202601 } }),

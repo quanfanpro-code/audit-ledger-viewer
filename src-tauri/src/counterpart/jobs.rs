@@ -423,6 +423,22 @@ fn pair_sql(a: &Value) -> (String, String, String) {
     if let Some(code) = a["accountCode"].as_str() {
         sql.push_str(&format!(" AND e.code={}", quote(code)));
     }
+    for (key, field) in [("accountScope", "e.code"), ("peerScope", "f.code")] {
+        if let Some(code) = a[key].as_str() {
+            if key == "peerScope" {
+                if code.is_empty() {
+                    sql.push_str(" AND i=j");
+                    continue;
+                }
+                sql.push_str(" AND i!=j");
+            }
+            let code = quote(code);
+            sql.push_str(&format!(
+                " AND ({field}={code} OR ({field}>{code} AND {field}<{code}||char(1114111)
+                 AND is_child_code({code},{field})))"
+            ));
+        }
+    }
     if a["pending"] == true {
         sql.push_str(" AND why LIKE '%待核%'")
     }
@@ -466,16 +482,116 @@ pub fn list(c: &Connection, a: &Value) -> Result<Value> {
     )
 }
 
-pub fn groups(c: &Connection, a: &Value) -> Result<Value> {
-    let (sql, dr, cr) = pair_sql(a);
-    let mut groups = Vec::new();
-    let query=format!("SELECT e.code,max(e.name),CASE WHEN i=j THEN '' ELSE f.code END peerCode,
-        max(CASE WHEN i=j THEN '' ELSE f.name END),count(*),sum({dr}),sum({cr}),
-        count(DISTINCT e.v),group_concat(DISTINCT CASE
+const PAIR_TYPE: &str = "CASE
             WHEN i=j OR why LIKE '%待核%' OR why LIKE '%未决%' THEN '尚未确定'
             WHEN why LIKE '%人工%' THEN '人工确认'
             WHEN why LIKE '%直接%' OR why LIKE '%一借一贷%' OR why LIKE '%一对一%' OR why LIKE '%两行%' THEN '直接对应'
-            ELSE '按规则分配' END)
+            ELSE '按规则分配' END";
+
+#[derive(Default)]
+struct PeerTotal {
+    name: String,
+    debit: i64,
+    credit: i64,
+    count: usize,
+    vouchers: usize,
+    last_voucher: Option<String>,
+    types: BTreeSet<String>,
+}
+
+fn peer_tree(c: &Connection, account: &str, sql: &str, dr: &str, cr: &str) -> Result<Value> {
+    use db::balance::{ancestors, parents};
+    use rusqlite::OptionalExtension;
+
+    let mut names = c.prepare(
+        "SELECT name FROM entries WHERE k IN ('B','J') AND code=? AND name<>''
+         AND (k='J' OR cover IS NOT -1) ORDER BY p DESC,k LIMIT 1",
+    )?;
+    let mut name = |code: &str| names.query_row([code], |r| r.get::<_, String>(0)).optional();
+    let mut stmt = c.prepare(&format!(
+        "SELECT e.v,CASE WHEN i=j THEN '' ELSE f.code END,{dr},{cr},{PAIR_TYPE},
+         coalesce(f.name,''),coalesce(f.top_code,''),coalesce(f.top_name,'') {sql} ORDER BY e.v"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut totals = BTreeMap::<String, PeerTotal>::new();
+    let mut paths = BTreeMap::<String, Vec<String>>::new();
+    while let Some(r) = rows.next()? {
+        let peer = r.get_ref(1)?.as_str()?;
+        let top = r.get_ref(6)?.as_str()?;
+        if !paths.contains_key(peer) {
+            let label = r.get_ref(5)?.as_str()?;
+            let mut path = Vec::new();
+            let mut parts = clean(label).split(['/', '—', '-', '_', '\\']);
+            for parent in ancestors(peer) {
+                let part = parts.next().unwrap_or("");
+                if !totals.contains_key(parent) {
+                    let known = name(parent)?;
+                    // 奇数位数字编码只采信已有上级，避免把相似编码误作下级。
+                    if known.is_none()
+                        && parent != top
+                        && peer.len() % 2 == 1
+                        && !peer.contains(['.', '-'])
+                    {
+                        continue;
+                    }
+                    totals.entry(parent.into()).or_default().name = known.unwrap_or_default();
+                }
+                let group = totals.get_mut(parent).context("缺少对方上级科目")?;
+                if group.name.is_empty() && part != label {
+                    group.name = part.into();
+                }
+                path.push(parent.into());
+            }
+            totals.entry(peer.into()).or_default().name =
+                if peer.is_empty() { String::new() } else { label.into() };
+            path.push(peer.into());
+            paths.insert(peer.into(), path);
+        }
+        let voucher = r.get_ref(0)?.as_str_or_null()?;
+        let debit = r.get(2)?;
+        let credit = r.get(3)?;
+        let kind = r.get_ref(4)?.as_str()?;
+        for code in &paths[peer] {
+            let total = totals.get_mut(code).context("缺少对方科目")?;
+            if total.name.is_empty() && !code.is_empty() && code == top {
+                total.name = r.get(7)?;
+            }
+            total.count += 1;
+            total.debit = total.debit.checked_add(debit).context("借方合计超限")?;
+            total.credit = total.credit.checked_add(credit).context("贷方合计超限")?;
+            // 按凭证排序后，每个节点只需保留上一张凭证，跨子户也只计一次。
+            if voucher.is_some() && total.last_voucher.as_deref() != voucher {
+                total.vouchers += 1;
+                total.last_voucher = voucher.map(str::to_owned);
+            }
+            if !total.types.contains(kind) {
+                total.types.insert(kind.into());
+            }
+        }
+    }
+    let branches = parents(totals.keys().map(String::as_str));
+    let account_name = name(account)?.unwrap_or_default();
+    let mut groups = Vec::new();
+    for (peer, t) in &totals {
+        let chain: Vec<_> = ancestors(peer).filter(|p| totals.contains_key(*p)).collect();
+        let label = if t.name.is_empty() { peer } else { &t.name };
+        groups.push(json!({"code":account,"name":account_name,"peerCode":peer,"peer":label,
+            "parents":chain,"level":chain.len()+1,"hasChildren":branches.contains(peer.as_str()),
+            "count":t.count,"debit":money(t.debit),"credit":money(t.credit),
+            "voucherCount":t.vouchers,"types":t.types}));
+    }
+    Ok(json!({"groups":groups}))
+}
+
+pub fn groups(c: &Connection, a: &Value) -> Result<Value> {
+    let (sql, dr, cr) = pair_sql(a);
+    if let Some(account) = a["accountScope"].as_str() {
+        return peer_tree(c, account, &sql, &dr, &cr);
+    }
+    let mut groups = Vec::new();
+    let query=format!("SELECT e.code,max(e.name),CASE WHEN i=j THEN '' ELSE f.code END peerCode,
+        max(CASE WHEN i=j THEN '' ELSE f.name END),count(*),sum({dr}),sum({cr}),
+        count(DISTINCT e.v),group_concat(DISTINCT {PAIR_TYPE})
         {sql} GROUP BY e.code,peerCode ORDER BY e.code,peerCode");
     for r in sets(c, &query)? {
         groups.push(json!({"code":r[0],"name":r[1],"peerCode":r[2],"peer":r[3],

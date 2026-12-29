@@ -1234,6 +1234,132 @@ fn y07_十二期独立排名后仍可联查并导出十表() {
         .any(|r| r[1].to_string() == "资产合计"));
 }
 
+fn 分级配对账套() -> Session {
+    let c = book();
+    c.execute_batch(
+        r"INSERT INTO entries(k,p,rawp,v,code,name,dr,cr,top_code,top_name) VALUES
+        ('J',202601,'202601','v1','1002.01','甲户',300001,0,NULL,NULL),
+        ('J',202601,'202601','v1','1002.02','乙户',200000,0,NULL,NULL),
+        ('J',202601,'202601','v1','1122.01.01','甲项',0,300001,NULL,NULL),
+        ('J',202601,'202601','v1','1122.02','乙项',0,200000,NULL,NULL),
+        ('J',202601,'202601','v2','1002','银行存款',0,100000,NULL,NULL),
+        ('J',202601,'202601','v2','1122','应收账款',100000,0,NULL,NULL),
+        ('J',202601,'202601','v3','1002.02','乙户',400000,0,NULL,NULL),
+        ('J',202601,'202601','v3','122101','单位',0,400000,'1221','其他应收款'),
+        ('J',202601,'202601','v4','1002.01','甲户',50000,0,NULL,NULL),
+        ('J',202601,'202601','v5','10020','相似编码',90000,0,NULL,NULL),
+        ('J',202601,'202601','v5','1122','应收账款',0,90000,NULL,NULL),
+        ('B',202601,'202601','','1122.01','甲类',0,0,NULL,NULL),
+        ('J',202601,'202601','v6','1002.01','甲户',60000,0,NULL,NULL),
+        ('J',202601,'202601','v6','224101','其他应付款\个人',0,60000,NULL,NULL);
+        INSERT INTO allocation(v,i,j,a,b,why) VALUES
+        ('v1',1,3,300001,-300001,'直接'),('v2',6,5,100000,-100000,'人工'),
+        ('v1',2,4,200000,-200000,'分配'),('v3',7,8,400000,-400000,'直接'),
+        ('v4',9,9,50000,0,'待核'),('v5',10,11,90000,-90000,'直接'),
+        ('v6',13,14,60000,-60000,'直接');",
+    )
+    .unwrap();
+    session(c)
+}
+
+#[test]
+fn 对方分级合并子户并跨明细去重凭证() {
+    let mut s = 分级配对账套();
+    let req = json!({"from":202601,"to":202601,"accountScope":"1002"});
+    let data = ask(&mut s, "pairGroups", req.clone());
+    let rows = data["groups"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["code"] == "1002"));
+    let group = |code: &str| rows.iter().find(|r| r["peerCode"] == code).unwrap();
+    let root = group("1122");
+    assert_eq!(root["count"], 3);
+    assert_eq!(root["voucherCount"], 2);
+    assert_eq!(root["debit"], "50.0001");
+    assert_eq!(root["credit"], "10.00");
+    assert_eq!(root["types"], json!(["人工确认", "按规则分配", "直接对应"]));
+    assert_eq!(group("1122.01")["peer"], "甲类");
+    assert_eq!(group("1122.01.01")["parents"], json!(["1122", "1122.01"]));
+    assert_eq!(group("1122.01.01")["level"], 3);
+    assert_eq!(group("1122.01.01")["hasChildren"], false);
+    assert_eq!(group("1122.01")["hasChildren"], true);
+    assert_eq!(group("1221")["peer"], "其他应收款");
+    assert_eq!(group("2241")["peer"], "其他应付款");
+    assert_eq!(group("")["types"], json!(["尚未确定"]));
+    assert_eq!(rows.len(), 9);
+    for row in rows {
+        let mut detail = req.clone();
+        detail["peerScope"] = row["peerCode"].clone();
+        let page = ask(&mut s, "pairs", detail);
+        assert_eq!(page["total"], row["count"].to_string());
+        assert_eq!(page["debit"], row["debit"]);
+        assert_eq!(page["credit"], row["credit"]);
+    }
+}
+
+#[test]
+fn 对方分级首笔缺一级名称仍使用其他明细的一级信息() {
+    let mut s = 分级配对账套();
+    s.db.as_ref().unwrap().execute_batch(
+        "INSERT INTO entries(k,p,rawp,v,code,name,dr,cr) VALUES
+        ('J',202601,'202601','v0','1002.02','乙户',50000,0),
+        ('J',202601,'202601','v0','122102','个人',0,50000);
+        INSERT INTO allocation(v,i,j,a,b,why) VALUES('v0',15,16,50000,-50000,'直接');",
+    ).unwrap();
+    let req = json!({"from":202601,"to":202601,"accountScope":"1002.02"});
+    let data = ask(&mut s, "pairGroups", req);
+    let row = data["groups"].as_array().unwrap().iter().find(|g| g["peerCode"] == "1221").unwrap();
+    assert_eq!(row["peer"], "其他应收款");
+    assert_eq!(row["debit"], "45.00");
+}
+
+#[test]
+fn 对方分级导出回读父子行占比与明细双方科目() {
+    let summary = json!({
+        "title":"对方科目分析",
+        "headers":["本方科目","对方科目","借方流入","借方占比"],
+        "colMeta":[{"role":"text"},{"role":"text"},{"role":"amount"},{"role":"amount"}],
+        "rows":[["1002 银行存款","1122 应收账款","50.00","50.00%"],
+                ["1002 银行存款","1122.01 甲类","30.00","30.00%"]]
+    });
+    let detail = json!({
+        "title":"对方科目分析",
+        "headers":["期间","凭证字号","摘要","本方科目","对方科目","借方金额"],
+        "rows":[["202601","记-1","收款","1002.01 银行存款 / 甲户","1122.01 应收账款 / 甲类","30.00"]]
+    });
+    let read = |data: &Value, name: &str| {
+        let bytes = crate::analysis::excel::snapshot(data, |_| Ok(())).unwrap();
+        xlsx(bytes, name).worksheet_range("对方科目分析").unwrap()
+    };
+    let table = read(&summary, "对方分级汇总");
+    for (peer, share) in [("1122 应收账款", "0.5"), ("1122.01 甲类", "0.3")] {
+        let row = table.rows().find(|r| r[1].to_string() == peer).unwrap();
+        assert_eq!(row[3].to_string(), share);
+    }
+    let table = read(&detail, "对方分级明细");
+    let row = table.rows().find(|r| r[1].to_string() == "记-1").unwrap();
+    assert_eq!(row[3].to_string(), "1002.01 银行存款 / 甲户");
+    assert_eq!(row[4].to_string(), "1122.01 应收账款 / 甲类");
+}
+
+#[test]
+fn 对方分级双击各级包含本级直记且未定单列() {
+    let mut s = 分级配对账套();
+    for (account, peer, ids) in [
+        ("1002", "1122", vec!["1", "2", "5"]),
+        ("1002", "1122.01", vec!["1"]),
+        ("1002", "1122.01.01", vec!["1"]),
+        ("1002.02", "1122", vec!["2"]),
+        ("1002", "1221", vec!["7"]),
+        ("1002", "", vec!["9"]),
+        ("1002.02", "", vec![]),
+        ("1002", "1122'", vec![]),
+    ] {
+        let req = json!({"from":202601,"to":202601,"accountScope":account,"peerScope":peer});
+        let data = ask(&mut s, "pairs", req);
+        let rows = data["rows"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r[2].as_str().unwrap()).collect::<Vec<_>>(), ids);
+    }
+}
+
 #[test]
 fn y09_同名对方按编码汇总() {
     let c = income();

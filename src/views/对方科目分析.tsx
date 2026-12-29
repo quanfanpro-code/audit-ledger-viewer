@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { call } from '../Import'
 import type { Props } from '../Stage'
 import { Money, exportSheet } from '../components/报表归属'
-import { useAccounts, percent, isChildCode } from '../format'
+import { accountDisplay, buildAccountHierarchy, useAccounts } from '../format'
+import { decimal4, units4 } from './科目余额表'
 import { readAll, type Info } from '../Workspace'
 import { writeTable } from '../ledger'
 type Page = { total: string; rows: string[][]; auto: boolean }
@@ -11,6 +12,9 @@ type Group = {
   name: string
   peer: string
   peerCode: string
+  parents: string[]
+  level: number
+  hasChildren: boolean
   debit: string
   credit: string
   count: number
@@ -18,18 +22,57 @@ type Group = {
   types: string[]
 }
 const type = (r: string[]) =>
-  !r[8] || /待核|未决/.test(r[13])
+  !r[16] || /待核|未决/.test(r[13])
     ? '尚未确定'
     : /人工/.test(r[13])
       ? '人工确认'
       : /直接|一借一贷|一对一|两行/.test(r[13])
         ? '直接对应'
         : '按规则分配'
+// 先按万分之一取整，避免大额四位小数在舍入边界丢失精度。
+function share(raw: string, total: bigint) {
+  if (!total) return '无法计算'
+  const n = units4(raw)
+  const d = total < 0n ? -total : total
+  const value = ((n < 0n ? -n : n) * 10000n + d / 2n) / d
+  const sign = value && n * total < 0n ? '-' : ''
+  return (
+    sign +
+    (value / 100n).toLocaleString('zh-CN') +
+    '.' +
+    String(value % 100n).padStart(2, '0') +
+    '%'
+  )
+}
+
+function ordered(groups: Group[]) {
+  const children = new Map<string | undefined, Group[]>()
+  for (const g of groups) {
+    const parent = g.parents.at(-1)
+    if (!children.has(parent)) children.set(parent, [])
+    children.get(parent)!.push(g)
+  }
+  const result: Group[] = []
+  function visit(parent?: string) {
+    const branch = children.get(parent)
+    if (!branch) return
+    branch.sort((a, b) => +b.debit + +b.credit - +a.debit - +a.credit)
+    for (const g of branch) {
+      result.push(g)
+      if (g.hasChildren) visit(g.peerCode)
+    }
+  }
+  visit()
+  return result
+}
+
 export function Opponent(p: Props) {
-  const account = useAccounts()
+  const directory = useAccounts()
   const [accounts, set] = useState<string[][]>([]),
     [code, choose] = useState(''),
     [groups, load] = useState<Group[]>([]),
+    [mode, setMode] = useState('1'),
+    [expanded, expand] = useState(new Set<string>()),
     [focus, select] = useState<Group>(),
     [status, state] = useState(''),
     [error, warn] = useState(''),
@@ -37,6 +80,9 @@ export function Opponent(p: Props) {
     [offset, skip] = useState(0),
     [msg, say] = useState('')
   const [from, to] = p.range ?? [p.start, p.end]
+  useEffect(() => {
+    setMode('1')
+  }, [code, from, to])
   useEffect(() => {
     if (!p.visible) return
     let live = true
@@ -68,14 +114,9 @@ export function Opponent(p: Props) {
       const { groups } = await call<{ groups: Group[] }>('pairGroups', {
         from,
         to,
-        code,
+        accountScope: code,
       })
-      if (live)
-        load(
-          groups
-            .filter((g) => g.code === code || isChildCode(code, g.code))
-            .sort((a, b) => +b.debit + +b.credit - +a.debit - +a.credit),
-        )
+      if (live) load(ordered(groups))
     }
     query().catch((e) => live && warn(String(e)))
     return () => {
@@ -87,8 +128,8 @@ export function Opponent(p: Props) {
     call<Page>('pairs', {
       from,
       to,
-      accountCode: g.code,
-      peerCode: g.peerCode,
+      accountScope: g.code,
+      peerScope: g.peerCode,
       offset,
     })
   useEffect(() => {
@@ -119,18 +160,73 @@ export function Opponent(p: Props) {
     const timer = setInterval(() => split({}), 700)
     return () => clearInterval(timer)
   }, [running, p.visible])
-  const dr = groups.reduce((a, x) => a + Number(x.debit), 0),
-    cr = groups.reduce((a, x) => a + Number(x.credit), 0)
+  // 余额表和分级汇总可能补出原始目录里没有的一级科目。
+  const account = useMemo(
+    () =>
+      accountDisplay(
+        buildAccountHierarchy([
+          ...accounts.map(([code, name]) => ({
+            code,
+            name: directory.raw(code) || name,
+          })),
+          ...groups.map((g) => ({
+            code: g.peerCode,
+            name: directory.raw(g.peerCode) || g.peer,
+          })),
+        ]),
+      ),
+    [accounts, groups, directory],
+  )
+  const roots = groups.filter((g) => g.level === 1)
+  const dr = roots.reduce((a, x) => a + units4(x.debit), 0n),
+    cr = roots.reduce((a, x) => a + units4(x.credit), 0n)
+  const levels = Array.from(
+    { length: groups.reduce((n, g) => Math.max(n, g.level), 1) },
+    (_, i) => i + 1,
+  )
+  const flat = mode === 'leaf' || mode.startsWith('exact')
+  const opened = (g: Group) =>
+    mode === 'custom'
+      ? expanded.has(g.peerCode)
+      : mode === '99' || g.level < Number(mode)
+  const visible = groups.filter((g) => {
+    if (mode === 'leaf') return !g.hasChildren
+    if (flat) return mode === 'exact' + g.level
+    if (mode === 'custom') return g.parents.every((k) => expanded.has(k))
+    return mode === '99' || g.level <= Number(mode)
+  })
+  function changeLevel(value: string, node?: Group) {
+    if (value === 'custom') {
+      const next =
+        mode === 'custom'
+          ? new Set(expanded)
+          : new Set(
+              groups
+                .filter((g) => g.hasChildren && opened(g))
+                .map((g) => g.peerCode),
+            )
+      if (node) {
+        node.parents.forEach((k) => next.add(k))
+        if (opened(node)) next.delete(node.peerCode)
+        else next.add(node.peerCode)
+      }
+      expand(next)
+    }
+    setMode(value === 'reset' ? '1' : value)
+    if (!node) skip(0)
+  }
+  const own = account.label(code, account.raw(code) || groups[0]?.name)
   const headers = (
     focus
-      ? '期间 凭证字号 摘要 对方科目 借方金额 贷方金额 对应类型 分配依据'
+      ? '期间 凭证字号 摘要 本方科目 对方科目 借方金额 贷方金额 对应类型 分配依据'
       : '本方科目 对方科目 借方流入 借方占比 贷方流出 贷方占比 笔数 凭证数 对应类型'
   ).split(' ')
   const detailRow = (r: string[]) => [
     r[0],
     r[1],
     r[6],
-    r[16] + ' ' + r[8],
+    account.label(r[4], r[5]),
+    r[16] ? account.label(r[16], r[8]) : '尚未确定',
     r[10],
     r[11],
     type(r),
@@ -138,16 +234,20 @@ export function Opponent(p: Props) {
   ]
   const rows = focus
     ? detail.map(detailRow)
-    : groups.map((g) => [
-        g.code + ' ' + g.name,
-        g.peerCode ? g.peerCode + ' ' + g.peer : '尚未确定',
+    : visible.map((g) => [
+        own,
+        !g.peerCode
+          ? '尚未确定'
+          : flat
+            ? account.label(g.peerCode, g.peer)
+            : g.peerCode + ' ' + g.peer,
         g.debit,
-        dr ? percent(+g.debit / dr) : '无法计算',
+        share(g.debit, dr),
         g.credit,
-        cr ? percent(+g.credit / cr) : '无法计算',
+        share(g.credit, cr),
         String(g.count),
         String(g.voucherCount),
-        [...g.types].join('、'),
+        g.types.join('、'),
       ])
   const count = focus?.count ?? rows.length,
     size = focus ? 500 : 200
@@ -157,7 +257,11 @@ export function Opponent(p: Props) {
       if (focus)
         for (let i = 0; i < focus.count; i += 500) {
           const batch = await queryDetails(focus, i)
-          if (+batch.total !== focus.count) throw Error('拆分结果变化，请刷新')
+          if (
+            +batch.total !== focus.count ||
+            batch.rows.length !== Math.min(500, focus.count - i)
+          )
+            throw Error('拆分结果变化，请刷新')
           data.push(...batch.rows.map(detailRow))
         }
       if (copy) await writeTable([headers, ...data])
@@ -179,9 +283,10 @@ export function Opponent(p: Props) {
   function open(i: number) {
     if (focus) p.drill({ voucher: detail[i - offset][14] })
     else {
-      select(groups[i])
+      select(visible[i])
       skip(0)
     }
+    warn('')
   }
   return (
     <section className="stage">
@@ -197,6 +302,30 @@ export function Opponent(p: Props) {
             </option>
           ))}
         </select>
+        {!focus && (
+          <select
+            aria-label="对方科目级次"
+            value={mode}
+            onChange={(e) => changeLevel(e.target.value)}
+          >
+            {levels.map((n) => (
+              <option key={n} value={n}>
+                {n === 1 ? '显示到一级' : '显示到 ' + n + ' 级'}
+              </option>
+            ))}
+            <option value="99">全部展开</option>
+            <option value="reset">全部收缩</option>
+            <option value="leaf">只看末级</option>
+            <optgroup label="只看指定级次">
+              {levels.map((n) => (
+                <option key={n} value={'exact' + n}>
+                  只看第 {n} 级
+                </option>
+              ))}
+            </optgroup>
+            <option value="custom">自定义展开</option>
+          </select>
+        )}
         {[from, to].map((n, i) => (
           <input
             type="month"
@@ -223,6 +352,7 @@ export function Opponent(p: Props) {
           <button
             onClick={() => {
               select(undefined)
+              warn('')
               skip(0)
             }}
           >
@@ -231,8 +361,8 @@ export function Opponent(p: Props) {
         ) : (
           <b>按对方科目汇总</b>
         )}
-        借方 <Money v={focus?.debit ?? dr} /> 贷方{' '}
-        <Money v={focus?.credit ?? cr} /> · 借贷分别计算占比{' '}
+        借方 <Money v={focus?.debit ?? decimal4(dr)} /> 贷方{' '}
+        <Money v={focus?.credit ?? decimal4(cr)} /> · 借贷分别计算占比{' '}
         {running && <progress />}
         <span>{status}</span>
         {msg}
@@ -250,23 +380,20 @@ export function Opponent(p: Props) {
           <tbody>
             {(focus ? rows : rows.slice(offset, offset + size)).map((r, i) => (
               <tr
-                key={i}
+                key={focus ? i : visible[i + offset].peerCode}
+                className={
+                  !focus && visible[i + offset].level === 1 ? 'summary' : ''
+                }
                 tabIndex={0}
                 onDoubleClick={() => open(i + offset)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') open(i + offset)
+                  if (e.key === 'Enter' && e.target === e.currentTarget)
+                    open(i + offset)
                 }}
               >
-                {r.map((raw, j) => {
-                  const g = groups[i + offset]
-                  const v =
-                    focus && j === 3
-                      ? account.label(detail[i][16], detail[i][8])
-                      : !focus && j === 0
-                        ? account.label(g.code, g.name)
-                        : !focus && j === 1 && g.peerCode
-                          ? account.label(g.peerCode, g.peer)
-                          : raw
+                {r.map((v, j) => {
+                  const g =
+                    !focus && !flat && j === 1 ? visible[i + offset] : undefined
                   return (
                     <td
                       title={v}
@@ -275,7 +402,33 @@ export function Opponent(p: Props) {
                         /流入|流出|金额|占比|数/.test(headers[j]) ? 'num' : ''
                       }
                     >
-                      {/流入|流出|金额/.test(headers[j]) ? <Money v={v} /> : v}
+                      {g ? (
+                        <span style={{ paddingLeft: (g.level - 1) * 14 }}>
+                          {g.hasChildren ? (
+                            <button
+                              className="branch-toggle"
+                              aria-label={
+                                (opened(g) ? '收起 ' : '展开 ') + g.peerCode
+                              }
+                              aria-expanded={opened(g)}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                changeLevel('custom', g)
+                              }}
+                            >
+                              {opened(g) ? '−' : '+'}
+                            </button>
+                          ) : (
+                            <i className="branch-space" />
+                          )}
+                          {v}
+                        </span>
+                      ) : /流入|流出|金额/.test(headers[j]) ? (
+                        <Money v={v} />
+                      ) : (
+                        v
+                      )}
                     </td>
                   )
                 })}
