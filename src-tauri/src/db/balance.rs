@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const OPTION: &str = "无余额表按零推算";
 pub(crate) const NAME_CONFLICT: &str = "科目名称冲突待核";
-const UNLISTED_ZERO: &str = "原表未列·红冲归零";
+pub(crate) const UNLISTED_ZERO: &str = "原表未列·红冲归零（余额推算）";
 pub const SOURCE: &str = "假设期初为0由序时账推算";
 pub const NOTICE: &str =
     "当前启用了无余额表按期初为0推算，未提供余额表的科目由序时账跨年滚算，请结合建账时点核实期初";
@@ -854,6 +854,51 @@ pub(crate) fn aux_flows(c: &Connection) -> Result<String> {
         OR {covered})) OR ({main} AND NOT {covered}))"))
 }
 
+// 只在辅助账中替换联查键。凭证展示和原始维度仍读取原值。
+pub(super) fn aux_entries(c: &Connection) -> Result<(String, String)> {
+    let flows = aux_flows(c)?;
+    let dims = super::audit::effective("entries");
+    let mut links = vec![];
+    let mut stmt=c.prepare("SELECT code,firstp,p,dims FROM entries WHERE k='H' AND cover BETWEEN 0 AND p
+        AND included='[]' AND p%100<=12 AND instr(dims,'；')=0
+        AND substr(dims,instr(dims,':')+1) IN ('未列明辅助项目','未指定','未指定辅助项目','未列明')")?;
+    let mut rows = stmt.query([])?;
+    // 其他未列分户借贷分别归零时，不影响空辅助联查，也不据此推算其余额。
+    let mut matched=c.prepare_cached("WITH h AS (
+        SELECT CASE WHEN dims=?4 THEN '' ELSE dims END ds, sum(ifnull(dr,0)) d,sum(ifnull(cr,0)) t,
+        count(*) n,count(coalesce(dr,cr)) valid FROM entries WHERE k='H' AND code=?1 AND firstp=?2 AND p=?3 GROUP BY dims
+    ), j AS (
+        SELECT dims ds,sum(ifnull(dr,0)) d,sum(ifnull(cr,0)) t,count(*) n,count(coalesce(dr,cr)) valid
+        FROM entries WHERE k='J' AND code=?1 AND p BETWEEN ?2 AND ?3 GROUP BY dims
+    )
+    SELECT EXISTS(SELECT 1 FROM j WHERE ds='')
+        AND NOT EXISTS(SELECT 1 FROM entries WHERE k='A' AND code=?1 AND p BETWEEN ?2 AND ?3)
+        AND NOT EXISTS(SELECT 1 FROM h FULL JOIN j USING(ds) WHERE
+          (h.ds IS NULL AND (j.ds='' OR j.d<>0 OR j.t<>0)) OR h.n!=h.valid
+          OR h.n!=1 OR j.n!=j.valid OR ifnull(h.d,0)!=ifnull(j.d,0) OR ifnull(h.t,0)!=ifnull(j.t,0))")?;
+    while let Some(row) = rows.next()? {
+        let (code, first, last, ds): (String, i64, i64, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        if matched.query_row(rusqlite::params![code, first, last, ds], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            links.push(format!(
+                "({},{first},{last},{})",
+                super::query::quote(&code),
+                super::query::quote(&ds)
+            ));
+        }
+    }
+    if links.is_empty() {
+        return Ok((flows, dims));
+    }
+    let link=format!("(SELECT min(column4) FROM (VALUES {}) WHERE column1=entries.code AND entries.p BETWEEN column2 AND column3 HAVING count(DISTINCT column4)=1)",links.join(","));
+    Ok((
+        format!("({flows} OR (k='J' AND dims='' AND {link} IS NOT NULL))"),
+        format!("CASE WHEN k='J' AND dims='' THEN coalesce({link},'') ELSE {dims} END"),
+    ))
+}
+
 pub(crate) fn aux_covered() -> String {
     let group = "SELECT sum(ifnull(j.dr,0)),sum(ifnull(j.cr,0)) FROM entries j
         WHERE j.k='J' AND j.v=entries.v AND j.code=entries.code AND j.day=entries.day
@@ -1511,6 +1556,13 @@ pub(crate) fn aux_subtotals(
         ));
     }
     let mut skip = Vec::new();
+    let mut independent = c.prepare(&format!(
+        "SELECT EXISTS(
+        SELECT 1 FROM {table} h JOIN {table} j ON j.k='J' AND j.code=h.code AND j.dims=h.dims
+        AND j.p BETWEEN h.firstp AND h.p WHERE h.rowid=?1 AND h.k='H' AND h.cover BETWEEN 0 AND h.p
+        AND h.included='[]' GROUP BY h.rowid HAVING sum(ifnull(j.dr,0))=ifnull(h.dr,0)
+        AND sum(ifnull(j.cr,0))=ifnull(h.cr,0) AND (ifnull(h.dr,0)<>0 OR ifnull(h.cr,0)<>0))"
+    ))?;
     for group in groups.values_mut().filter(|g| g.len() > 1) {
         group.sort_by_key(|(_, blank, parts, _)| (*blank, std::cmp::Reverse(parts.len())));
         // 只有已保留的更细行才参与下一层核对，最后用同一集合核空白总计。
@@ -1553,6 +1605,8 @@ pub(crate) fn aux_subtotals(
             if count > 0
                 && amounts.iter().any(Option::is_some)
                 && sums == amounts.map(|v| i128::from(v.unwrap_or_default()))
+                // 两种维度组合恰好同额时，序时账按原维度核平的独立发生不能当作小计。
+                && (*blank || !independent.query_row([id], |row| row.get::<_,bool>(0))?)
             {
                 if let Some(group) = combined.get(id) {
                     skip.extend_from_slice(&group.ids);
@@ -1609,7 +1663,11 @@ fn build_inner(
     let mut accounts = Accounts::new();
     let mut periods = BTreeSet::new();
     let dim = if aux { "dims" } else { "''" };
-    let types = if aux { &aux_flows(c)? } else { "k='J'" };
+    let (types, flow_dims) = if aux {
+        aux_entries(c)?
+    } else {
+        ("k='J'".into(), String::new())
+    };
     let kind = if aux { "H" } else { "B" };
     let end = if to % 100 == 12 { to + 87 } else { to };
     // 保留累计表的查询范围，只切换名称取证时点。
@@ -1772,14 +1830,21 @@ fn build_inner(
         })
         .collect::<BTreeMap<_, _>>();
     let mut checks = BTreeMap::<(String, String), (i128, i128)>::new();
-    let annual_codes = cutoffs
-        .iter()
-        .filter_map(|((code, _), &p)| (aux && p == jan + 11).then_some(code))
-        .collect::<BTreeSet<_>>();
-    let mut annual_checks = BTreeMap::new();
+    let mut cut_by_code = BTreeMap::new();
+    if count_year {
+        for ((code, _), a) in &accounts {
+            for ((p, _), x) in &a.points {
+                if x.b && x.cover >= 0 && x.first >= jan && x.first < *p && *p <= jan + 11 {
+                    let last = cut_by_code.entry(code.clone()).or_insert((*p, x.first));
+                    *last = (*last).max((*p, x.first));
+                }
+            }
+        }
+    }
+    let mut cumulative_checks = BTreeMap::new();
     let mut monthly_checks = BTreeMap::new();
     let sql = if aux {
-        let dim = super::audit::effective("entries");
+        let dim = flow_dims;
         format!("SELECT code,{dim},p,CASE WHEN min(name)=max(name) THEN min(name) ELSE '{NAME_CONFLICT}' END,sum(dr),sum(cr),min(src),min(line),CASE WHEN count(*) FILTER(WHERE (ifnull(dr,0)<>0 OR ifnull(cr,0)<>0) AND nullif(trim(qty),'') IS NULL)=0 THEN sum(CAST(qty AS REAL)) END,min(unit),max(unit),rawp FROM entries WHERE {types} AND {cond} GROUP BY code,{dim},rawp")
     } else {
         format!(
@@ -1835,9 +1900,15 @@ fn build_inner(
                 sums.0 += d;
                 sums.1 += t;
             };
-            // 年度缺户也要核到十二月，不能按该户另有的中期表提前截止。
-            if aux && !estimate && annual_codes.contains(&key.0) {
-                accumulate(annual_checks.entry(key.clone()).or_default());
+            if aux && !estimate {
+                if let Some(&(last, first)) =
+                    cut_by_code.get(&key.0).filter(|&&(m, f)| f <= p && p <= m)
+                {
+                    let flows = cumulative_checks
+                        .entry((first, last))
+                        .or_insert_with(BTreeMap::new);
+                    accumulate(flows.entry(key.clone()).or_default());
+                }
             }
             if aux && !estimate && for_moves && p <= to {
                 // 历史分户也参与缺户计数，只有当月发生额参与月表核对。
@@ -1932,17 +2003,21 @@ fn build_inner(
         .filter(|m| (1..=12).contains(&(m % 100)) && !periods.contains(&normal(*m)))
         .collect::<Vec<_>>();
     let complete_journal = !cross_year && gaps.is_empty();
-    let full_year = complete_journal && (jan..=jan + 11).all(|m| periods.contains(&normal(m)));
     let mut reversed_month = BTreeSet::new();
     let mut annual_verified = BTreeSet::new();
     let mut conflicts = BTreeSet::new();
     // 按科目选择核平原表。独立月表只证明当月冲净，不能据此推年初。
-    for (first, last, flows) in [(jan, jan + 11, annual_checks), (to, to, monthly_checks)] {
+    for (first, last, flows) in cumulative_checks
+        .into_iter()
+        .map(|((first, p), f)| (first, p, f))
+        .chain(std::iter::once((to, to, monthly_checks)))
+    {
         let annual = first != last;
         if !aux || !q.raw_period.is_empty() || !annual && flows.is_empty() {
             continue;
         }
-        let can_verify = !flows.is_empty() && (!annual || full_year);
+        let can_verify =
+            !flows.is_empty() && (!annual || (first..=last).all(|m| periods.contains(&normal(m))));
         let mut verified = BTreeSet::new();
         // 缺项保留 NULL。四项中任一明确不等即冲突，只有四项全齐且相等才核平。
         for r in super::audit::sets(c, &format!("WITH detail AS (
@@ -1961,6 +2036,7 @@ fn build_inner(
           FROM entries b JOIN detail h ON h.code=b.code
           WHERE b.k='B' AND b.p={last} AND b.firstp={first} AND b.cover BETWEEN 0 AND {last} AND b.included='[]'"))? {
             // 缺年度主账可另核月表，已知的账表差额不能由月表消除。
+            if annual && cut_by_code.get(&r[0])!=Some(&(last,first)) {continue;}
             if r[1] == "0" {
                 conflicts.insert(r[0].clone());
             } else if can_verify && r[1] == "1" && r[2] == "1"
@@ -1973,6 +2049,9 @@ fn build_inner(
             continue;
         }
         for (key, a) in &accounts {
+            if !verified.contains(&key.0) {
+                continue;
+            }
             let (d, t) = flows.get(key).copied().unwrap_or_default();
             if let Some(x) = a.points.get(&normal(last)).filter(|x| x.b) {
                 if x.first != first || x.cover < 0 {
@@ -2017,8 +2096,8 @@ fn build_inner(
                 };
                 if annual {
                     a.carry.insert(
-                        jan - 1,
-                        (Some(0), "分户全年红冲归零，主账与分户四项核平".into()),
+                        first - 1,
+                        (Some(0), "分户累计红冲归零，主账与分户四项核平".into()),
                     );
                 } else {
                     reversed_month.insert(key.clone());
@@ -2026,7 +2105,7 @@ fn build_inner(
             }
         }
         if annual {
-            annual_verified = verified;
+            annual_verified.extend(verified);
         }
     }
     let mut coverage = BTreeMap::new();
@@ -2109,7 +2188,7 @@ fn build_inner(
             if a.name.is_empty() {
                 a.name = r[2].clone();
             }
-            let label = if r[3].is_empty() { UNLISTED_ZERO } else { "独立上级原表四项核平，红冲归零" };
+            let label = if r[3].is_empty() { UNLISTED_ZERO } else { "原表未列·红冲归零（余额推算） · 上级四项核平" };
             a.carry.insert(r[1].parse::<i64>()? - 1, (Some(0), label.into()));
         }
         add_parents(&mut accounts);

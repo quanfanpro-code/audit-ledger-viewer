@@ -237,6 +237,8 @@ pub(crate) fn party_kind(s: &str) -> bool {
         "个人",
         "员工",
         "职员",
+        "人员档案",
+        "职工档案",
         "往来单位",
         "客商",
         "往来对象",
@@ -501,6 +503,7 @@ pub fn stage(
         }
     }
     let start = card.header + card.depth - 1;
+    let signed = signed_columns(s, card);
     let probing = probe.is_some();
     let mut auxiliary = super::matching::Totals::new();
     let mut summaries = vec![];
@@ -623,7 +626,7 @@ pub fn stage(
                         }
                     }
                 }
-                let bal = |prefix: &str| signed_balance(&get, prefix);
+                let bal = |prefix: &str| signed_balance(&get, prefix, &signed);
                 let closing = bal("期末")?;
                 let opening = if card.cumulative && both {
                     bal("年初")?
@@ -850,9 +853,79 @@ fn direction(raw: &str) -> Result<Option<i64>> {
     }
 }
 
+// 整列比较两种口径，勾稽相同才用贷方负数分布决定。借贷双栏不变。
+pub(crate) fn signed_columns(s: &Sheet, card: &Card) -> [bool; 3] {
+    let prefixes = ["年初", "期初", "期末"];
+    let mut votes = [0i64; 3];
+    let mut scores = [0i64; 8];
+    if !card.fields.iter().any(|f| f.ends_with("方向"))
+        || !card
+            .fields
+            .iter()
+            .any(|f| prefixes.iter().any(|p| f == &format!("{p}金额")))
+    {
+        return [false; 3];
+    }
+    let both = card.fields.iter().any(|k| k == "借") && card.fields.iter().any(|k| k == "累计借");
+    for (i, row) in s.rows.iter().enumerate().skip(card.header + card.depth - 1) {
+        if super::mapping::skip(s, card, i) {
+            continue;
+        }
+        let get = |k: &str| {
+            card.fields
+                .iter()
+                .position(|x| x == k)
+                .and_then(|j| row.get(j))
+                .map_or("", String::as_str)
+        };
+        let values = prefixes.map(|p| {
+            [false, true].map(|signed| signed_balance(get, p, &[signed; 3]).ok().flatten())
+        });
+        for (j, [directed, raw]) in values.iter().enumerate() {
+            if directed != raw {
+                votes[j] += if *raw < Some(0) { 1 } else { -1 };
+            }
+        }
+        for (j, pref) in [(0, "累计"), (1, "")] {
+            let amt = |k: &str| amount(get(&format!("{pref}{k}"))).ok().flatten();
+            let (d, t) = (amt("借"), amt("贷"));
+            if d.is_none() && t.is_none() {
+                continue;
+            }
+            let change = i128::from(d.unwrap_or(0)) - i128::from(t.unwrap_or(0));
+            let start = if values[j][0].is_none() && !both {
+                1 - j
+            } else {
+                j
+            };
+            for (mask, score) in scores.iter_mut().enumerate() {
+                if let (Some(a), Some(b)) =
+                    (values[start][(mask >> start) & 1], values[2][mask >> 2])
+                {
+                    *score += i64::from(i128::from(a) + change == i128::from(b));
+                }
+            }
+        }
+    }
+    let mask = (0..8)
+        .max_by_key(|&m| {
+            (
+                scores[m],
+                (0..3)
+                    .filter(|i| m & (1 << i) != 0)
+                    .map(|i| votes[i])
+                    .sum::<i64>(),
+                std::cmp::Reverse(m),
+            )
+        })
+        .unwrap();
+    [1, 2, 4].map(|b| mask & b != 0)
+}
+
 pub(crate) fn signed_balance<'a>(
     get: impl Fn(&str) -> &'a str,
     prefix: &str,
+    signed: &[bool; 3],
 ) -> Result<Option<i64>> {
     let amt = |key: &str| amount(get(key));
     let pair = |l: &str, r: &str| -> Result<_> { Ok((amt(l)?, amt(r)?)) };
@@ -873,6 +946,13 @@ pub(crate) fn signed_balance<'a>(
         sign != Some(0) || v == 0,
         "{prefix}方向为平但余额非零，请核实"
     );
+    if signed[match prefix {
+        "年初" => 0,
+        "期初" => 1,
+        _ => 2,
+    }] {
+        return Ok(Some(v));
+    }
     // 未提供方向时保留原表的带符号金额。
     Ok(Some(v.checked_mul(sign.unwrap_or(1)).context("余额超限")?))
 }

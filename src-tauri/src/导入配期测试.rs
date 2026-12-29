@@ -135,6 +135,17 @@ fn balance(name: &str, n: i64) -> Sheet {
 }
 
 #[test]
+fn 首批_无年份跨批逐科唯一配期与多解() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202501, 10)]);
+    let b = preview(&mut c, vec![balance("科目余额表", 20), journal(202601, 20)]);
+    assert_eq!(b.cards[0].period, "202601");
+    let mut b = Batch::new(&c, vec![balance("科目余额表", 10), journal(202601, 10)]).unwrap();
+    assert!(b.preview(&mut c).is_err());
+    assert!(b.cards[0].period.is_empty());
+}
+
+#[test]
 fn 全年与一季度同批按末级配期() {
     let mut c = fresh();
     let mut sheets = vec![

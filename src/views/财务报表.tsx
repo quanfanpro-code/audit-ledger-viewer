@@ -96,13 +96,9 @@ export async function readReports(periods: Years, reclass?: boolean) {
   return { columns, balance: union('balance'), income: union('income') }
 }
 const period = (c: Column, bs: boolean) =>
-  c.year +
-  '年' +
-  (bs ? '' : (c.coverage.from % 100) + '–') +
-  (c.coverage.to % 100) +
-  '月' +
-  (bs ? '末' : '') +
-  (c.coverage.ok ? '' : ' · 缺月')
+  bs
+    ? c.year + '年' + (c.coverage.to % 100) + '月末' + (c.coverage.ok ? '' : ' · 缺月')
+    : c.coverage.label
 function reason(a: Column, b: Column, bs: boolean) {
   if (a.version !== b.version) return '跨制度不可比'
   if (

@@ -8,7 +8,7 @@ use regex::Regex;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -53,7 +53,10 @@ fn enterprise_income(n: &str) -> bool {
             .flat_map(|t| t[6].as_str().unwrap().split_whitespace())
             .collect()
     });
-    RULES.income.contains(n) || EXTRA.contains(n)
+    n != "以前年度损益调整"
+        && (RULES.income.contains(n)
+            || EXTRA.contains(n)
+            || crate::reports::profit_rule(n).is_some())
 }
 pub fn income(s: &str) -> bool {
     let n = root(s);
@@ -80,6 +83,64 @@ fn compatible(a: &str, b: &str) -> bool {
         _ => enterprise_income(n),
     }
 }
+// 同一组必须两侧各自配平。先试原栏，再试损益性质和经济方向。
+pub(crate) fn sides(
+    r: &[Line],
+    es: &[usize],
+    ps: &[usize],
+) -> Option<Vec<(Vec<usize>, Vec<usize>)>> {
+    if es.len() < 2 || ps.is_empty() {
+        return None;
+    }
+    let modes = if es.iter().all(|&i| root(&r[i].name) == "本年利润") {
+        3
+    } else {
+        1
+    };
+    for mode in 0..modes {
+        let mut groups = vec![(vec![], vec![]), (vec![], vec![])];
+        for &i in es {
+            let debit = if mode == 2 {
+                r[i].net() > 0
+            } else {
+                r[i].dr != 0
+            };
+            groups[debit as usize].0.push(i);
+        }
+        for &i in ps {
+            let x = &r[i];
+            let debit = match mode {
+                0 => x.dr != 0,
+                1 => crate::reports::profit_rule(&x.name).map_or_else(
+                    || {
+                        ["收入", "收益", "损益"]
+                            .iter()
+                            .any(|s| root(&x.name).ends_with(s))
+                    },
+                    |rule| rule.side < 0,
+                ),
+                _ => x.net() > 0,
+            };
+            groups[(!debit) as usize].1.push(i);
+        }
+        groups.retain(|(e, d)| !e.is_empty() || !d.is_empty());
+        if groups.iter().all(|(e, d)| {
+            !e.is_empty()
+                && !d.is_empty()
+                && e.iter().all(|&i| clean(&r[i].name) == clean(&r[e[0]].name))
+                && d.iter().all(|&i| compatible(&r[e[0]].name, &r[i].name))
+                && e.iter()
+                    .chain(d)
+                    .map(|&i| i128::from(r[i].net()))
+                    .sum::<i128>()
+                    == 0
+        }) {
+            return Some(groups);
+        }
+    }
+    None
+}
+
 pub fn detect(r: &[Line], ms: u64) -> Vec<(i64, &'static str)> {
     let until = Instant::now()
         .checked_add(Duration::from_millis(ms))
@@ -173,35 +234,11 @@ pub fn detect(r: &[Line], ms: u64) -> Vec<(i64, &'static str)> {
             }
         }
         ps.retain(|i| !unrelated.contains(i));
-        if es.len() > 1 && !ps.is_empty() {
-            let mut sides = vec![];
-            for dr in [true, false] {
-                let e = es
-                    .iter()
-                    .copied()
-                    .filter(|&i| (r[i].dr != 0) == dr)
-                    .collect::<Vec<_>>();
-                let d = ps
-                    .iter()
-                    .copied()
-                    .filter(|&i| (r[i].dr != 0) != dr)
-                    .collect::<Vec<_>>();
-                if !e.is_empty()
-                    && !d.is_empty()
-                    && sum(&e) + sum(&d) == 0
-                    && d.iter().all(|&i| compatible(&r[e[0]].name, &r[i].name))
-                    && e.iter().all(|&i| clean(&r[e[0]].name) == clean(&r[i].name))
-                {
-                    sides.extend(e);
-                    sides.extend(d)
-                }
+        if sides(r, &es, &ps).is_some() {
+            for &i in es.iter().chain(&ps) {
+                out[i] = (r[i].net(), "双向损益结转核对")
             }
-            if sides.len() == es.len() + ps.len() {
-                for i in sides {
-                    out[i] = (r[i].net(), "双向损益结转核对")
-                }
-                continue;
-            }
+            continue;
         }
         for &i in &es {
             if Instant::now() >= until {
@@ -335,10 +372,138 @@ pub fn voucher(c: &Connection, v: &str) -> Result<Vec<Line>> {
     Ok(rows)
 }
 
+const VERIFIED: &str = "期间损益结转核平";
+
+// 只给整张由本年利润和损益构成的凭证走快速核验，混合业务仍由逐组识别隔离。
+fn candidate(r: &[Line]) -> bool {
+    if !r.iter().all(Line::valid) || r.iter().map(|x| i128::from(x.net())).sum::<i128>() != 0 {
+        return false;
+    }
+    let (es, ps): (Vec<_>, Vec<_>) = (0..r.len()).partition(|&i| root(&r[i].name) == "本年利润");
+    !ps.is_empty()
+        && match es.len() {
+            1 => ps.iter().all(|&i| compatible(&r[es[0]].name, &r[i].name)),
+            2 => sides(r, &es, &ps).is_some(),
+            _ => false,
+        }
+}
+
+fn aux_key(ds: &str) -> String {
+    crate::importer::dims::parts(ds)
+        .map(|v| {
+            if let Some((key, _)) = v.split_once(' ') {
+                if key
+                    .split_once(':')
+                    .is_some_and(|(_, id)| id.bytes().any(|c| c.is_ascii_digit()))
+                {
+                    return key;
+                }
+            }
+            v
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+// 按月一次归集。只有外围业务或独立期初能够证明结清，候选内部互抵不算证据。
+fn settled(
+    c: &Connection,
+    candidates: &HashSet<i64>,
+    codes: &HashSet<(i64, String)>,
+) -> Result<HashSet<(i64, String)>> {
+    let mut result = HashSet::new();
+    if candidates.is_empty() {
+        return Ok(result);
+    }
+    #[derive(Default)]
+    struct Balance {
+        net: i128,
+        business: bool,
+        summary: bool,
+        invalid: bool,
+        aux: HashMap<String, (i128, bool)>,
+        closing_keys: HashSet<String>,
+    }
+    let mut totals = HashMap::<String, Balance>::new();
+    let mut touched = HashSet::new();
+    let mut period = 0;
+    let mut stmt =
+        c.prepare("SELECT p,code,id,dr,cr,dims FROM entries WHERE k='J' ORDER BY p,code")?;
+    let mut rows = stmt.query([])?;
+    let mut opening=c.prepare_cached("SELECT min(opening),max(opening) FROM entries WHERE k='B' AND code=?1 AND firstp=?2 AND cover>=0")?;
+    loop {
+        let row = rows.next()?;
+        let p = match row {
+            Some(x) => x.get::<_, i64>(0)?,
+            None => 0,
+        };
+        if period != p {
+            for code in touched.drain() {
+                let b = totals.get_mut(&code).unwrap();
+                // 明细结转只核本批涉及的分户，汇总结转才要求整科结清。
+                let cleared = if b.summary {
+                    b.net == 0
+                } else {
+                    b.closing_keys.iter().all(|k| b.aux[k] == (0, true))
+                };
+                if !b.invalid && b.business && cleared {
+                    result.insert((period, code));
+                }
+                if b.summary && b.net == 0 {
+                    *b = Balance::default();
+                } else {
+                    for k in b.closing_keys.drain() {
+                        if b.aux[&k].0 == 0 {
+                            b.aux.remove(&k);
+                        }
+                    }
+                    b.business &= b.net != 0 || !b.aux.is_empty();
+                }
+            }
+            if period / 100 != p / 100 {
+                totals.clear();
+            }
+            period = p;
+        }
+        let Some(row) = row else { break };
+        let key = (p / 100, row.get::<_, String>(1)?);
+        if !codes.contains(&key) {
+            continue;
+        }
+        let code = key.1;
+        let b = totals.entry(code.clone()).or_default();
+        if !b.business && b.net == 0 && b.aux.is_empty() {
+            let (lo, hi): (Option<i64>, Option<i64>) =
+                opening.query_row(params![code, p], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            b.invalid |= lo != hi;
+            b.net = i128::from(lo.unwrap_or_default());
+            b.summary = b.net != 0;
+            b.business = b.summary;
+        }
+        let (d, t): (Option<i64>, Option<i64>) = (row.get(3)?, row.get(4)?);
+        let n = i128::from(d.unwrap_or(0)) - i128::from(t.unwrap_or(0));
+        b.invalid |= d.is_none() && t.is_none();
+        let ds = row.get_ref(5)?.as_str().unwrap_or("");
+        let key = aux_key(ds);
+        let detail = b.aux.entry(key.clone()).or_default();
+        detail.0 += n;
+        if candidates.contains(&row.get::<_, i64>(2)?) {
+            touched.insert(code);
+            b.summary |= ds.is_empty();
+            b.closing_keys.insert(key);
+        } else {
+            b.business |= n != 0;
+            detail.1 |= n != 0;
+        }
+        b.net += n;
+    }
+    Ok(result)
+}
+
 pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
     // 余额表只列权益上级时也要找到账内明细。旧自动结果无论是否仍命中，都交给 detect 重判。
     let child = crate::db::balance::CHILD_SQL;
-    let sql=format!("SELECT DISTINCT v,p/100 FROM entries WHERE k='J' AND ({where_p}) AND (
+    let sql=format!("SELECT DISTINCT v,p FROM entries WHERE k='J' AND ({where_p}) AND (
         name LIKE '%本年利润%' OR name LIKE '%利润分配%' OR name LIKE '%未分配利润%'
         OR name LIKE '%限定性净资产%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%'
         OR id IN (SELECT id FROM closing WHERE manual=0)
@@ -355,21 +520,54 @@ pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
     )?;
     let mut loaded = None;
     let mut names = crate::db::balance::AccountNames::default();
+    let mut vouchers = vec![];
+    let mut candidates = HashSet::new();
+    let mut codes = HashSet::new();
     for row in sets(c, &sql)? {
         let v = &row[0];
-        let year = row[1].parse()?;
+        let p = row[1].parse::<i64>()?;
+        let year = p / 100;
         if loaded != Some(year) {
             names = crate::db::balance::AccountNames::load(c, year)?;
             loaded = Some(year);
         }
         let mut r = lines(c, v)?;
         qualify(c, &mut r, &names)?;
+        let pure = candidate(&r);
+        if pure {
+            for x in &r {
+                candidates.insert(x.id);
+                if !equity(&x.name) {
+                    codes.insert((year, x.code.clone()));
+                }
+            }
+        }
+        vouchers.push((v.clone(), p, r, pure));
+    }
+    let verified = settled(c, &candidates, &codes)?;
+    let refresh = crate::db::setting(c, crate::db::RULE_REFRESH)? != "1";
+    for (v, p, mut r, pure) in vouchers {
+        let v = &v;
+        let checked = pure
+            && r.iter()
+                .all(|x| equity(&x.name) || verified.contains(&(p, x.code.clone())));
+        let tags = if checked {
+            let why = if r.iter().filter(|x| equity(&x.name)).count() == 2 {
+                "双向损益结转核对"
+            } else {
+                VERIFIED
+            };
+            r.iter().map(|x| (x.net(), why)).collect()
+        } else {
+            detect(&r, 20)
+        };
         let mut changed = false;
-        for (x, (n, why)) in r.iter().zip(detect(&r, 20)) {
+        for (x, (n, why)) in r.iter_mut().zip(tags) {
+            x.verified = checked;
             changed |= ins.execute(params![x.id, n, why])? != 0;
         }
         // 已有自动拆分才同步重算，人工拆分和未启用拆分的账套保持不变。
-        if changed
+        if (changed || refresh)
             && c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM allocation WHERE v=? AND manual=0)",
                 [v],

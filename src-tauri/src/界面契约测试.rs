@@ -508,11 +508,11 @@ fn 收入成本按年展月与毛利率百分点() {
         json!({"from":202501,"to":202501,"kind":1}),
     );
     let y = &v["options"]["annual"][1];
-    assert_eq!(y["months"].as_array().unwrap().len(), 12);
+    assert_eq!(y["months"].as_array().unwrap().len(), 1);
     assert_eq!(y["months"][0]["revenue"], 100.0);
     assert_eq!(y["months"][0]["marginPp"], 10.0);
     assert_eq!(y["margin"], 0.5);
-    assert!(y["marginPp"].is_null(), "缺月年度不可比");
+    assert_eq!(y["marginPp"], 10.0, "两年同为一月，实际期间可比");
 }
 
 #[test]

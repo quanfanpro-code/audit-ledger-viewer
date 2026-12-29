@@ -73,9 +73,54 @@ pub fn review(c: &Connection) -> Result<Vec<Review>> {
                 .join("/");
             let code = code.clone();
             cfg.check_name(&code, &name);
-            let (rule, inferred) = resolve(&cat, &cfg, v, &code, &name);
+            let (mut rule, inferred) = resolve(&cat, &cfg, v, &code, &name);
+            let mut advice = None;
+            if v.starts_with("一般企业")
+                && !cfg.maps.contains_key(&code)
+                && !name.contains(balance::NAME_CONFLICT)
+            {
+                match root(&name) {
+                    "服务成本" | "待处理财产损溢" if rule.is_none() => {
+                        // 期初和期末均明确为零且发生已结清的成本不需要人工指定余额去向。
+                        if c.prepare_cached("SELECT count(*)>0 AND count(*)=sum(CASE WHEN opening=0 AND closing=0
+                            AND dr=cr THEN 1 ELSE 0 END) FROM stage WHERE k='B' AND code=?1 AND p/100=?2")?
+                            .query_row(rusqlite::params![code,year], |r|r.get::<_,bool>(0))? { continue; }
+                        advice = Some("暂列待分配资产，请按实际性质指定项目");
+                    }
+                    "内部往来" => {
+                        let n = c.prepare_cached("SELECT closing FROM stage WHERE k='B' AND code=?1 AND p/100=?2 ORDER BY p DESC LIMIT 1")?
+                            .query_map(rusqlite::params![code,year], |r|r.get::<_,Option<i64>>(0))?.next().transpose()?.flatten();
+                        if let Some(n) = n {
+                            if n == 0 {
+                                continue;
+                            }
+                            rule = cat
+                                .get(if n < 0 {
+                                    "其他应付款"
+                                } else {
+                                    "其他应收款"
+                                })
+                                .cloned();
+                        }
+                        advice = Some("按对象余额方向建议，借方其他应收款、贷方其他应付款");
+                    }
+                    "研发支出" if code == "5301" && !name.contains("费用化") => {
+                        let direct = c.query_row("SELECT EXISTS(SELECT 1 FROM stage j JOIN stage e ON e.v=j.v AND e.k='J'
+                            WHERE j.k='J' AND j.p/100=?1 AND j.code=?2 AND ifnull(j.cr,0)<>0 AND (e.code='4103' OR e.name='本年利润'))",
+                            rusqlite::params![year,code],|r|r.get::<_,bool>(0))?;
+                        if !direct {
+                            rule = cat.get("开发支出").cloned();
+                            advice = Some(
+                                "研发余额建议开发支出，复核资本化条件，已转入损益的金额不重复列支",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let mut options = vec![];
             let reason = match &rule {
+                _ if advice.is_some() => advice.unwrap(),
                 Some(r) if r.kind == "取消" => "已取消映射",
                 Some(_) if inferred => "按编码推断，请复核",
                 Some(_)

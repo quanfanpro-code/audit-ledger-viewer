@@ -31,6 +31,9 @@ pub fn sql_text(expr: &str) -> String {
 }
 
 pub fn unparsed(raw: &str, part: &str) -> bool {
+    if part == "未拆分:未列明辅助项目" {
+        return false;
+    }
     let Some((key, _)) = part.split_once(':') else {
         return false;
     };

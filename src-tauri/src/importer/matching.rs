@@ -1,5 +1,5 @@
 use super::{parse, Card, Sheet};
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
@@ -47,10 +47,68 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
             return Ok(());
         }
     }
-    let Ok(year) = card.year.parse::<i64>() else {
-        bail!("{}", parse::MISSING)
+    let inferred = card.year.trim().is_empty();
+    let years = if inferred {
+        let mut stmt = c.prepare(
+            "SELECT p/100 FROM stage WHERE k IN ('J','A')
+            UNION SELECT p/100 FROM entries WHERE k IN ('J','A')",
+        )?;
+        let years = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        years
+    } else {
+        vec![card
+            .year
+            .parse::<i64>()
+            .map_err(|_| anyhow::anyhow!("请核对年份"))?]
     };
-    ensure!((1900..=2199).contains(&year), "请核对年份");
+    let monthly = leaves(c, s, card, false)?;
+    let annual = if has("累计借") {
+        leaves(c, s, card, true)?
+    } else {
+        monthly.clone()
+    };
+    let mut matches = vec![];
+    for year in years {
+        ensure!((1900..=2199).contains(&year), "请核对年份");
+        let (hits, source) = year_hits(c, card, year, &monthly, &annual, inferred)?;
+        matches.extend(hits.into_iter().map(|hit| (year, source, hit)));
+    }
+    ensure!(!matches.is_empty(), "{}", parse::MISSING);
+    ensure!(
+        matches.len() == 1,
+        "有多个期间或口径与发生额相符，请手动填写截止年月并核对年度累计设置"
+    );
+    let (year, source, (p, cumulative, cover)) = matches.pop().unwrap();
+    if !cover.is_empty() {
+        card.cover = cover;
+    }
+    card.period = p.to_string();
+    card.cumulative = cumulative;
+    let from = if inferred {
+        "序时账候选年度"
+    } else if s.file.contains(&card.year) {
+        "文件名"
+    } else if s.sheet.contains(&card.year) {
+        "工作表名"
+    } else {
+        "表头标题"
+    };
+    let mode = if cumulative { "年度累计" } else { "单月" };
+    card.matched = format!("已结合{from} {year} 年并与{source}核对匹配为 {p}（{mode}）");
+    Ok(())
+}
+
+fn year_hits(
+    c: &Connection,
+    card: &Card,
+    year: i64,
+    monthly: &Totals,
+    annual: &Totals,
+    inferred: bool,
+) -> Result<(Vec<(i64, bool, String)>, &'static str)> {
+    let has = |key: &str| card.fields.iter().any(|v| v == key);
     let base = year * 100;
     let (kind, other) = if card.kind == "H" {
         ("A", "J")
@@ -101,15 +159,9 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
         }
     }
     ensure!(
-        !months.is_empty(),
+        inferred || !months.is_empty(),
         "未找到 {year} 年配套序时账，请手动填写 6 位截止年月"
     );
-    let monthly = leaves(c, s, card, false)?;
-    let annual = if has("累计借") {
-        leaves(c, s, card, true)?
-    } else {
-        monthly.clone()
-    };
     let mut combined = Totals::new();
     let mut hits = Vec::new();
     for (i, (p, mut month)) in months.into_iter().enumerate() {
@@ -121,7 +173,7 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
             v.1 += cr;
         }
         combined.retain(|_, v| *v != (0, 0));
-        for (cumulative, target, base) in [(false, &monthly, &month), (true, &annual, &combined)] {
+        for (cumulative, target, base) in [(false, monthly, &month), (true, annual, &combined)] {
             if target.is_empty() || !cumulative && has("累计借") && !has("借") && p % 100 != 1 {
                 continue;
             }
@@ -196,7 +248,7 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
         }
     }
     ensure!(
-        !hits.is_empty(),
+        inferred || !hits.is_empty(),
         "{year} 年余额表发生额与{source}核对不一致，请核对调整期覆盖及表内容或手动填写截止年月"
     );
     // 同一张表的两组发生额均核平，只有一个截止月。
@@ -208,24 +260,5 @@ pub fn fill(c: &Connection, s: &Sheet, card: &mut Card) -> Result<()> {
     {
         hits.retain(|(_, annual, _)| *annual);
     }
-    ensure!(
-        hits.len() == 1,
-        "{year} 年有多个期间或口径与发生额相符，请手动填写截止年月并核对年度累计设置"
-    );
-    let (p, cumulative, cover) = hits.pop().unwrap();
-    if !cover.is_empty() {
-        card.cover = cover;
-    }
-    card.period = p.to_string();
-    card.cumulative = cumulative;
-    let from = if s.file.contains(&card.year) {
-        "文件名"
-    } else if s.sheet.contains(&card.year) {
-        "工作表名"
-    } else {
-        "表头标题"
-    };
-    let mode = if cumulative { "年度累计" } else { "单月" };
-    card.matched = format!("已结合{from} {year} 年并与{source}核对匹配为 {p}（{mode}）");
-    Ok(())
+    Ok((hits, source))
 }

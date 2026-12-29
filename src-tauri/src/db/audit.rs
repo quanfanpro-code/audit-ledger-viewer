@@ -438,9 +438,6 @@ fn compare_aux(c: &Connection, p: i64) -> Result<()> {
 fn compare_aux_scope(c: &Connection, p: i64, raw: &str) -> Result<()> {
     let filter = format!("p={p} AND rawp={raw}");
     let (skip, groups) = super::balance::aux_subtotals(c, "entries", &filter)?;
-    if p % 100 > 12 && groups.is_empty() {
-        return Ok(());
-    }
     let leaves = super::balance::exclude_ids(&skip);
     let mut stmt=c.prepare(&format!("WITH totals AS (
         SELECT code,firstp,count(*) n,CASE WHEN count(closing)=count(*) THEN sum(closing) END x,
@@ -534,26 +531,21 @@ fn compare_aux_scope(c: &Connection, p: i64, raw: &str) -> Result<()> {
             .values()
             .filter(|g| g.group.code == code && g.group.firstp == first)
             .peekable();
-        if related.peek().is_none() {
-            if p % 100 <= 12 {
-                record(c, p, "辅助余额核对", status, &result, &code, ev)?;
-            }
-            continue;
-        }
         let (d, t): (Option<i64>, Option<i64>) = (r.get(20)?, r.get(21)?);
         let book = [r.get(19)?, d.or(t.map(|_| 0)), t.or(d.map(|_| 0)), b];
         let aux = [r.get(16)?, r.get(17)?, r.get(18)?, h];
         let mut diff = Vec::new();
-        let mut complete = true;
+        let mut compared = vec![];
         for (i, name) in ["期初", "借方", "贷方", "期末"].iter().enumerate() {
             let comparable = i == 0 || !uncertain && (i == 3 || ht == bt);
             match (book[i], aux[i]) {
                 (Some(x), Some(y)) if comparable => {
+                    compared.push(*name);
                     if x != y {
                         diff.push(*name)
                     }
                 }
-                _ => complete = false,
+                _ => {}
             }
         }
         ev["bookOpening"] = json!(book[0]);
@@ -564,19 +556,42 @@ fn compare_aux_scope(c: &Connection, p: i64, raw: &str) -> Result<()> {
             ev["refDr"] = json!(aux[1]);
             ev["refCr"] = json!(aux[2]);
         }
-        let (state, reason) = if !diff.is_empty() {
-            let reason = format!("{}不一致", diff.join("、"));
-            if scope {
-                ("有差异", reason)
+        ev["checked"] = json!(compared);
+        let grouped = related.peek().is_some();
+        let (state, mut reason) =
+            if !grouped && (diff.is_empty() || diff == ["期末"]) && compared.contains(&"期末") {
+                (status, result)
+            } else if !diff.is_empty() {
+                let reason = format!("{}不一致", diff.join("、"));
+                if scope {
+                    ("有差异", reason)
+                } else {
+                    ("待核实", format!("范围待核，{reason}"))
+                }
+            } else if compared.len() != 4 {
+                (
+                    if !grouped && compared.is_empty() {
+                        status
+                    } else {
+                        "待核实"
+                    },
+                    "资料不完整或覆盖范围待核".to_owned(),
+                )
             } else {
-                ("待核实", format!("范围待核，{reason}"))
-            }
-        } else if !complete {
-            ("待核实", "资料不完整或覆盖范围待核".to_owned())
-        } else {
-            ("已相符", "主辅期初、借方、贷方、期末相符".to_owned())
-        };
-        ev["auxRaw"] = json!(related.peek().unwrap().group.rawp);
+                ("已相符", "主辅期初、借方、贷方、期末相符".to_owned())
+            };
+        if compared.len() != 4 {
+            reason.push_str(&if compared.is_empty() {
+                "，无可比项目".to_owned()
+            } else {
+                format!("，仅核对{}", compared.join("、"))
+            });
+        }
+        if let Some(g) = related.peek() {
+            ev["auxRaw"] = json!(g.group.rawp);
+        } else if p % 100 > 12 {
+            ev["auxRaw"] = json!(raw.trim_matches('\''));
+        }
         record(c, p, "辅助余额核对", state, &reason, &code, ev.clone())?;
         for g in related {
             let mut evidence = ev.clone();
@@ -758,6 +773,7 @@ struct JournalTotal {
     cr: i128,
     missing: bool,
     pending: bool,
+    active: bool,
     removed: i128,
     src: Option<i64>,
     line: Option<i64>,
@@ -928,7 +944,14 @@ fn original_zero(
 
 fn independent(
     c: &Connection,
-    cache: &mut BTreeMap<i64, (crate::importer::read::Sheet, crate::importer::mapping::Card)>,
+    cache: &mut BTreeMap<
+        i64,
+        (
+            crate::importer::read::Sheet,
+            crate::importer::mapping::Card,
+            [bool; 3],
+        ),
+    >,
     source: &Value,
     code: &str,
     first: i64,
@@ -943,9 +966,11 @@ fn independent(
         return Ok(false);
     };
     if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(id) {
-        e.insert(raw(c, id)?);
+        let (s, card) = raw(c, id)?;
+        let signed = crate::importer::parse::signed_columns(&s, &card);
+        e.insert((s, card, signed));
     }
-    let (s, card) = &cache[&id];
+    let (s, card, signed) = &cache[&id];
     let Some(row) = s.rows.get((line as usize).wrapping_sub(1)) else {
         return Ok(false);
     };
@@ -962,9 +987,9 @@ fn independent(
     }
     let cumulative = first < p || card.cumulative && first % 100 == 1;
     let opening = if cumulative || p % 100 == 1 {
-        signed_balance(&get, "年初")?.or(signed_balance(&get, "期初")?)
+        signed_balance(&get, "年初", signed)?.or(signed_balance(&get, "期初", signed)?)
     } else {
-        signed_balance(&get, "期初")?
+        signed_balance(&get, "期初", signed)?
     };
     let pref = if cumulative && card.fields.iter().any(|k| k == "累计借") {
         "累计"
@@ -977,7 +1002,7 @@ fn independent(
         opening,
         dr.or(cr.map(|_| 0)),
         cr.or(dr.map(|_| 0)),
-        signed_balance(&get, "期末")?,
+        signed_balance(&get, "期末", signed)?,
     ] == control.0)
 }
 fn compare(c: &Connection, p: i64) -> Result<()> {
@@ -1075,6 +1100,7 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                 item.line = x.get(2)?;
             }
             item.count += 1;
+            item.active |= d.unwrap_or(0) != 0 || t.unwrap_or(0) != 0;
             item.missing |= d.is_none() && t.is_none();
             item.dr += i128::from(d.unwrap_or(0));
             item.cr += i128::from(t.unwrap_or(0));
@@ -1160,20 +1186,6 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                     .keys()
                     .filter(|k| super::balance::is_child_code(k, code))
                     .max_by_key(|k| k.len());
-                let original = parent.is_some_and(|k| {
-                    controls[k].1
-                        && independent(c, &mut originals, &refs[k], k, first, p, balances[k])
-                            .unwrap_or(false)
-                });
-                let single = parent.is_some_and(|k| {
-                    journal
-                        .keys()
-                        .filter(|x| {
-                            super::balance::is_child_code(k, x) && !balances.contains_key(*x)
-                        })
-                        .count()
-                        == 1
-                });
                 let known = !j.pending;
                 let removed = j.removed;
                 ev["transfer"] = json!(i64::try_from(removed)?);
@@ -1184,24 +1196,17 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                 });
                 let exact = original_zero(c, code, first, until, p, cover, &r[2])?;
                 let clean=!c.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=?1 AND p/100=?2 AND (cover<0 OR opening!=0 OR closing!=0)
-                 UNION ALL SELECT 1 FROM issues WHERE code=?1 AND p/100=?2 AND status IN ('有差异','待核实') AND item NOT IN ('账表发生核对','跨年衔接','辅助跨年衔接','年初依据','年初冲突','期末冲突'))",params![code,p/100],|x|x.get::<_,bool>(0))?;
-                // 缺上级但仍有兄弟科目时，整表平衡不能替代上级独立取证。
-                let proof = if parent.is_none() {
-                    let root = super::balance::ancestors(code).next().unwrap_or(code);
-                    let absent = !c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND p/100=?1/100
-                         AND (code=?3 OR (code>?3 AND code<?3||char(1114111) AND is_child_code(?3,code)))
-                         AND ((p=?1 AND firstp=?2) OR cover<0 OR opening<>0 OR closing<>0))",
-                        params![p, first, root], |r| r.get::<_,bool>(0))?;
-                    if absent && reliable && !uncovered && verified.is_none() {
-                        let balanced = c.query_row(
-                            "SELECT count(DISTINCT item)=3 AND min(status='已相符') FROM issues
+                 UNION ALL SELECT 1 FROM issues WHERE code=?1 AND p/100=?2 AND status IN ('有差异','待核实') AND item NOT IN ('账表发生核对','跨年衔接','辅助跨年衔接','年初依据','年初冲突','期末冲突','疑似重复'))",params![code,p/100],|x|x.get::<_,bool>(0))?;
+                // 有独立上级时仍可先核到原表截止，再滚入另列的调整期。
+                if verified.is_none() {
+                    let balanced = c.query_row(
+                        "SELECT count(DISTINCT item)=3 AND min(status='已相符') FROM issues
                              WHERE p=?1 AND json_extract(evidence,'$.from')=?2
                              AND item IN ('余额表期初平衡','余额表发生平衡','余额表期末平衡')",
-                            params![p, first],
-                            |r| r.get::<_, bool>(0),
-                        )?;
-                        let conflict = c.query_row(
+                        params![p, first],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                    let conflict = c.query_row(
                             "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND p=?1 AND firstp=?2
                                 AND (cover<>?3 OR included<>?4)
                              UNION ALL SELECT 1 FROM issues WHERE p/100=?1/100 AND (
@@ -1212,34 +1217,47 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                                 AND (p>?3 OR rawp<>CAST(p AS TEXT))
                                 AND rawp NOT IN (SELECT value FROM json_each(?4)))",
                             params![p, first, cover, r[2], until], |r| r.get::<_,bool>(0))?;
-                        verified = Some(
-                            balanced
-                                && !conflict
-                                && controls.values().all(|x| x.1)
-                                && balances.iter().all(|(k, &amount)| {
-                                    independent(c, &mut originals, &refs[k], k, first, p, amount)
-                                        .unwrap_or(false)
-                                }),
-                        );
+                    verified = Some(
+                        balanced
+                            && !conflict
+                            && controls.values().all(|x| x.1)
+                            && journal.iter().all(|(k, x)| {
+                                !x.missing
+                                    && !parents.contains_key(k)
+                                    && (balances.contains_key(k)
+                                        || x.active && x.dr == 0 && x.cr == 0)
+                            })
+                            && balances
+                                .iter()
+                                .filter(|(k, _)| !parents.contains_key(*k))
+                                .all(|(k, a)| {
+                                    let (d, t) = journal.get(k).map_or((0, 0), |x| (x.dr, x.cr));
+                                    a.0[1].map(i128::from) == Some(d)
+                                        && a.0[2].map(i128::from) == Some(t)
+                                })
+                            && balances.iter().all(|(k, &amount)| {
+                                independent(c, &mut originals, &refs[k], k, first, p, amount)
+                                    .unwrap_or(false)
+                            }),
+                    );
+                }
+                let mut history = clean;
+                for ancestor in super::balance::ancestors(code) {
+                    if !controls.contains_key(ancestor) && c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=?1 AND p/100=?2
+                         AND (cover<0 OR opening<>0 OR closing<>0))",params![ancestor,p/100],|r|r.get::<_,bool>(0))? {
+                        history=false;
+                        break;
                     }
-                    [
-                        reliable && !uncovered,
-                        exact,
-                        clean,
-                        absent && verified == Some(true),
-                        known,
-                        absent,
-                    ]
-                } else {
-                    [
-                        reliable,
-                        exact,
-                        clean && complete,
-                        original,
-                        known,
-                        single && original && clean,
-                    ]
-                };
+                }
+                let proof = [
+                    reliable && (!uncovered || parent.is_some()),
+                    exact,
+                    clean,
+                    verified == Some(true),
+                    j.active,
+                    history,
+                ];
                 ev["proof"] = json!(proof);
                 ev["parent"] = json!(parent);
                 ev["control"] = json!(parent.map(|k| controls[k].0));
@@ -1254,11 +1272,7 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                         p,
                         "红冲归零",
                         "说明",
-                        if parent.is_none() {
-                            "原表未列·红冲归零，整棵一级科目未列且原表三项平衡"
-                        } else {
-                            "上级原表扣除其余下级，唯一期初及期末余数均为零"
-                        },
+                        "原表未列·红冲归零（余额推算）",
                         code,
                         ev.clone(),
                     )?;
@@ -2187,7 +2201,7 @@ mod 六轮调整 {
                 assert!(t.rows.iter().all(|r| r[3].contains("项目:")));
                 compare_aux(&c, 202502).unwrap();
                 assert_eq!(sets(&c, "SELECT status,result,json_extract(evidence,'$.refAmount') FROM issues WHERE item='辅助余额核对'").unwrap(),
-                    [["有差异", "差额 100.0000", "1000000"]]);
+                    [["有差异", "借方、贷方、期末不一致", "1000000"]]);
             }
         }
     }

@@ -1,6 +1,6 @@
 {
   "name": "audit-ledger-viewer",
-  "version": "1.6.3",
+  "version": "1.6.5",
   "private": true,
   "type": "module",
   "scripts": {

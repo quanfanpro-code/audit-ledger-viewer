@@ -108,6 +108,9 @@ before(async () => {
         if (cmd === 'save_table') window.saved = a
         if (window.calls) {
           window.calls.push({ op, a })
+          if (window.trendReport && op === 'reports') return window.trendReport
+          if (window.trendReport && op === 'months')
+            return { periods: [202601], rows: [[202601, '6001', '营业收入', '', '平', '0', '35', '100', '-65', '贷', '65', '', '']] }
           if (op === 'reports' && window.moveRow)
             return {
               settings: { enabled: false },
@@ -3024,5 +3027,35 @@ test('多行 体检核对依据展开辅助余额的期初期末', async () => {
     await page.keyboard.press('Escape')
   } finally {
     await page.evaluate(() => restoreAudit())
+  }
+})
+
+test('第二批 月间待核保留借贷发生、待核金额和凭证联查', async () => {
+  try {
+    await page.evaluate(() => {
+      window.subject = ['6001', '营业收入']
+      window.subjects = [subject]
+      window.trendReport = {
+        coverage: { ok: true },
+        missingIncome: ['科目:6001'],
+        reliability: { 6001: { closingTransfer: '缺依据' } },
+        accounts: { 6001: { side: -1, show: 1 } },
+        trace: [['营业收入', '6001', '营业收入', '', '-65', '10', '25']],
+        pendingVouchers: { 6001: ['记-1'] },
+      }
+      stageView('月间分析', ['202601'], {
+        2026: { from: 202601, to: 202601, adjustments: [] },
+      })
+    })
+    await page.getByRole('button', { name: '经营趋势' }).click()
+    await page.locator('.monthly td[data-value="25"]').waitFor()
+    const values = await page.locator('.monthly tbody td[data-value]').evaluateAll(
+      (cells) => cells.map((td) => td.dataset.value),
+    )
+    assert.deepEqual(values, ['', '无法计算', '无法计算', '10', '25', '35', '100', '1'])
+    await page.locator('.monthly td[data-value="25"]').dblclick()
+    assert.equal(await page.evaluate(() => link.code), '6001')
+  } finally {
+    await page.evaluate(() => { window.subjects = window.trendReport = undefined })
   }
 })

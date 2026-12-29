@@ -66,13 +66,14 @@ export type Report = {
     dr: string
     cr: string
   }[]
+  pendingVouchers?: Record<string, string[]>
   missingIncome: string[]
   reliability: Record<string, Record<string, string>>
   baseRev: string
   coverage: { from: number; to: number; ok: boolean; label: string }
   inputs: Record<string, string>
   version: string
-  versions: Record<string, [number, number]>
+  versions: Record<string, [number, number | null]>
   title: string
   settings: Settings
   names: Record<string, string>

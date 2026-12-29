@@ -346,6 +346,45 @@ fn 分户红冲() -> Connection {
 }
 
 #[test]
+fn 首批_十月累计已覆盖的唯一分户可冲净() {
+    let c = 分户红冲();
+    c.execute_batch(
+        "UPDATE entries SET p=202610,rawp='202610',cover=0 WHERE k IN ('H','B') AND code='1122'",
+    )
+    .unwrap();
+    let t = query(
+        &c,
+        &Query {
+            from: 202601,
+            to: 202610,
+            code: "1122".into(),
+            ..q("辅助余额")
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        t.rows.iter().find(|r| r[3] == "客户:丙").unwrap()[9],
+        "0.00"
+    );
+    c.execute_batch("UPDATE entries SET firstp=202602 WHERE k IN ('H','B') AND code='1122'")
+        .unwrap();
+    let t = query(
+        &c,
+        &Query {
+            from: 202602,
+            to: 202610,
+            code: "1122".into(),
+            ..q("辅助余额")
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        t.rows.iter().find(|r| r[3] == "客户:丙").unwrap()[9],
+        "0.00"
+    );
+}
+
+#[test]
 fn 红冲分户年中有余额但全年归零不应阻断重分类() {
     let mut c = 分户红冲();
     c.execute_batch(

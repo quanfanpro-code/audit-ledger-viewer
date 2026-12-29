@@ -302,7 +302,7 @@ fn 首波_年化限制和日常表头() {
         let a = json!({"kind":kind,"from":202501,"to":202506,"annual":true});
         let p = &periods(&a, &ms, &ms).unwrap()[0];
         assert_eq!(p.factor, if matches!(kind, 3 | 5 | 9) { 2. } else { 1. });
-        assert!(p.label.starts_with("2025年1–6月"));
+        assert!(p.label.starts_with("2025年1—6月"));
     }
     assert_eq!(
         Period::new(202501, 202512, &ms, true).unwrap().label,

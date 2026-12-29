@@ -11,6 +11,8 @@ const CLOSING_REFRESH: &str = "按序时账补齐零余额明细结转";
 const DIM_RECHECK: &str = "核对原文辅助标记";
 const DIM_REFRESH: &str = "辅助维度转义迁移";
 const CHILD_REFRESH: &str = "三位及四位科目下级结转复核";
+pub(crate) const RULE_REFRESH: &str = "期间结转及红冲主辅四项复核";
+const AUX_REFRESH: &str = "辅助原表独立明细复核";
 const ZERO_REFRESH: &str = "按整棵未列科目复核红冲";
 const AUDIT_REFRESH: &str = "按统一层级复核体检";
 const QTY_REFRESH: &str = "保留分录缺失数量";
@@ -86,7 +88,7 @@ pub fn open(path: &Path) -> Result<Connection, String> {
 
 fn refresh_book(db: &mut Connection) -> Checked<()> {
     let audit_pending = |c: &Connection| -> Checked<bool> {
-        Ok(setting(c, AUDIT_REFRESH)? != "1"
+        Ok((setting(c, AUDIT_REFRESH)? != "1" || setting(c, AUX_REFRESH)? != "1")
             && c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H','J'))",
                 [],
@@ -108,11 +110,13 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
         && setting(db, QTY_REFRESH)? == "1"
         && !pending(db)?
         && !audit_pending(db)?
+        && setting(db, RULE_REFRESH)? == "1"
         && setting(db, ZERO_REFRESH)? == "1"
     {
         return Ok(());
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rules = setting(&tx, RULE_REFRESH)? != "1";
     let first_audit = audit_pending(&tx)?;
     let prior = if first_audit {
         audit::Reviews::before_level_refresh(&tx)?
@@ -129,18 +133,19 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
         put(&tx, DIM_RECHECK, "1")?;
         put(&tx, DIM_REFRESH, "1")?;
     }
-    if pending(&tx)? {
+    if rules || pending(&tx)? {
         crate::closing::scan(&tx, "1=1")?;
         for key in [CLOSING_REFRESH, EQUITY_REFRESH, CHILD_REFRESH] {
             put(&tx, key, "1")?;
         }
     }
-    if first_audit {
+    if rules || first_audit {
         audit::refresh_where(&tx, "k IN ('B','H','J')")?;
         if let Some(prior) = prior {
             prior.restore_adjustments(&tx)?;
         }
         put(&tx, AUDIT_REFRESH, "1")?;
+        put(&tx, AUX_REFRESH, "1")?;
     } else if setting(&tx, ZERO_REFRESH)? != "1" {
         // 旧账只重核曾因缺上级而待核的期间。
         let periods = audit::sets(
@@ -157,6 +162,7 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
         }
     }
     put(&tx, ZERO_REFRESH, "1")?;
+    put(&tx, RULE_REFRESH, "1")?;
     tx.commit()?;
     Ok(())
 }
@@ -242,7 +248,9 @@ fn migrate(db: &mut Connection, upgrade: bool) -> Checked<()> {
     put(&tx, EQUITY_REFRESH, "1")?;
     put(&tx, CHILD_REFRESH, "1")?;
     put(&tx, AUDIT_REFRESH, "1")?;
+    put(&tx, AUX_REFRESH, "1")?;
     put(&tx, ZERO_REFRESH, "1")?;
+    put(&tx, RULE_REFRESH, "1")?;
     put(&tx, DIM_REFRESH, "1")?;
     put(&tx, DIM_RECHECK, "1")?;
     tx.execute_batch("UPDATE schema_version SET version=7 WHERE id=1")?;

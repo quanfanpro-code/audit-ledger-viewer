@@ -460,7 +460,7 @@ fn 导入09_同口径辅助余额() {
         "期间,科目编码,期末余额,启用辅助\n202601,11,100,\n202601,1101,98,是\n202601,1102,2,否",
     );
     save(&mut c, vec![b]);
-    for (n, result) in [(98, "相符"), (97, "差额 1.0000")] {
+    for (n, result) in [(98, "相符，仅核对期末"), (97, "差额 1.0000，仅核对期末")] {
         save(
             &mut c,
             vec![sheet(
@@ -843,6 +843,301 @@ fn 七版_辅助专栏编码名称逐对保留() {
 }
 
 #[test]
+fn 首批_次月补转可核实且不得复用已结清月份的证据() {
+    let mut c = fresh();
+    let mut s = String::from(
+        "日期,凭证号,科目编码,科目名称,借方,贷方
+20260101,1,6001,营业收入,0,100
+20260101,1,6602,管理费用,30,0
+20260101,1,1002,银行存款,70,0
+20260201,1,6001,营业收入,100,0
+20260201,1,6602,管理费用,0,30
+20260201,1,4103,本年利润,0,70
+20260301,1,6001,营业收入,0,70
+20260301,1,1002,银行存款,70,0",
+    );
+    for (code, name, d, t) in [
+        ("6602", "管理费用", 30, 0),
+        ("6001", "营业收入", 100, 0),
+        ("6602", "管理费用", 45, 0),
+        ("6602", "管理费用", 0, 75),
+        ("6001", "营业收入", 0, 30),
+        ("4103", "本年利润", 0, 70),
+    ] {
+        s.push_str(&format!("\n20260302,2,{code},{name},{d},{t}"));
+    }
+    save(&mut c, vec![sheet("序时账", &s)]);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM closing JOIN entries USING(id) WHERE p=202602 AND amt<>0"
+        ),
+        3
+    );
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM closing JOIN entries USING(id) WHERE p=202603 AND amt<>0"
+        ),
+        0
+    );
+}
+
+#[test]
+fn 首批_期间综合结转与拆分共用核实结果() {
+    for count in [10, 100, 500, 1000] {
+        let mut c = fresh();
+        let mut j = String::from("日期,凭证号,科目编码,科目名称,借方,贷方,摘要,客户");
+        for i in 0..count {
+            let memo = if i % 2 == 0 { "" } else { "结转" };
+            j.push_str(&format!(
+                "\n20260331,714,6001,营业收入,4716.98,0,{memo},001 新名"
+            ));
+        }
+        let sum = count * 471698i64;
+        if count == 500 {
+            j.push_str("
+20260331,713,6001,营业收入,0,123,未结转,002 乙
+20260331,713,1002,银行存款,123,0,收款,");
+        }
+        j.push_str(&format!(
+            "
+20260331,714,6602,管理费用,0,4716.98,费用,
+20260331,714,4103,本年利润,0,{}.{:02},,
+20260331,715,6001,营业收入,0,{}.{:02},销售,001 旧名
+20260331,715,1002,银行存款,{}.{:02},0,收款,
+20260331,716,6602,管理费用,4716.98,0,支出,
+20260331,716,1002,银行存款,0,4716.98,付款,
+20260331,717,6601,销售费用,4,0,补充,
+20260331,717,1002,银行存款,0,4,付款,
+20260331,718,6601,销售费用,0,4,,
+20260331,718,4103,本年利润,4,0,,
+20260401,1,6001,营业收入,0,10,销售,
+20260401,1,1002,银行存款,10,0,收款,",
+            (sum - 471698) / 100,
+            (sum - 471698) % 100,
+            sum / 100,
+            sum % 100,
+            sum / 100,
+            sum % 100
+        ));
+        save(&mut c, vec![sheet("序时账", &j)]);
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM closing WHERE amt<>0"),
+            count + 4
+        );
+        let v = &sets(&c, "SELECT v FROM entries WHERE no='714'").unwrap()[0][0];
+        let rows = closing::voucher(&c, v).unwrap();
+        let pairs = counterpart::jobs::reverse(&c, &rows, 200).unwrap();
+        assert_eq!(pairs.len(), count as usize + 1);
+        assert!(counterpart::split(&rows, 0)
+            .iter()
+            .all(|e| e.why.contains("结转")));
+        assert!(pairs.iter().all(|e| e.why.contains("结转")));
+        counterpart::jobs::store(&c, v, &rows, &pairs, false).unwrap();
+    }
+}
+
+#[test]
+fn 首批_多个未列往来末级推零不作为分户重分类依据() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![
+            sheet(
+                "序时账",
+                "日期,凭证号,科目编码,科目名称,借方,贷方
+20260101,1,112201,应收账款-甲,8,0
+20260101,1,112202,应收账款-乙,0,8
+20260102,2,112201,应收账款-甲,-8,0
+20260102,2,112202,应收账款-乙,0,-8",
+            ),
+            sheet(
+                "余额",
+                "期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额
+202601,1122,应收账款,0,0,0,0
+202601,112203,应收账款-丙,0,0,0,0",
+            ),
+        ],
+    );
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM issues WHERE item='红冲归零'"),
+        2
+    );
+    let r = reports::run(
+        &mut c,
+        &serde_json::json!({"from":202601,"to":202601,"reclass":true}),
+    )
+    .unwrap();
+    assert_eq!(r["reliability"]["112201"]["reclass"], "缺依据");
+}
+
+#[test]
+fn 首批_同级多科真实红冲保留疑似重复与跨月余额() {
+    let mut c = fresh();
+    let j = sheet(
+        "序时账",
+        "日期,凭证号,科目编码,科目名称,借方,贷方
+20260101,1,22212703,税费甲,5,0
+20260101,1,22212703,税费甲,5,0
+20260101,1,22212706,税费乙,0,10
+20260201,2,22212703,税费甲,-10,0
+20260201,2,22212706,税费乙,0,-10",
+    );
+    let b = sheet(
+        "余额",
+        "期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额
+202602,2221,应交税费,0,0,0,0
+202602,22212701,税费丙,0,0,0,0
+202602,1801,长期待摊费用,0,0,0,0",
+    );
+    save(&mut c, vec![j, b]);
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM issues WHERE item='疑似重复'"),
+        1
+    );
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM issues WHERE item='红冲归零'"),
+        2
+    );
+    let t = query(
+        &c,
+        &Query {
+            from: 202601,
+            to: 202601,
+            code: "22212706".into(),
+            ..q("明细")
+        },
+    )
+    .unwrap();
+    assert_eq!(t.ids.last().unwrap().1, Some(-100000));
+}
+
+#[test]
+fn 首批_占位辅助精确联查及普通分户四项比对() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![
+            sheet(
+                "序时账",
+                "日期,凭证号,科目编码,科目名称,借方,贷方,客户
+20260101,1,1122,应收账款,3,0,
+20260101,1,1122,应收账款,2,0,无
+20260101,1,6001,收入,0,5,",
+            ),
+            sheet(
+                "余额",
+                "期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额,客户
+202601,1122,应收账款,0,5,0,5,
+202601,1122,应收账款,0,3,0,3,未指定
+202601,1122,应收账款,0,2,0,2,无
+202601,6001,收入,0,0,5,-5,",
+            ),
+        ],
+    );
+    let linked = || {
+        query(
+            &c,
+            &Query {
+                from: 202601,
+                to: 202601,
+                code: "1122".into(),
+                exact_aux: true,
+                aux: "客户:未指定".into(),
+                ..q("辅助明细")
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(linked().ids.len(), 1);
+    c.execute_batch("UPDATE entries SET dims='客户:空' WHERE k='J' AND dims='客户:无'")
+        .unwrap();
+    assert!(linked().ids.is_empty());
+    c.execute_batch("UPDATE entries SET dims='客户:无' WHERE k='J' AND dims='客户:空'")
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='J' AND code='1122' AND dims=''"
+        ),
+        1
+    );
+    c.execute_batch("UPDATE entries SET dr=40000,cr=10000 WHERE k='H' AND dims='客户:未指定'")
+        .unwrap();
+    db::audit::refresh_where(&c, "1").unwrap();
+    assert!(linked().ids.is_empty());
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='辅助余额核对' AND result LIKE '%借方%贷方%不一致%'"),1);
+}
+
+#[test]
+fn 首批_单栏贷方已有负号与档案别名() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            "期间,科目编码,科目名称,方向,期初余额,借方发生额,贷方发生额,期末余额
+202601,2202,应付账款,贷,-79592.65,10,0,-79582.65
+202601,1002,银行存款,借,79592.65,0,10,79582.65",
+        )],
+    );
+    assert_eq!(
+        scalar(&c, "SELECT opening FROM entries WHERE code='2202'"),
+        -795926500
+    );
+    assert_eq!(
+        scalar(&c, "SELECT closing FROM entries WHERE code='2202'"),
+        -795826500
+    );
+    for k in ["人员档案", "职工档案", "供应商档案"] {
+        assert_eq!(
+            importer::parse::primary("1122", "应收账款", &format!("{k}:甲；项目:乙"), "", 2).1,
+            "甲"
+        );
+    }
+}
+
+#[test]
+fn 首批_旧账规则升级失败回滚再打开幂等() {
+    let mut c = fresh();
+    let file = PathBuf::from(c.path().unwrap());
+    save(
+        &mut c,
+        vec![sheet(
+            "序时账",
+            "日期,凭证号,科目编码,科目名称,借方,贷方
+20260101,1,6001,营业收入,5,0
+20260101,1,4103,本年利润,0,5",
+        )],
+    );
+    c.execute_batch("DELETE FROM config WHERE key='期间结转及红冲主辅四项复核';
+        UPDATE closing SET amt=0,why='旧结果';
+        INSERT INTO allocation SELECT v,id,id,dr-cr,0,'旧拆分',0 FROM entries;
+        CREATE TRIGGER fail_refresh BEFORE INSERT ON issues BEGIN SELECT RAISE(ABORT,'体检失败'); END;").unwrap();
+    drop(c);
+    assert!(db::open(&file).is_err());
+    let c = Connection::open(&file).unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM closing WHERE amt<>0"), 0);
+    c.execute_batch("DROP TRIGGER fail_refresh").unwrap();
+    drop(c);
+    let c = db::open(&file).unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM closing WHERE amt<>0"), 2);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM allocation WHERE i<>j"), 1);
+    c.execute_batch(
+        "DELETE FROM config WHERE key='期间结转及红冲主辅四项复核';
+        UPDATE allocation SET why='旧拆分',j=i",
+    )
+    .unwrap();
+    drop(c);
+    let c = db::open(&file).unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM allocation WHERE i<>j"), 1);
+    c.execute_batch("CREATE TRIGGER once_only BEFORE INSERT ON closing BEGIN SELECT RAISE(ABORT,'重复算'); END;").unwrap();
+    drop(c);
+    db::open(&file).unwrap();
+}
+
+#[test]
 fn 七版_静止及红冲六项证据与反例() {
     for case in [
         "正常",
@@ -900,7 +1195,11 @@ fn 七版_静止及红冲六项证据与反例() {
         }
         db::audit::refresh_where(&c, "1").unwrap();
         let ok=scalar(&c,"SELECT count(*) FROM issues WHERE item='红冲归零' AND code='660201' AND json_extract(evidence,'$.balanceZero')=1");
-        assert_eq!(ok, i64::from(case == "正常"), "{case}");
+        assert_eq!(
+            ok,
+            i64::from(matches!(case, "正常" | "缺上级" | "结转不明")),
+            "{case}"
+        );
         if ok == 0 {
             assert!(scalar(&c,"SELECT count(*) FROM issues WHERE item='账表发生核对' AND code='660201' AND status='待核实'")>0,"{case}");
         }

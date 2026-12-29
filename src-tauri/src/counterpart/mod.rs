@@ -22,6 +22,7 @@ pub static RULES: LazyLock<Rules> =
 #[derive(Clone, Default, Debug)]
 pub struct Line {
     pub id: i64,
+    pub verified: bool,
     pub name: String,
     pub dr: i64,
     pub cr: i64,
@@ -39,7 +40,7 @@ impl Line {
     }
 }
 pub fn lines(c: &Connection, v: &str) -> Result<Vec<Line>> {
-    let mut q=c.prepare_cached("SELECT id,name,ifnull(dr,0),ifnull(cr,0),party,memo,code,day,dims FROM entries WHERE v=? AND k='J' ORDER BY id")?;
+    let mut q=c.prepare_cached("SELECT id,name,ifnull(dr,0),ifnull(cr,0),party,memo,code,day,dims,EXISTS(SELECT 1 FROM closing z WHERE z.id=entries.id AND z.amt<>0 AND z.amt=ifnull(entries.dr,0)-ifnull(entries.cr,0) AND z.manual=0) FROM entries WHERE v=? AND k='J' ORDER BY id")?;
     let result = q
         .query_map([v], |r| {
             let mut party = crate::importer::dims::decode(&r.get::<_, String>(4)?).into_owned();
@@ -52,6 +53,7 @@ pub fn lines(c: &Connection, v: &str) -> Result<Vec<Line>> {
             }
             Ok(Line {
                 id: r.get(0)?,
+                verified: r.get(9)?,
                 name: r.get(1)?,
                 dr: r.get(2)?,
                 cr: r.get(3)?,
@@ -275,7 +277,10 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
             return pairs;
         }
     }
-    let mut plans = if has_equity {
+    let checked = has_equity && r.iter().all(|x| x.verified);
+    let mut plans = if checked {
+        vec![(0..r.len()).collect()]
+    } else if has_equity {
         let tags = crate::closing::detect(
             r,
             end.saturating_duration_since(Instant::now()).as_millis() as u64,
@@ -317,7 +322,7 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
             && g.iter()
                 .all(|&i| equity(&r[i].name) || crate::closing::income(&r[i].name))
         {
-            if let Some(pairs) = allocation::closing_sides(r, g, end) {
+            if let Some(pairs) = allocation::closing_sides(r, g, end, checked) {
                 out.extend(pairs);
                 for &i in g.iter() {
                     rem[i] = 0
@@ -328,7 +333,7 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
         if index == 0
             && eq.len() == 1
             && total == 0
-            && Instant::now() < end
+            && (checked || Instant::now() < end)
             && g.iter()
                 .all(|&i| equity(&r[i].name) || crate::closing::income(&r[i].name))
         {

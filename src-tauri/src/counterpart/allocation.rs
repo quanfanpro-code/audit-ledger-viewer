@@ -111,29 +111,31 @@ pub(super) fn objects(r: &[Line], end: Instant) -> Option<Vec<Edge>> {
     }
     Some(out)
 }
-pub(super) fn closing_sides(r: &[Line], g: &[usize], end: Instant) -> Option<Vec<Edge>> {
+pub(super) fn closing_sides(
+    r: &[Line],
+    g: &[usize],
+    end: Instant,
+    checked: bool,
+) -> Option<Vec<Edge>> {
     let mut out = vec![];
-    for debit in [true, false] {
-        let eq = g
-            .iter()
-            .copied()
-            .filter(|&i| equity(&r[i].name) && (r[i].dr != 0) == debit)
-            .collect::<Vec<_>>();
-        let mut pl = g
-            .iter()
-            .copied()
-            .filter(|&i| !equity(&r[i].name) && (r[i].dr != 0) != debit)
-            .collect::<Vec<_>>();
-        if eq.is_empty() && pl.is_empty() {
+    let (es, ps): (Vec<_>, Vec<_>) = g.iter().copied().partition(|&i| equity(&r[i].name));
+    for (eq, mut pl) in crate::closing::sides(r, &es, &ps)? {
+        if let [j] = eq[..] {
+            for i in pl {
+                let a = r[i].net();
+                out.push(Edge {
+                    i,
+                    j,
+                    a,
+                    b: a.checked_neg()?,
+                    why: if conflict(&r[i], &r[j]) {
+                        "辅助对象冲突待核实"
+                    } else {
+                        "双向损益结转核对"
+                    },
+                });
+            }
             continue;
-        }
-        if eq.is_empty()
-            || pl.is_empty()
-            || eq
-                .iter()
-                .any(|&i| clean(&r[i].name) != clean(&r[eq[0]].name))
-        {
-            return None;
         }
         let mut rem = eq.iter().map(|&i| -r[i].net()).collect::<Vec<_>>();
         let total = rem.iter().map(|&n| n as i128).sum::<i128>();
@@ -144,7 +146,7 @@ pub(super) fn closing_sides(r: &[Line], g: &[usize], end: Instant) -> Option<Vec
         for i in pl {
             let mut left = r[i].net();
             while left != 0 {
-                if Instant::now() >= end {
+                if !checked && Instant::now() >= end {
                     return None;
                 }
                 let k = (0..eq.len()).min_by_key(|&k| {

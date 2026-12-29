@@ -1399,10 +1399,12 @@ fn 防静默_账表同一月份不应多拿另一月的净额() {
     };
     let a = get(&mut c, 202501, 202501);
     let b = get(&mut c, 202502, 202502);
-    assert_eq!(
-        reports::val(&get(&mut c, 202501, 202502)).unwrap(),
-        reports::val(&a).unwrap() + reports::val(&b).unwrap()
-    );
+    // 一月单侧差异不能靠二月的纯余额表补平，二月自身仍可用。
+    assert_eq!(a, "");
+    assert_eq!(b, "70.00");
+    assert_eq!(get(&mut c, 202501, 202502), "");
+    save(&mut c, vec![sheet("序时账","日期,凭证号,科目编码,科目名称,摘要,借方,贷方\n20250101,1,1002,银行存款,销售,60,\n20250101,1,6001,主营业务收入,销售,,60")]);
+    assert_eq!(get(&mut c, 202501, 202502), "130.00");
 }
 #[test]
 fn 防静默_跨年科目同码变项不得合并为分母() {

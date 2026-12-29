@@ -3,6 +3,42 @@ use counterpart::{split, subset, Line};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 #[test]
+fn 首批_报表损益别名与结转一致() {
+    for name in ["营业收入", "营业成本", "利息费用", "公允价值变动收益"] {
+        assert!(closing::income(name), "{name}");
+    }
+    assert!(!closing::income("以前年度损益调整"));
+}
+#[test]
+fn 首批_双向红字与反向收入都归收入侧() {
+    for reversal in [(-10, 0), (0, 10)] {
+        let rows = [
+            ("主营业务收入", (70, 0)),
+            ("主营业务收入", (40, 0)),
+            ("主营业务收入", reversal),
+            ("管理费用", (0, 40)),
+            ("销售费用", (0, 20)),
+            ("本年利润", (0, 100)),
+            ("本年利润", (60, 0)),
+        ]
+        .map(|(name, (dr, cr))| Line {
+            name: name.into(),
+            dr,
+            cr,
+            ..Default::default()
+        });
+        assert!(closing::detect(&rows, 100).iter().all(|x| x.0 != 0));
+        let pairs = split(&rows, 200);
+        assert_eq!(pairs.len(), 5);
+        for i in 0..5 {
+            let j = if i < 3 { 5 } else { 6 };
+            assert!(pairs
+                .iter()
+                .any(|e| e.i == i && e.j == j || e.i == j && e.j == i));
+        }
+    }
+}
+#[test]
 fn 四位取偶与投票边界和超时() {
     for (s, n) in [("1.00005", 10000), ("1.00015", 10002), ("-0.00015", -2)] {
         assert_eq!(importer::parse::amount(s).unwrap(), Some(n))

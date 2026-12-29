@@ -40,7 +40,7 @@ impl Period {
         } else if first == last {
             format!("{year}年{first}月")
         } else {
-            format!("{year}年{first}–{last}月")
+            format!("{year}年{first}—{last}月")
         };
         let mut factor = 1.;
         if !ok {

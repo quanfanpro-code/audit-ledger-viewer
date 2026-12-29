@@ -251,11 +251,25 @@ impl Suite {
                     }
                     json!({"period":period,"revenue":revenue,"cost":cost,"gross":gross,"margin":margin,"marginPp":pp})
                 };
-                let full = matches!(strv(&a["mode"]), "" | "多年度比较");
                 let mut ranges = Vec::<(i64, i64)>::new();
+                let mut covered = months.range(year * 100 + 1..year * 100 + 100);
+                let start = covered
+                    .next()
+                    .copied()
+                    .unwrap_or(year * 100 + 1)
+                    .min(year * 100 + 12);
+                let end = covered
+                    .next_back()
+                    .copied()
+                    .unwrap_or(start)
+                    .min(year * 100 + 12);
                 for m in 1..=12 {
                     let period = year * 100 + m;
-                    if !full && !ps.iter().any(|p| (p.from..=p.to).contains(&period)) {
+                    if if strv(&a["mode"]).is_empty() {
+                        !(start..=end).contains(&period)
+                    } else {
+                        !ps.iter().any(|p| (p.from..=p.to).contains(&period))
+                    } {
                         continue;
                     }
                     if let Some((_, end)) = ranges.last_mut().filter(|(_, end)| *end + 1 == period)

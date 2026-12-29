@@ -52,7 +52,7 @@ export const MonthlyView = withPeriods((p) => {
     }>()
   const data = result?.items === items ? result : undefined
   const from = (mode === 'single' ? year : first) * 100 + 1,
-    to = (mode === 'single' ? year : last) * 100 + 12
+    to = Math.min((mode === 'single' ? year : last) * 100 + 12, p.end)
   useEffect(() => {
     let live = true
     async function list() {
@@ -134,23 +134,25 @@ export const MonthlyView = withPeriods((p) => {
         }
       function net(n: number, a: Account) {
         const report = reports.get(n)
-        if (!report?.coverage.ok) return ['', '', '']
+        if (!report) return ['', '', '', '']
         const matches = (code: string) => code === a.code || isChildCode(a.code, code)
         const missing = report.missingIncome.some((key) =>
           key.startsWith('科目:') && matches(key.slice(3)),
         )
-        if (
-          missing ||
+        const unreliable = !report.coverage.ok || missing ||
           Object.entries(report.reliability).some(
             ([code, state]) =>
               matches(code) &&
               (state.movement === '缺依据' ||
                 state.closingTransfer === '缺依据'),
           )
+        const vouchers = new Set(
+          Object.entries(report.pendingVouchers ?? {}).flatMap(([code, ids]) =>
+            matches(code) ? ids : [],
+          ),
         )
-          return ['', '', '']
         const entries = report.trace.filter((t) => matches(t[1]))
-        if (!entries.length) return ['', '', '']
+        if (!entries.length) return ['', '', '', vouchers.size ? String(vouchers.size) : '']
         const sum = (i: number) =>
           entries.reduce((s, t) => s + Math.round(+t[i] * 10000), 0) / 10000
         const value =
@@ -160,7 +162,7 @@ export const MonthlyView = withPeriods((p) => {
               s + Math.round((+t[4] - +t[5]) * 10000) * rule.side * rule.show
             )
           }, 0) / 10000
-        return [String(value), String(sum(5)), String(sum(6))]
+        return [unreliable ? '' : String(value), String(sum(5)), String(sum(6)), String(vouchers.size)]
       }
       const rows = periods.map((n) =>
         items.map((a) => {
@@ -171,7 +173,7 @@ export const MonthlyView = withPeriods((p) => {
               auxKeys,
               values: [signed(raw, 5), raw[6], raw[7], signed(raw, 10), raw[8]],
             }
-          const [v, removed, pending] = net(n, a)
+          const [v, removed, pending, count] = net(n, a)
           return {
             raw,
             values: [
@@ -180,6 +182,9 @@ export const MonthlyView = withPeriods((p) => {
               v ? rate(v, net(prior(n), a)[0]) : '无法计算',
               removed,
               pending,
+              raw[6],
+              raw[7],
+              count,
             ],
           }
         }),
@@ -192,9 +197,9 @@ export const MonthlyView = withPeriods((p) => {
     }
   }, [items, trend, from, to, mode, month, p.revision, p.override])
   const heads = trend
-    ? ['经营发生', '同比', '环比', '排除结转', '待核结转']
+    ? ['经营发生', '同比', '环比', '排除结转', '待核结转', '原始借方', '原始贷方', '待核凭证数']
     : ['月初余额', '借方发生', '贷方发生', '月末余额', '净发生额']
-  const fields = items.length === 1 ? [0, 1, 2, 3, 4] : [field]
+  const fields = items.length === 1 ? heads.map((_, i) => i) : [field]
   const headers = items.flatMap((a) =>
     fields.map((i) => label(a) + ' · ' + heads[i]),
   )
@@ -224,7 +229,7 @@ export const MonthlyView = withPeriods((p) => {
       fields.map((i) => rawLabel(a) + ' · ' + heads[i]),
     )
     const roles = trend
-      ? ['amount', 'yoy', 'mom', 'amount', 'amount']
+      ? ['amount', 'yoy', 'mom', 'amount', 'amount', 'dr', 'cr', 'amount']
       : ['opening', 'dr', 'cr', 'closing', 'net']
     const colMeta = wide
       ? [
@@ -265,7 +270,7 @@ export const MonthlyView = withPeriods((p) => {
           if (e.key === 'Enter') drill(i, a, fields[j % fields.length])
         }}
       >
-        {!v ? '未提供' : v.includes('%') || isNaN(+v) ? v : <Money v={v} />}
+        {!v ? '未提供' : v.includes('%') || isNaN(+v) ? v : trend && fields[j % fields.length] === 7 ? v : <Money v={v} />}
       </td>
     )
   }
@@ -292,7 +297,7 @@ export const MonthlyView = withPeriods((p) => {
           value={mode}
           onChange={(e) => time(e.target.value)}
         >
-          <option value="single">单年 12 个月</option>
+          <option value="single">单年逐月</option>
           <option value="continuous">多年连续</option>
           <option value="same_month">历年同月并排对比</option>
         </select>
@@ -370,7 +375,7 @@ export const MonthlyView = withPeriods((p) => {
           ＋ 添加对比项目
         </button>
         {trend
-          ? '按科目方向剔除已确认结转，待核单列'
+          ? '待核时保留原始发生，双击金额查看凭证'
           : '借正贷负 · 月初 + 借 − 贷 = 月末'}
         {items.length > 5 ? ' · 图表仅前五项' : ''}
         {message}
@@ -422,7 +427,7 @@ export const MonthlyView = withPeriods((p) => {
       {data && !hidden && (
         <Chart
           labels={periods.map(String)}
-          unit={pct ? '%' : '元'}
+          unit={pct ? '%' : trend && field === 7 ? '张' : '元'}
           series={items.slice(0, 5).map((a, j) => ({
             name: label(a),
             line,

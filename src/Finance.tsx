@@ -355,7 +355,7 @@ function StructureChart({
   const [choice, choose] = useState(d.periods.length - 1)
   const allowed = new Set(ids)
   const visible = d.detailRows.filter((i) => allowed.has(i))
-  const label = (p: number) => d.periods[p].from + '–' + d.periods[p].to
+  const label = (p: number) => d.periods[p].label
   const pairs = d.periods.flatMap(({ prior }, p) => (prior != null ? [p] : []))
   const adjacent = d.periods.flatMap((_, p) => (p ? [p] : []))
   const pp = mode === '占比变动图（百分点）'
@@ -677,7 +677,7 @@ function Plot({
     })
     return (
       <Chart
-        labels={d.periods.map((p) => String(p.to))}
+        labels={d.periods.map((p) => p.label)}
         series={series}
         unit={coreUnit(kind)}
         guides={
@@ -771,7 +771,7 @@ function Plot({
     const rate = ids.includes(total) && d.ratioCols.length === d.periods.length
     return (
       <Chart
-        labels={d.periods.map((p) => String(p.to))}
+        labels={d.periods.map((p) => p.label)}
         stacked={stacked}
         series={
           rate
@@ -847,7 +847,7 @@ function Plot({
   const growth = kind === 6
   return (
     <Chart
-      labels={d.periods.map((p) => String(p.to))}
+      labels={d.periods.map((p) => p.label)}
       unit={kind === 4 && name === '资产负债率' ? '%' : unit}
       guides={
         kind === 4 && name === '资产负债率'
@@ -1438,11 +1438,7 @@ export function Finance({
                   margin: null,
                   marginPp: null,
                 })),
-            label: annual
-              ? undefined
-              : p.from === p.to
-                ? String(p.from)
-                : p.from + '–' + p.to,
+            label: p.label,
             index,
             revenue: value('营业收入'),
             cost: value('营业成本'),
@@ -2448,7 +2444,7 @@ export function Finance({
                             >
                               {expanded.includes(m.period) ? '−' : '+'}
                             </button>{' '}
-                            {m.period / 100} 年{!m.coverage?.ok && ' · 缺月'}
+                            {m.label ?? m.coverage?.label}
                           </>
                         ) : (
                           (m.label ??

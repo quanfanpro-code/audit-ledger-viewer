@@ -446,7 +446,7 @@ export const RulesCenter = withPeriods((p) => {
           }}
         >
           {Object.entries(r.versions)
-            .filter(([, a]) => a[0] <= year && year <= a[1])
+            .filter(([, a]) => a[0] <= year && (a[1] == null || year <= a[1]))
             .map(([k]) => (
               <option key={k}>{k}</option>
             ))}

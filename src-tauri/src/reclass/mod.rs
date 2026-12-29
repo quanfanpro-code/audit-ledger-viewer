@@ -215,6 +215,7 @@ pub fn apply(
             let mut has_aux = false;
             let mut sum = 0i128;
             let mut unknown = false;
+            let mut missing_objects = BTreeSet::new();
             for a in aux.rows.iter().filter(|a| a[0] == *code) {
                 if a[13].contains(balance::SOURCE) {
                     warnings.insert(balance::NOTICE.into());
@@ -237,7 +238,17 @@ pub fn apply(
                 if party.is_empty()
                     && part(
                         dims,
-                        &["客户", "供应商", "个人", "往来", "客商", "员工", "职员"],
+                        &[
+                            "客户",
+                            "供应商",
+                            "个人",
+                            "往来",
+                            "客商",
+                            "员工",
+                            "职员",
+                            "人员档案",
+                            "职工档案",
+                        ],
                     )
                     .is_some()
                 {
@@ -280,6 +291,7 @@ pub fn apply(
                 let open = p == q.from - 1;
                 let b = signed(a, if open { 4 } else { 8 })?;
                 let Some(n) = b else {
+                    missing_objects.insert(obj);
                     unknown = true;
                     continue;
                 };
@@ -299,6 +311,17 @@ pub fn apply(
                 missing_aux = !has_aux && c.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=? AND p BETWEEN ? AND ? AND enabled IN ('是','启用','1'))"
                 )?.query_row(params![code, p / 100 * 100 + 1, if q.to%100==12 {q.to+87} else {q.to}], |row| row.get::<_,bool>(0))?;
+                // 有些账套直接以往来末级区分客户，多户合计为零不能证明各户余额。
+                if !has_aux {
+                    if let Some(root) = balance::ancestors(code).next() {
+                        missing_aux |= c.prepare_cached("SELECT EXISTS(
+                            SELECT 1 FROM issues i JOIN issues j ON j.item=i.item AND j.p=i.p AND j.code<>i.code
+                            AND json_extract(j.evidence,'$.from')=json_extract(i.evidence,'$.from')
+                            WHERE i.item='红冲归零' AND i.code=?1 AND is_child_code(?2,j.code)
+                            AND i.p BETWEEN ?3 AND ?3/100*100+12 AND json_extract(i.evidence,'$.from')<=?3
+                        )")?.query_row(params![code,root,q.to],|r|r.get::<_,bool>(0))?;
+                    }
+                }
                 objects.clear();
                 objects.insert(
                     String::new(),
@@ -313,10 +336,27 @@ pub fn apply(
                 objects.entry(String::new()).or_default().0 += i128::from(raw[code]) - sum;
                 unknown = true
             }
-            if (missing_aux || unknown)
-                && !objects
-                    .values()
-                    .any(|(n, _, _, _)| n.signum() == i128::from(g.dir))
+            // 未列户仍缺余额依据，不能推零。原表四项已核平且独立列示的其他对象可单独处理。
+            let separate = unknown
+                && !missing_objects.is_empty()
+                && !missing_objects.contains("")
+                && !contract
+                && sum == i128::from(raw[code])
+                && c.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM issues WHERE item='辅助余额核对'
+                    AND code=?1 AND p=?2 AND status='已相符' AND json_extract(evidence,'$.from')=?3
+                    AND json_array_length(json_extract(evidence,'$.checked'))=4)
+                    AND EXISTS(SELECT 1 FROM issues WHERE item='账表发生核对'
+                    AND code=?1 AND p=?2 AND status='已相符' AND json_extract(evidence,'$.from')=?3)
+                    AND NOT EXISTS(SELECT 1 FROM issues WHERE item='辅助余额核对' AND code=?1
+                    AND p>=?2 AND json_extract(evidence,'$.from')<=?3 AND status<>'已相符')",
+                )?
+                .query_row(params![code, q.to, q.from], |r| r.get::<_, bool>(0))?;
+            if separate
+                || (missing_aux || unknown)
+                    && !objects
+                        .values()
+                        .any(|(n, _, _, _)| n.signum() == i128::from(g.dir))
             {
                 block(dest);
             }
@@ -397,7 +437,7 @@ pub fn apply(
                     .transpose()?;
                 let pending = (uncertain
                     || ambiguous.contains(&obj)
-                    || unknown
+                    || unknown && (!separate || missing_objects.contains(&obj))
                     || has_party && obj.is_empty()
                     || vat.is_none()
                     || to == "合同负债" && !contract)

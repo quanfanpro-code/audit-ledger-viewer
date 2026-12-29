@@ -1025,11 +1025,12 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     }
     let is_aux = q.page == "辅助明细";
     let detail = is_aux || q.page == "明细";
-    rules.push(if is_aux {
-        balance::aux_flows(c)?
+    let (flows, dims) = if is_aux {
+        balance::aux_entries(c)?
     } else {
-        "k='J'".into()
-    });
+        ("k='J'".into(), "dims".into())
+    };
+    rules.push(flows);
     if !q.code.is_empty() {
         rules.push(balance::code_filter(q));
     }
@@ -1041,11 +1042,6 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         .map(|(_, s)| s.as_str())
         .collect::<Vec<_>>()
         .join(" AND ");
-    let dims = if is_aux {
-        super::audit::effective("entries")
-    } else {
-        "dims".into()
-    };
     if is_aux && q.business_only {
         rules.push(balance::BUSINESS_ONLY.into());
     }
@@ -1089,9 +1085,9 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         for s in q.aux.split_whitespace() {
             rules.push(format!(
                 "instr({},{})>0",
-                dims::sql_text(
-                    "dims||' '||CASE WHEN k='A' AND extra LIKE '冲突 %' THEN '' ELSE extra END"
-                ),
+                dims::sql_text(&format!(
+                    "({dims})||' '||CASE WHEN k='A' AND extra LIKE '冲突 %' THEN '' ELSE extra END"
+                )),
                 quote(s)
             ))
         }
