@@ -1727,7 +1727,13 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     const api = window.__TAURI_INTERNALS__
     const invoke = api.invoke
     window.restorePairs = () => (api.invoke = invoke)
-    const accounts = [['1002', '银行存款'], ['1002.01', '甲户'], ['1002.02', '乙户']]
+    const accounts = [
+      ['1002', '银行存款'],
+      ['1002.01', '甲户'],
+      ['1002.02', '乙户'],
+      ['2221', '应交税费'],
+      ['4103', '本年利润'],
+    ]
     const group = (peerCode, peer, parents, hasChildren, debit, credit, count) => ({
       code: '1002', name: '银行存款', peerCode, peer, parents, hasChildren,
       level: parents.length + 1, debit, credit, count, voucherCount: count,
@@ -1758,19 +1764,29 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
       if (a?.tabId?.endsWith('-list'))
         return op === 'query' ? { count: accounts.length, epoch: 1 } : accounts
       if (op === 'pairGroups') {
+        if (a.accountScope === '2221') return {
+          accountDirection: '贷',
+          groups: [{ ...group('1002', '银行存款', [], false, '20', '5', 1), code: '2221', name: '应交税费' }],
+        }
+        if (a.accountScope === '4103') return {
+          accountDirection: '',
+          groups: [{ ...group('6001', '主营业务收入', [], false, '0', '100', 1), code: '4103', name: '本年利润' }],
+        }
         if (a.accountScope === '1002.02') return {
+          accountDirection: '借',
           groups: ['50004999999999.9999', '49995000000000.0001'].map((v, i) => ({
             ...group(String(4000 + i), '大额' + i, [], false, v, '0', 1),
             code: '1002.02', name: '乙户',
           })),
         }
         if (a.accountScope === '1002.01') return {
+          accountDirection: '借',
           groups: Array.from({ length: 201 }, (_, i) => ({
             ...group(String(3000 + i), '科目' + i, [], false, '1', '0', 1),
             code: '1002.01', name: '甲户',
           })),
         }
-        return { groups: a.accountScope === '1002' ? groups : [] }
+        return { accountDirection: '借', groups: a.accountScope === '1002' ? groups : [] }
       }
       if (op === 'pairs') {
         const all = a.accountScope === '1002' ? details[a.peerScope] ?? [] : []
@@ -1869,6 +1885,31 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     await page.getByLabel('本方科目').selectOption('1002.02')
     await row('4000').waitFor()
     assert.equal(await row('4000').locator('td').nth(3).innerText(), '50.00%')
+    assert.equal(await page.locator('th').nth(2).innerText(), '借方流入')
+    assert.equal(await page.locator('th').nth(4).innerText(), '贷方流出')
+    await page.getByLabel('本方科目').selectOption('2221')
+    await row('1002').waitFor()
+    assert.equal(await page.locator('th').nth(2).innerText(), '借方流出')
+    assert.equal(await page.locator('th').nth(4).innerText(), '贷方流入')
+    await output()
+    assert.deepEqual(
+      await page.evaluate(() => [saved.snapshot.headers[2], saved.snapshot.headers[4]]),
+      ['借方流出', '贷方流入'],
+    )
+    await page.getByLabel('本方科目').selectOption('4103')
+    await row('6001').waitFor()
+    assert.equal(await page.locator('th').nth(2).innerText(), '借方发生')
+    assert.equal(await page.locator('th').nth(4).innerText(), '贷方发生')
+    await output()
+    assert.deepEqual(
+      await page.evaluate(() => [
+        saved.snapshot.headers[2],
+        saved.snapshot.headers[4],
+        saved.snapshot.colMeta[2].role,
+        saved.snapshot.colMeta[4].role,
+      ]),
+      ['借方发生', '贷方发生', 'amount', 'amount'],
+    )
   } finally {
     await page.evaluate(() => { window.shortPage = false; restorePairs() })
   }

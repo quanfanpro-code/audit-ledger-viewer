@@ -71,6 +71,7 @@ export function Opponent(p: Props) {
   const [accounts, set] = useState<string[][]>([]),
     [code, choose] = useState(''),
     [groups, load] = useState<Group[]>([]),
+    [direction, setDirection] = useState(''),
     [mode, setMode] = useState('1'),
     [expanded, expand] = useState(new Set<string>()),
     [focus, select] = useState<Group>(),
@@ -109,14 +110,21 @@ export function Opponent(p: Props) {
     select(undefined)
     skip(0)
     load([])
+    setDirection('')
     warn('')
     async function query() {
-      const { groups } = await call<{ groups: Group[] }>('pairGroups', {
+      const { groups, accountDirection = '' } = await call<{
+        groups: Group[]
+        accountDirection?: string
+      }>('pairGroups', {
         from,
         to,
         accountScope: code,
       })
-      if (live) load(ordered(groups))
+      if (live) {
+        load(ordered(groups))
+        setDirection(accountDirection)
+      }
     }
     query().catch((e) => live && warn(String(e)))
     return () => {
@@ -216,11 +224,27 @@ export function Opponent(p: Props) {
     if (!node) skip(0)
   }
   const own = account.label(code, account.raw(code) || groups[0]?.name)
-  const headers = (
-    focus
-      ? '期间 凭证字号 摘要 本方科目 对方科目 借方金额 贷方金额 对应类型 分配依据'
-      : '本方科目 对方科目 借方流入 借方占比 贷方流出 贷方占比 笔数 凭证数 对应类型'
-  ).split(' ')
+  const [drLabel, crLabel] =
+    direction === '借'
+      ? ['借方流入', '贷方流出']
+      : direction === '贷'
+        ? ['借方流出', '贷方流入']
+        : ['借方发生', '贷方发生']
+  const headers = focus
+    ? '期间 凭证字号 摘要 本方科目 对方科目 借方金额 贷方金额 对应类型 分配依据'.split(
+        ' ',
+      )
+    : [
+        '本方科目',
+        '对方科目',
+        drLabel,
+        '借方占比',
+        crLabel,
+        '贷方占比',
+        '笔数',
+        '凭证数',
+        '对应类型',
+      ]
   const detailRow = (r: string[]) => [
     r[0],
     r[1],
@@ -272,7 +296,7 @@ export function Opponent(p: Props) {
             headers,
             rows: data,
             colMeta: headers.map((h) => ({
-              role: /流入|流出|金额|占比/.test(h) ? 'amount' : 'text',
+              role: /流入|流出|发生|金额|占比/.test(h) ? 'amount' : 'text',
             })),
           }),
         )
@@ -399,7 +423,9 @@ export function Opponent(p: Props) {
                       title={v}
                       key={j}
                       className={
-                        /流入|流出|金额|占比|数/.test(headers[j]) ? 'num' : ''
+                        /流入|流出|发生|金额|占比|数/.test(headers[j])
+                          ? 'num'
+                          : ''
                       }
                     >
                       {g ? (
@@ -424,7 +450,7 @@ export function Opponent(p: Props) {
                           )}
                           {v}
                         </span>
-                      ) : /流入|流出|金额/.test(headers[j]) ? (
+                      ) : /流入|流出|发生|金额/.test(headers[j]) ? (
                         <Money v={v} />
                       ) : (
                         v

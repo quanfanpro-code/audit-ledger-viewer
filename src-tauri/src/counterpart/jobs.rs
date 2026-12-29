@@ -499,6 +499,175 @@ struct PeerTotal {
     types: BTreeSet<String>,
 }
 
+fn root_label(name: &str) -> &str {
+    clean(name)
+        .split(['/', '—', '-', '_', '\\'])
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn account_direction(c: &Connection, account: &str, account_name: &str) -> Result<&'static str> {
+    use db::balance::ancestors;
+    use rusqlite::OptionalExtension;
+
+    let root_code = ancestors(account).next().unwrap_or(account);
+    let root_name_db: Option<String> = c
+        .prepare_cached(
+            "SELECT name FROM entries WHERE k IN ('B','J') AND code=? AND name<>''
+             AND (k='J' OR cover IS NOT -1) ORDER BY p DESC,k LIMIT 1",
+        )?
+        .query_row([root_code], |r| r.get(0))
+        .optional()?;
+    let top_name_db: Option<String> = c
+        .prepare_cached(
+            "SELECT top_name FROM entries WHERE code=? AND coalesce(top_name,'')<>''
+             ORDER BY p DESC LIMIT 1",
+        )?
+        .query_row([account], |r| r.get(0))
+        .optional()?;
+    let full = if !account_name.is_empty() {
+        account_name
+    } else {
+        root_name_db.as_deref().unwrap_or("")
+    };
+    let rname = root_name_db
+        .as_deref()
+        .or(top_name_db.as_deref())
+        .map(root_label)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| root_label(full));
+
+    if matches!(
+        rname,
+        "本年利润"
+            | "本年收益"
+            | "以前年度损益调整"
+            | "以前年度净资产调整"
+            | "待处理财产损溢"
+            | "固定资产清理"
+            | "材料成本差异"
+            | "公允价值变动损益"
+            | "资产处置损益"
+            | "汇兑损益"
+            | "清算资金往来"
+            | "货币兑换"
+            | "衍生工具"
+            | "套期工具"
+            | "被套期项目"
+    ) || root_code.starts_with('3')
+    {
+        return Ok("");
+    }
+    if matches!(rname, "库存股" | "未确认融资费用") {
+        return Ok("借");
+    }
+    if crate::reports::allowance(full)
+        || crate::reports::allowance(rname)
+        || [
+            "累计折旧",
+            "累计摊销",
+            "跌价准备",
+            "减值准备",
+            "坏账准备",
+            "坏帐准备",
+            "贷款损失准备",
+            "商品进销差价",
+            "未实现融资收益",
+        ]
+        .iter()
+        .any(|k| rname.contains(k) || full.contains(k))
+    {
+        return Ok("贷");
+    }
+    if ["收入", "收益"].iter().any(|k| rname.ends_with(k)) {
+        return Ok("贷");
+    }
+    if ["成本", "费用", "支出", "税金及附加", "损失"]
+        .iter()
+        .any(|k| rname.ends_with(k))
+    {
+        return Ok("借");
+    }
+    if [
+        "应付",
+        "应交",
+        "预收",
+        "短期借款",
+        "长期借款",
+        "合同负债",
+        "预计负债",
+        "租赁负债",
+        "实收资本",
+        "股本",
+        "资本公积",
+        "盈余公积",
+        "未分配利润",
+        "利润分配",
+        "专项储备",
+        "一般风险准备",
+    ]
+    .iter()
+    .any(|k| rname.starts_with(k))
+        || ["负债", "权益", "净资产", "基金"]
+            .iter()
+            .any(|k| rname.ends_with(k))
+    {
+        return Ok("贷");
+    }
+    if [
+        "库存现金",
+        "现金",
+        "银行存款",
+        "其他货币资金",
+        "应收",
+        "预付",
+        "存货",
+        "原材料",
+        "库存商品",
+        "发出商品",
+        "周转材料",
+        "固定资产",
+        "在建工程",
+        "无形资产",
+        "使用权资产",
+        "长期待摊费用",
+        "合同资产",
+        "投资性房地产",
+        "长期股权投资",
+        "交易性金融资产",
+        "债权投资",
+        "其他权益工具投资",
+        "商誉",
+        "工程物资",
+        "生产性生物资产",
+    ]
+    .iter()
+    .any(|k| rname.starts_with(k))
+        || rname.ends_with("资产")
+    {
+        return Ok("借");
+    }
+    match root_code.as_bytes().first() {
+        Some(b'1' | b'5') => return Ok("借"),
+        Some(b'2' | b'4') => return Ok("贷"),
+        _ => {}
+    }
+    let bal: Option<i64> = c
+        .prepare_cached(
+            "SELECT coalesce(closing,opening) FROM entries
+             WHERE k='B' AND code=? AND cover IS NOT -1 AND coalesce(closing,opening,0)<>0
+             ORDER BY p DESC LIMIT 1",
+        )?
+        .query_row([account], |r| r.get(0))
+        .optional()?;
+    Ok(match bal {
+        Some(v) if v > 0 => "借",
+        Some(v) if v < 0 => "贷",
+        _ => "",
+    })
+}
+
 fn peer_tree(c: &Connection, account: &str, sql: &str, dr: &str, cr: &str) -> Result<Value> {
     use db::balance::{ancestors, parents};
     use rusqlite::OptionalExtension;
@@ -580,7 +749,8 @@ fn peer_tree(c: &Connection, account: &str, sql: &str, dr: &str, cr: &str) -> Re
             "count":t.count,"debit":money(t.debit),"credit":money(t.credit),
             "voucherCount":t.vouchers,"types":t.types}));
     }
-    Ok(json!({"groups":groups}))
+    let direction = account_direction(c, account, &account_name)?;
+    Ok(json!({"groups":groups,"accountDirection":direction}))
 }
 
 pub fn groups(c: &Connection, a: &Value) -> Result<Value> {

@@ -1267,6 +1267,7 @@ fn 对方分级合并子户并跨明细去重凭证() {
     let mut s = 分级配对账套();
     let req = json!({"from":202601,"to":202601,"accountScope":"1002"});
     let data = ask(&mut s, "pairGroups", req.clone());
+    assert_eq!(data["accountDirection"], "借");
     let rows = data["groups"].as_array().unwrap();
     assert!(rows.iter().all(|r| r["code"] == "1002"));
     let group = |code: &str| rows.iter().find(|r| r["peerCode"] == code).unwrap();
@@ -1338,6 +1339,47 @@ fn 对方分级导出回读父子行占比与明细双方科目() {
     let row = table.rows().find(|r| r[1].to_string() == "记-1").unwrap();
     assert_eq!(row[3].to_string(), "1002.01 银行存款 / 甲户");
     assert_eq!(row[4].to_string(), "1122.01 应收账款 / 甲类");
+}
+
+#[test]
+fn 对方分级按本方科目方向返回借贷口径() {
+    let mut s = 分级配对账套();
+    s.db.as_ref().unwrap().execute_batch(
+        "INSERT INTO entries(k,p,rawp,code,name,closing) VALUES
+        ('B',202601,'202601','2221','应交税费',10000),
+        ('B',202601,'202601','2221.01','应交税费/应交增值税',10000),
+        ('B',202601,'202601','1231','坏账准备',-5000),
+        ('B',202601,'202601','1602','累计折旧',-5000),
+        ('B',202601,'202601','4003','库存股',5000),
+        ('B',202601,'202601','5001','主营业务收入',0),
+        ('B',202601,'202601','6602','管理费用',0),
+        ('B',202601,'202601','4103','本年利润',0),
+        ('B',202601,'202601','6901','以前年度损益调整',0),
+        ('B',202601,'202601','3001','清算资金往来',0),
+        ('B',202601,'202601','9901','自定义暂挂',-8000);",
+    ).unwrap();
+    for (code, expected) in [
+        ("1002", "借"),
+        ("1002.01", "借"),
+        ("2221", "贷"),
+        ("2221.01", "贷"),
+        ("1231", "贷"),
+        ("1602", "贷"),
+        ("4003", "借"),
+        ("5001", "贷"),
+        ("6602", "借"),
+        ("4103", ""),
+        ("6901", ""),
+        ("3001", ""),
+        ("9901", "贷"),
+    ] {
+        let data = ask(
+            &mut s,
+            "pairGroups",
+            json!({"from":202601,"to":202601,"accountScope":code}),
+        );
+        assert_eq!(data["accountDirection"], expected, "科目 {code} 方向不符");
+    }
 }
 
 #[test]
