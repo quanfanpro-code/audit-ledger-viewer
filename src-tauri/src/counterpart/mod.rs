@@ -12,6 +12,10 @@ use std::{
 mod allocation;
 pub mod jobs;
 mod judge;
+mod search;
+pub const SPLIT_MS: u64 = 30_000;
+#[cfg(test)]
+mod tests;
 #[derive(Deserialize)]
 pub struct Rules {
     pairs: Vec<(String, String)>,
@@ -27,6 +31,7 @@ pub struct Line {
     pub dr: i64,
     pub cr: i64,
     pub party: String,
+    pub party_kind: String,
     pub memo: String,
     pub code: String,
     pub day: String,
@@ -44,8 +49,15 @@ pub fn lines(c: &Connection, v: &str) -> Result<Vec<Line>> {
     let result = q
         .query_map([v], |r| {
             let mut party = crate::importer::dims::decode(&r.get::<_, String>(4)?).into_owned();
+            let dims: String = r.get(8)?;
+            let party_kind = crate::importer::dims::parts(&dims)
+                .filter_map(|s| s.split_once(':'))
+                .find(|(k, v)| {
+                    matches!(*k, "供应商" | "客户") && crate::importer::dims::decode(v) == party
+                })
+                .map(|(k, _)| k.to_owned())
+                .unwrap_or_default();
             if party.is_empty() {
-                let dims: String = r.get(8)?;
                 if let Some(x) = crate::importer::dims::parts(&dims).find(|s| s.starts_with("项目"))
                 {
                     party = crate::importer::dims::decode(x).into_owned()
@@ -58,6 +70,7 @@ pub fn lines(c: &Connection, v: &str) -> Result<Vec<Line>> {
                 dr: r.get(2)?,
                 cr: r.get(3)?,
                 party,
+                party_kind,
                 memo: r.get(5)?,
                 code: r.get(6)?,
                 day: r.get(7)?,
@@ -75,16 +88,30 @@ fn standard(a: &Line, b: &Line) -> bool {
     let exact = ["利润分配", "本年利润", "未分配利润"]
         .iter()
         .any(|s| x.contains(s) || y.contains(s));
-    RULES.pairs.iter().any(|(d, c)| {
-        if exact {
-            x == d && y == c
-        } else {
-            x.contains(d) && y.contains(c)
-        }
-    })
+    if exact {
+        return RULES.pairs.iter().any(|(d, c)| x == d && y == c);
+    }
+    // 批量匹配时只查借方名称命中的模板，关键词按字面量处理。
+    static DEBITS: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+        regex::RegexSet::new(RULES.pairs.iter().map(|(d, _)| regex::escape(d))).unwrap()
+    });
+    DEBITS
+        .matches(x)
+        .into_iter()
+        .any(|i| y.contains(&RULES.pairs[i].1))
+}
+fn priority(a: &Line, b: &Line) -> (bool, bool, bool) {
+    (
+        !a.party.is_empty() && a.party != b.party,
+        !a.memo.is_empty() && a.memo != b.memo,
+        (a.dr != 0) == (b.dr != 0),
+    )
 }
 fn conflict(a: &Line, b: &Line) -> bool {
-    !a.party.is_empty() && !b.party.is_empty() && a.party != b.party
+    !a.party.is_empty()
+        && !b.party.is_empty()
+        && a.party != b.party
+        && (a.party_kind.is_empty() || b.party_kind.is_empty() || a.party_kind == b.party_kind)
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edge {
@@ -94,97 +121,38 @@ pub struct Edge {
     pub b: i64,
     pub why: &'static str,
 }
-// 所有候选均为同一方向的绝对值。20条以内深搜，更多候选折半，按原顺序保留首解。
 pub fn subset(v: &[i64], target: i64, end: Instant) -> Option<Vec<usize>> {
-    if Instant::now() >= end || v.is_empty() {
-        return None;
-    }
-    if v.iter().map(|&x| x as i128).sum::<i128>() == target as i128 {
-        return Some((0..v.len()).collect());
-    }
-    fn dfs(v: &[i64], k: usize, t: i64, path: &mut Vec<usize>, end: Instant) -> bool {
-        if t == 0 {
-            return true;
-        }
-        for i in k..v.len() {
-            if Instant::now() >= end {
-                return false;
-            }
-            if v[i] <= t {
-                path.push(i);
-                if dfs(v, i + 1, t - v[i], path, end) {
-                    return true;
-                }
-                path.pop();
-            }
-        }
-        false
-    }
-    let mut path = vec![];
-    if v.len() <= 20 {
-        return dfs(v, 0, target, &mut path, end).then_some(path);
-    }
-    if let Some(i) = v.iter().position(|&x| x == target) {
-        return Some(vec![i]);
-    }
-    let mid = v.len() / 2;
-    let mut left = BTreeMap::new();
-    // 逐层压缩相同金额，防止重复候选产生指数级重复解。
-    for (start, stop) in [(0, mid), (mid, v.len())] {
-        let mut sums = BTreeMap::from([(0, Vec::new())]);
-        for i in start..stop {
-            if Instant::now() >= end {
-                return None;
-            }
-            let mut extra = vec![];
-            for (&n, p) in &sums {
-                if Instant::now() >= end {
-                    return None;
-                }
-                if v[i] > target - n {
-                    continue;
-                }
-                let mut ids = p.clone();
-                ids.push(i);
-                let t = n + v[i];
-                if t == target {
-                    return Some(ids);
-                }
-                if let Some(base) = left.get(&(target - t)) {
-                    let mut a: Vec<usize> = Vec::clone(base);
-                    a.extend(ids);
-                    return Some(a);
-                }
-                extra.push((t, ids))
-            }
-            for (n, p) in extra {
-                sums.entry(n).or_insert(p);
-            }
-        }
-        left = sums;
-    }
-    None
+    search::one(v, target, 0, end)
 }
 type Plan = Vec<Vec<usize>>;
 type Scores = [Option<i64>; 3];
 pub fn winner_until(scores: &[Scores], end: Instant) -> Option<usize> {
-    (0..scores.len()).find(|&i| {
-        Instant::now() < end
-            && (0..scores.len()).all(|j| {
-                Instant::now() < end
-                && (i == j
-                    || (0..3)
-                        .filter(
-                            |&k| matches!((scores[i][k],scores[j][k]),(Some(a),Some(b)) if a>b+500),
-                        )
-                        .count()
-                        >= 2)
-            })
-    })
+    let beats = |i: usize, j: usize| {
+        (0..3)
+            .filter(|&k| matches!((scores[i][k],scores[j][k]),(Some(a),Some(b)) if a>b+500))
+            .count()
+            >= 2
+    };
+    // 全面胜者在任何两两淘汰顺序下都会留下，最后仍须逐个复核。
+    let mut best = 0;
+    for i in 1..scores.len() {
+        if Instant::now() >= end {
+            return None;
+        }
+        if !beats(best, i) {
+            best = i
+        }
+    }
+    (!scores.is_empty()
+        && (0..scores.len()).all(|j| Instant::now() < end && (j == best || beats(best, j))))
+    .then_some(best)
 }
 fn groups(r: &[Line], end: Instant) -> Plan {
     let all = vec![(0..r.len()).collect::<Vec<_>>()];
-    if r.len() < 4 || r.iter().map(|x| x.net() as i128).sum::<i128>() != 0 {
+    if r.len() < 4
+        || !r.iter().all(Line::valid)
+        || r.iter().map(|x| x.net() as i128).sum::<i128>() != 0
+    {
         return all;
     }
     let (red, blue): (Vec<_>, Vec<_>) = (0..r.len()).partition(|&i| r[i].dr < 0 || r[i].cr < 0);
@@ -353,103 +321,149 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
             rem[j] = 0;
             continue;
         }
-        // 精确的标准关系先于一般组合，只有原始借贷不等才启用一分容差。
+        // 先让所有行尝试精确配对。整组平衡时，不用两笔相反的一分尾差替代原金额。
         g.sort_by_key(|&i| (rem[i] < 0, std::cmp::Reverse(rem[i].unsigned_abs())));
-        let ambiguous = !eq.is_empty()
-            && g.iter()
-                .any(|&i| !equity(&r[i].name) && !crate::closing::income(&r[i].name))
-            && g.len() > 2;
-        'steps: for pass in 0..4 {
-            for &i in g.iter() {
-                if Instant::now() >= end {
-                    break 'steps;
-                }
-                if rem[i] == 0 {
-                    continue;
-                }
-                let mut candidates = vec![];
-                for &j in g.iter() {
-                    if Instant::now() >= end {
-                        break 'steps;
-                    }
-                    if rem[j] == 0
-                        || rem[i].signum() == rem[j].signum()
-                        || pass < 3 && conflict(&r[i], &r[j])
-                    {
-                        continue;
-                    }
-                    if pass == 0 && !standard(&r[i], &r[j]) {
-                        continue;
-                    }
-                    candidates.push(j)
-                }
-                candidates.sort_by_key(|&j| {
-                    (
-                        !r[i].party.is_empty() && r[i].party != r[j].party,
-                        !r[i].memo.is_empty() && r[i].memo != r[j].memo,
-                        r[i].dr.signum() != 0 && r[j].dr != 0 || r[i].cr != 0 && r[j].cr != 0,
-                    )
-                });
-                let t = rem[i].abs();
-                let values = candidates.iter().map(|&j| rem[j].abs()).collect::<Vec<_>>();
-                if pass <= 1 {
-                    if let Some(ids) = subset(&values, t, end) {
-                        for k in ids {
+        let ambiguous = !eq.is_empty() && g.len() > 2;
+        'steps: for tolerance in [0, 100] {
+            if tolerance != 0 && total == 0 {
+                break;
+            }
+            for template in [true, false] {
+                for single in [true, false] {
+                    for &i in g.iter() {
+                        if Instant::now() >= end {
+                            break 'steps;
+                        }
+                        if rem[i] == 0 || (single && rem[i] < 0) {
+                            continue;
+                        }
+                        let t = rem[i].abs();
+                        let mut candidates = vec![];
+                        for (position, &j) in g.iter().enumerate() {
+                            if position % 128 == 0 && Instant::now() >= end {
+                                break 'steps;
+                            }
+                            if rem[j] == 0 || rem[i].signum() == rem[j].signum() {
+                                continue;
+                            }
+                            let value = rem[j].abs();
+                            if value > t.saturating_add(tolerance)
+                                || (single && t.abs_diff(value) > tolerance as u64)
+                                || conflict(&r[i], &r[j])
+                            {
+                                continue;
+                            }
+                            if template && !standard(&r[i], &r[j]) {
+                                continue;
+                            }
+                            candidates.push(j);
+                        }
+                        if candidates.is_empty() {
+                            continue;
+                        }
+                        candidates.sort_by_key(|&j| priority(&r[i], &r[j]));
+                        let ids = if single {
+                            vec![0]
+                        } else {
+                            let values =
+                                candidates.iter().map(|&j| rem[j].abs()).collect::<Vec<_>>();
+                            let matched = if tolerance == 0 {
+                                subset(&values, t, end)
+                            } else {
+                                search::one(&values, t, tolerance, end)
+                            };
+                            let Some(ids) = matched else { continue };
+                            ids
+                        };
+                        for &k in &ids {
                             let j = candidates[k];
                             let b = rem[j];
+                            let a = if ids.len() == 1 { rem[i] } else { -b };
                             out.push(Edge {
                                 i,
                                 j,
-                                a: -b,
+                                a,
                                 b,
                                 why: if ambiguous {
                                     "汇总归属待核实"
-                                } else if pass == 0 {
+                                } else if tolerance > 0 {
+                                    "一分容差，保留原值"
+                                } else if template {
                                     "标准模板"
                                 } else {
                                     "精确组合"
                                 },
                             });
-                            rem[i] += b;
-                            rem[j] = 0
+                            rem[i] -= a;
+                            rem[j] = 0;
                         }
-                    }
-                } else if pass == 2 && total != 0 {
-                    if let Some(&j) = candidates
-                        .iter()
-                        .find(|&&j| (rem[j].abs() - t).abs() <= 100)
-                    {
-                        out.push(Edge {
-                            i,
-                            j,
-                            a: rem[i],
-                            b: rem[j],
-                            why: "一分容差，保留原值",
-                        });
-                        rem[i] = 0;
-                        rem[j] = 0
-                    }
-                } else if pass == 3 {
-                    for j in candidates {
-                        if rem[i] == 0 || Instant::now() >= end {
-                            break;
+                        if rem[i] != 0 {
+                            out.push(Edge {
+                                i,
+                                j: i,
+                                a: rem[i],
+                                b: 0,
+                                why: "容差尾差待核",
+                            });
+                            rem[i] = 0;
                         }
-                        let a = rem[i].signum() * rem[i].abs().min(rem[j].abs());
-                        out.push(Edge {
-                            i,
-                            j,
-                            a,
-                            b: -a,
-                            why: if !r[i].party.is_empty() && r[i].party == r[j].party {
-                                "辅助对象核对"
-                            } else {
-                                "余额分配待核"
-                            },
-                        });
-                        rem[i] -= a;
-                        rem[j] += a
                     }
                 }
+            }
+        }
+        let rest = g
+            .iter()
+            .copied()
+            .filter(|&i| rem[i] != 0)
+            .collect::<Vec<_>>();
+        if rest.is_empty() {
+            continue;
+        }
+        // 同摘要下只沿合法借贷关系分摊，必须把所有剩余行的容量用尽。
+        if !has_equity
+            && total == 0
+            && !r[rest[0]].memo.is_empty()
+            && rest.iter().all(|&i| r[i].memo == r[rest[0]].memo)
+        {
+            if let Some(edges) = judge::flow(r, &rest, end, None) {
+                out.extend(edges);
+                for &i in &rest {
+                    rem[i] = 0
+                }
+                continue;
+            }
+        }
+        for &i in &rest {
+            if Instant::now() >= end {
+                break;
+            }
+            if rem[i] <= 0 {
+                continue;
+            }
+            let mut credits = rest
+                .iter()
+                .copied()
+                .filter(|&j| rem[j] < 0)
+                .collect::<Vec<_>>();
+            credits.sort_by_key(|&j| priority(&r[i], &r[j]));
+            for j in credits {
+                if rem[i] == 0 || Instant::now() >= end {
+                    break;
+                }
+                let a = rem[i].min(-rem[j]);
+                out.push(Edge {
+                    i,
+                    j,
+                    a,
+                    b: -a,
+                    why: if !ambiguous && !r[i].party.is_empty() && r[i].party == r[j].party {
+                        "辅助对象核对"
+                    } else {
+                        "余额分配待核"
+                    },
+                });
+                rem[i] -= a;
+                rem[j] += a;
             }
         }
     }
@@ -458,7 +472,7 @@ pub fn split(r: &[Line], ms: u64) -> Vec<Edge> {
             out.push(Edge {
                 i,
                 j: i,
-                a: n,
+                a: if r[i].valid() { n } else { r[i].net() },
                 b: 0,
                 why: if Instant::now() >= end {
                     "搜索超时待核"

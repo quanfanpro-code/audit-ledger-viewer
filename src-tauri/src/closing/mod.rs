@@ -574,7 +574,7 @@ pub fn scan(c: &Connection, where_p: &str) -> Result<()> {
                 |q| q.get::<_, bool>(0),
             )?
         {
-            let pairs = crate::counterpart::jobs::reverse(c, &r, 200)?;
+            let pairs = crate::counterpart::jobs::reverse(c, &r, crate::counterpart::SPLIT_MS)?;
             crate::counterpart::jobs::store(c, v, &r, &pairs, false)?;
         }
     }

@@ -108,6 +108,12 @@ before(async () => {
         if (cmd === 'save_table') window.saved = a
         if (window.calls) {
           window.calls.push({ op, a })
+          if (op === 'pairs')
+            return {
+              rows: [['202601','记-1','1','2','1002','银行存款','收款','','应收账款','2','50','0','0','标准模板','v1','3','1122']],
+              total: '1', debit: '50', credit: '0', auto: false,
+            }
+          if (op === 'split') return ''
           if (window.trendReport && op === 'reports') return window.trendReport
           if (window.trendReport && op === 'months')
             return { periods: [202601], rows: [[202601, '6001', '营业收入', '', '平', '0', '35', '100', '-65', '贷', '65', '', '']] }
@@ -1716,6 +1722,23 @@ test('升级 结构主分母、合并、排除减项、比较与损益', async (
     /损益各项目含正负抵消/,
   )
 })
+test('全量与单张拆分无需设置时限', async () => {
+  await page.evaluate(() =>
+    stageView('分配明细', ['202601'], { 2026: { from: 202601, to: 202601 } }),
+  )
+  await page.getByRole('button', { name: '分配明细', exact: true }).click()
+  await page.getByRole('radio').check()
+  await page.getByRole('button', { name: '人工拆分' }).waitFor()
+  assert.equal(await page.getByText(/毫秒/).count(), 0)
+  assert.equal(await page.getByLabel(/拆分计算时限/).count(), 0)
+  await page.getByText('开始全量拆分', { exact: true }).click()
+  await page.getByText('重新拆分', { exact: true }).click()
+  assert.deepEqual(
+    await page.evaluate(() => calls.filter(x => x.op === 'split' && x.a.start).map(x => x.a)),
+    [{ start: true }, { start: true, key: 'v1' }],
+  )
+})
+
 test('复核 农村集体收益及收益分配结构只按基准绘制条形图', async () => {
   const category = '收益及收益分配结构'
   await finance(0, ['经营收入', '经营支出'], {

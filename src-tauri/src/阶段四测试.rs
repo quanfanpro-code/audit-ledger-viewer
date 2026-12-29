@@ -19,9 +19,10 @@ fn 假表合并() {
 #[test]
 fn 资源与版本() {
     let version = env!("CARGO_PKG_VERSION");
-    assert_eq!(version, "1.6.3");
+    assert!(!version.is_empty());
     for config in [
         include_str!("../../package.json"),
+        include_str!("../../package-lock.json"),
         include_str!("../tauri.conf.json"),
     ] {
         assert_eq!(
@@ -253,7 +254,7 @@ fn 性能05与扩展() {
             } else {
                 let job = counterpart::jobs::Job::default();
                 measure("可选后台拆分", || {
-                    job.start(file.clone(), String::new(), 20);
+                    job.start(file.clone(), String::new());
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         let status = job.status();

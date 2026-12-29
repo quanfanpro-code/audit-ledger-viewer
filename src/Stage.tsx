@@ -177,8 +177,7 @@ function StageView({
     [page, setPage] = useState<Page>()
   const [offset, skip] = useState(0),
     [selected, select] = useState(''),
-    [amt, amount] = useState(''),
-    [ms, budget] = useState(500)
+    [amt, amount] = useState('')
   const [busy, wait] = useState(false),
     [error, err] = useState(''),
     [message, msg] = useState(''),
@@ -441,18 +440,8 @@ function StageView({
             </>
           ) : (
             <>
-              <input
-                type="number"
-                aria-label="拆分计算时限（毫秒）"
-                min="200"
-                value={ms}
-                onChange={(e) => budget(+e.target.value)}
-              />
-              毫秒
-              <button
-                onClick={() => split({ start: true, key: current.at(-1), ms })}
-              >
-                单张重算
+              <button onClick={() => split({ start: true, key: current.at(-1) })}>
+                重新拆分
               </button>
               <button
                 onClick={() =>

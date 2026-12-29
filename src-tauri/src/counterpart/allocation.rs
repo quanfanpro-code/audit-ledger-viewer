@@ -31,6 +31,7 @@ pub(super) fn objects(r: &[Line], end: Instant) -> Option<Vec<Edge>> {
         remaining: &mut [i64],
         path: &mut Vec<usize>,
         found: &mut Vec<Vec<usize>>,
+        budget: &mut usize,
         end: Instant,
     ) {
         if needs.is_empty() {
@@ -41,22 +42,31 @@ pub(super) fn objects(r: &[Line], end: Instant) -> Option<Vec<Edge>> {
         }
         let n = needs[0].1;
         for i in 0..remaining.len() {
-            if found.len() > 1 || Instant::now() >= end {
+            if *budget == 0 || found.len() > 1 || Instant::now() >= end {
                 return;
             }
             if remaining[i].signum() != n.signum() || remaining[i].abs() < n.abs() {
                 continue;
             }
+            *budget -= 1;
             remaining[i] -= n;
             path.push(i);
-            solve(&needs[1..], remaining, path, found, end);
+            solve(&needs[1..], remaining, path, found, budget, end);
             path.pop();
             remaining[i] += n
         }
     }
     let mut answers = vec![];
-    solve(&needs, &mut remaining, &mut vec![], &mut answers, end);
-    if Instant::now() >= end || answers.is_empty() {
+    let mut budget = search::MITM_ITERATION_LIMIT;
+    solve(
+        &needs,
+        &mut remaining,
+        &mut vec![],
+        &mut answers,
+        &mut budget,
+        end,
+    );
+    if budget == 0 || Instant::now() >= end || answers.is_empty() {
         return None;
     }
     let mut out = vec![];

@@ -31,7 +31,8 @@ impl Job {
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
     }
-    pub fn start(&self, path: PathBuf, v: String, ms: u64) {
+    pub fn start(&self, path: PathBuf, v: String) {
+        let ms = SPLIT_MS;
         let this = self.clone();
         let id = this.token.fetch_add(1, SeqCst) + 1;
         *self.status.lock().unwrap() = "准备中".into();
@@ -78,7 +79,7 @@ impl Job {
                             return Ok(());
                         }
                         let r = crate::closing::voucher(&c, &row[0])?;
-                        let reversal = if r.iter().any(|x| x.memo.starts_with(['[', '【'])) {
+                        let reversal = if r.iter().any(|x| hint(&x.memo)) {
                             Some(reverse(&c, &r, ms)?)
                         } else {
                             None
@@ -125,97 +126,191 @@ impl Job {
         });
     }
 }
+fn hint(s: &str) -> bool {
+    s.trim_start()
+        .strip_prefix(['[', '【', '［'])
+        .is_some_and(|v| {
+            ["冲销", "冲回", "红冲"]
+                .iter()
+                .any(|w| v.trim_start().starts_with(w))
+        })
+}
+
+fn day(s: &str) -> Option<chrono::NaiveDate> {
+    let s = judge::normalized(s).replace(['.', '/', '年', '月'], "-");
+    chrono::NaiveDate::parse_from_str(s.trim_end_matches('日'), "%Y-%m-%d").ok()
+}
+fn number(word: &str, no: &str) -> Option<(String, String)> {
+    static NO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:([^\s-]+)-)?([0-9]+)(?:\.0+)?$").unwrap());
+    let no = judge::normalized(no);
+    let m = NO.captures(&no)?;
+    let mut word = judge::normalized(word).into_owned();
+    if let Some(prefix) = m.get(1) {
+        if !word.is_empty() && word != prefix.as_str() {
+            return None;
+        }
+        word = prefix.as_str().into()
+    }
+    (!word.is_empty()).then(|| (word, m[2].trim_start_matches('0').into()))
+}
+type Reference = (chrono::NaiveDate, (String, String));
+fn reference(s: &str) -> Option<(Reference, String)> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\[【]\s*(?:冲销|冲回|红冲)\s*([0-9]{4}(?:[./-][0-9]{1,2}[./-][0-9]{1,2}|年[0-9]{1,2}月[0-9]{1,2}日))\s*([^\s\-\]】]+)\s*-\s*([0-9]+(?:\.0+)?)号凭证[\]】](.+)$").unwrap()
+    });
+    let norm = judge::normalized(s);
+    let m = RE.captures(&norm)?;
+    let text = m[4].trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(((day(&m[1])?, number(&m[2], &m[3])?), text.to_owned()))
+}
+fn account_code(s: &str) -> String {
+    let code = judge::normalized(s);
+    if let Some((a, b)) = code.split_once('.') {
+        if !b.is_empty() && b.bytes().all(|c| c == b'0') && a.bytes().all(|c| c.is_ascii_digit()) {
+            return a.into();
+        }
+    }
+    code.into_owned()
+}
+
 pub fn reverse(c: &Connection, r: &[Line], ms: u64) -> Result<Vec<Edge>> {
-    if !r.iter().any(|x| {
-        x.memo.starts_with(['[', '【'])
-            && ["冲销", "红冲", "冲回"].iter().any(|w| x.memo.contains(w))
-    }) {
+    use chrono::Datelike;
+    if !r.iter().any(|x| hint(&x.memo)) || r.iter().any(|x| equity(&x.name)) {
         return Ok(split(r, ms));
     }
-    let started = Instant::now();
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[\[【](?:冲销|冲回|红冲)\s*(\d{4})[./-](\d{1,2})[./-](\d{1,2})\s*([^\s\-－\]】]+)\s*[-－]\s*(\d+)号凭证[\]】](.*)$").unwrap()
-    });
-    let mut old = BTreeMap::<String, Vec<(usize, String)>>::new();
-    let mut fresh = vec![];
-    let mut out = vec![];
-    let pending = |i: usize| Edge {
-        i,
-        j: i,
-        a: r[i].net(),
-        b: 0,
-        why: "原凭证引用待核",
-    };
-    for (i, x) in r.iter().enumerate() {
-        if let Some(m) = RE.captures(&x.memo) {
-            let date = format!("{}-{:0>2}-{:0>2}", &m[1], &m[2], &m[3]);
-            if !x.day.starts_with(&m[1]) || date >= x.day {
-                out.push(pending(i));
+    let start = Instant::now();
+    let left = || ms.saturating_sub(start.elapsed().as_millis() as u64);
+    let (refs, fresh): (Vec<_>, Vec<_>) = (0..r.len()).partition(|&i| hint(&r[i].memo));
+    // 同张凭证的所有引用均须可核实。未核实的冲销不得与新业务互相抵销。
+    let verify = || -> Result<Vec<Edge>> {
+        let current = day(&r[0].day).context("日期不完整")?;
+        ensure!(
+            r.iter().all(|x| day(&x.day) == Some(current) && x.valid())
+                && r.iter().map(|x| x.net() as i128).sum::<i128>() == 0,
+            "原行不完整"
+        );
+        let mut groups = BTreeMap::<Reference, Vec<(usize, String)>>::new();
+        for &i in &refs {
+            let (key, memo) = reference(&r[i].memo).context("引用不完整")?;
+            ensure!(
+                key.0.year() == current.year() && key.0 < current,
+                "日期不符"
+            );
+            groups.entry(key).or_default().push((i, memo));
+        }
+        let mut originals = BTreeMap::<Reference, BTreeSet<String>>::new();
+        let mut q = c.prepare_cached(
+            "SELECT DISTINCT v,day,word,no FROM entries WHERE k='J' AND substr(day,1,4)=?",
+        )?;
+        let mut rows = q.query([current.year().to_string()])?;
+        while let Some(row) = rows.next()? {
+            ensure!(left() > 0, "搜索超时");
+            let Some(date) = day(row.get_ref(1)?.as_str()?) else {
+                continue;
+            };
+            if !groups.keys().any(|k| k.0 == date) {
                 continue;
             }
-            let mut s=c.prepare_cached("SELECT DISTINCT v FROM entries WHERE k='J' AND day=? AND word=? AND ltrim(no,'0')=? LIMIT 2")?;
-            let keys = s
-                .query_map(params![date, &m[4], m[5].trim_start_matches('0')], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if keys.len() == 1 {
-                old.entry(keys[0].clone())
-                    .or_default()
-                    .push((i, m[6].trim().into()))
-            } else {
-                out.push(pending(i))
+            if let Some(no) = number(row.get_ref(2)?.as_str()?, row.get_ref(3)?.as_str()?) {
+                originals.entry((date, no)).or_default().insert(row.get(0)?);
             }
-        } else if x.memo.starts_with(['[', '【'])
-            && ["冲销", "红冲", "冲回"].iter().any(|w| x.memo.contains(w))
-        {
-            out.push(pending(i))
-        } else {
-            fresh.push(i)
         }
-    }
-    let left = || ms.saturating_sub(started.elapsed().as_millis() as u64);
-    for (key, refs) in old {
-        let source = crate::closing::voucher(c, &key)?;
-        let mut map = vec![];
-        for x in &source {
-            let found = refs
-                .iter()
-                .filter(|(i, m)| {
-                    let y = &r[*i];
-                    x.memo.trim() == m
-                        && x.name == y.name
-                        && !x.code.is_empty()
-                        && x.code == y.code
-                        && x.net() == -y.net()
+        let mut other=c.prepare_cached("SELECT id,memo,code,ifnull(dr,0)-ifnull(cr,0) FROM entries WHERE k='J' AND (instr(memo,'冲销') OR instr(memo,'冲回') OR instr(memo,'红冲'))")?;
+        let mut rows = other.query([])?;
+        while let Some(row) = rows.next()? {
+            ensure!(left() > 0, "搜索超时");
+            let id: i64 = row.get(0)?;
+            if r.iter().any(|x| x.id == id) {
+                continue;
+            }
+            if let Some((key, text)) = reference(row.get_ref(1)?.as_str()?) {
+                if let Some(items) = groups.get(&key) {
+                    let code = account_code(row.get_ref(2)?.as_str()?);
+                    let n: i64 = row.get(3)?;
+                    ensure!(
+                        !items.iter().any(|(i, s)| s == &text
+                            && r[*i].net() == n
+                            && account_code(&r[*i].code) == code),
+                        "重复冲销"
+                    );
+                }
+            }
+        }
+        let mut out = vec![];
+        for (key, items) in groups {
+            let keys = originals.get(&key).context("缺少原凭证")?;
+            ensure!(keys.len() == 1, "原凭证不唯一");
+            let source = crate::closing::voucher(c, keys.first().unwrap())?;
+            ensure!(
+                source
+                    .iter()
+                    .all(|x| x.valid() && day(&x.day) == Some(key.0))
+                    && source.iter().map(|x| x.net() as i128).sum::<i128>() == 0,
+                "原凭证异常"
+            );
+            let mut map = BTreeMap::new();
+            for (i, memo) in &items {
+                let y = &r[*i];
+                let code = account_code(&y.code);
+                let mut found = source.iter().enumerate().filter(|(_, x)| {
+                    !hint(&x.memo)
+                        && x.net().checked_neg() == Some(y.net())
                         && !conflict(x, y)
-                })
-                .collect::<Vec<_>>();
-            if found.len() == 1 {
-                map.push(found[0].0)
+                        && judge::normalized(&x.name) == judge::normalized(&y.name)
+                        && account_code(&x.code) == code
+                        && judge::normalized(&x.memo) == memo.as_str()
+                });
+                let (j, _) = found.next().context("无对应原行")?;
+                ensure!(
+                    found.next().is_none() && map.insert(j, *i).is_none(),
+                    "对应不唯一"
+                );
+            }
+            ensure!(
+                items.iter().map(|(i, _)| r[*i].net() as i128).sum::<i128>() == 0,
+                "冲销不平"
+            );
+            for e in split(&source, left()) {
+                if !map.contains_key(&e.i) && !map.contains_key(&e.j) {
+                    continue;
+                }
+                ensure!(
+                    !e.why.contains("待核") && map.contains_key(&e.i) && map.contains_key(&e.j),
+                    "原分配无法还原"
+                );
+                out.push(Edge {
+                    i: map[&e.i],
+                    j: map[&e.j],
+                    a: -e.a,
+                    b: -e.b,
+                    why: "原凭证冲销",
+                });
             }
         }
-        if map.len() != source.len()
-            || map.iter().collect::<BTreeSet<_>>().len() != refs.len()
-            || map.len() != refs.len()
-        {
-            out.extend(refs.iter().map(|v| pending(v.0)));
-            continue;
-        }
-        for e in split(&source, left()) {
-            out.push(Edge {
-                i: map[e.i],
-                j: map[e.j],
-                a: -e.a,
-                b: -e.b,
-                why: if e.why.contains("待核") {
-                    "原凭证分配待核"
+        Ok(out)
+    };
+    let mut out = match verify() {
+        Ok(edges) => edges,
+        Err(err) if err.is::<rusqlite::Error>() => return Err(err),
+        Err(_) => refs
+            .iter()
+            .map(|&i| Edge {
+                i,
+                j: i,
+                a: r[i].net(),
+                b: 0,
+                why: if left() == 0 {
+                    "搜索超时待核"
                 } else {
-                    "原凭证冲销"
+                    "原凭证引用待核"
                 },
             })
-        }
-    }
+            .collect(),
+    };
     for e in split(
         &fresh.iter().map(|&i| r[i].clone()).collect::<Vec<_>>(),
         left(),
@@ -248,9 +343,7 @@ pub fn store(c: &Connection, v: &str, r: &[Line], pairs: &[Edge], manual: bool) 
         check[e.j] += e.b as i128
     }
     ensure!(
-        r.iter()
-            .zip(check)
-            .all(|(x, n)| !x.valid() && !manual || x.net() as i128 == n),
+        r.iter().zip(check).all(|(x, n)| x.net() as i128 == n),
         "拆分未还原原行金额"
     );
     c.prepare_cached("DELETE FROM allocation WHERE v=?")?

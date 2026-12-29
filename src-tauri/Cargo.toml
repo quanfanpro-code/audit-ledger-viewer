@@ -1,6 +1,6 @@
 [package]
 name = "audit-ledger-viewer"
-version = "1.6.5"
+version = "1.6.6"
 edition = "2021"
 
 [build-dependencies]
@@ -24,4 +24,5 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 rust_xlsxwriter = { version = "0.107", features = ["streaming", "chrono"] }
 flate2 = "1"
 regex = "1"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 quick-xml = "0.42"

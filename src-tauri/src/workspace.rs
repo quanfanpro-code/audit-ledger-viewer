@@ -417,12 +417,7 @@ impl Session {
                     db::put(c, "自动拆分", if auto { "1" } else { "0" })?;
                 }
                 if a["start"] == true {
-                    let ms = a["ms"].as_u64().unwrap_or(200);
-                    ensure!(
-                        ms >= 200 && (ms == 200 || !key.is_empty()),
-                        "调高预算时请指定一张凭证"
-                    );
-                    self.analysis.start(self.path.clone(), key.into(), ms);
+                    self.analysis.start(self.path.clone(), key.into());
                 } else if a["stop"] == true {
                     self.analysis.stop()
                 }
@@ -557,7 +552,7 @@ impl Session {
                     db::put(c, "自动拆分", if on { "1" } else { "0" })?;
                 }
                 if db::setting(c, "自动拆分")? == "1" {
-                    self.analysis.start(self.path.clone(), String::new(), 200);
+                    self.analysis.start(self.path.clone(), String::new());
                 }
                 self.batch = Batch::default();
 
@@ -1323,6 +1318,8 @@ mod stage3 {
         let selection = Selection::new(c, Arc::new(t), &[], "整表").unwrap();
         let bytes = selection.render(c, false, |_| Ok(())).unwrap();
         assert!(bytes.starts_with(b"PK"));
+        s.act("split", json!({"start":true,"ms":1}), &job).unwrap();
+        s.analysis.stop();
     }
 }
 

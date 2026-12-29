@@ -76,9 +76,12 @@ fn 三套实账六模块() {
                 .to_string(),
         );
     fs::create_dir_all(&dir).unwrap();
-    let cd = PathBuf::from(std::env::var_os("LEDGER_SMOKE_DIR_A").expect("请设置 LEDGER_SMOKE_DIR_A"));
-    let tz = PathBuf::from(std::env::var_os("LEDGER_SMOKE_DIR_B").expect("请设置 LEDGER_SMOKE_DIR_B"));
-    let lz = PathBuf::from(std::env::var_os("LEDGER_SMOKE_DIR_C").expect("请设置 LEDGER_SMOKE_DIR_C"));
+    let cd =
+        PathBuf::from(std::env::var_os("LEDGER_SMOKE_DIR_A").expect("请设置 LEDGER_SMOKE_DIR_A"));
+    let tz =
+        PathBuf::from(std::env::var_os("LEDGER_SMOKE_DIR_B").expect("请设置 LEDGER_SMOKE_DIR_B"));
+    let lz =
+        PathBuf::from(std::env::var_os("LEDGER_SMOKE_DIR_C").expect("请设置 LEDGER_SMOKE_DIR_C"));
     let files_a: Vec<String> = std::env::var("LEDGER_SMOKE_FILES_A")
         .expect("请设置 LEDGER_SMOKE_FILES_A")
         .split(';')
@@ -149,6 +152,48 @@ fn 三套实账六模块() {
             );
             b.commit(&mut c, "补新").unwrap();
         }
+        let workers = db::resources::budget().workers;
+        let job = counterpart::jobs::Job::default();
+        let start = std::time::Instant::now();
+        job.start(path.clone(), String::new());
+        loop {
+            let status = job.status();
+            if status.starts_with("已完成") {
+                break;
+            }
+            assert!(
+                !status.contains("停止") && start.elapsed().as_secs() < 300,
+                "{status}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        let stats = sets(
+            &c,
+            "WITH z AS (SELECT DISTINCT v FROM entries JOIN closing USING(id) WHERE amt<>0)
+            SELECT count(DISTINCT v),count(*),count(*) FILTER(WHERE why LIKE '%搜索超时%'),
+            count(DISTINCT v) FILTER(WHERE v IN z) FROM allocation WHERE why LIKE '%待核%'",
+        )
+        .unwrap();
+        let missing = scalar(
+            &c,
+            "WITH sides AS (SELECT i id,a n FROM allocation UNION ALL SELECT j,b FROM allocation),
+            sums AS (SELECT id,sum(n) n FROM sides GROUP BY id)
+            SELECT count(*) FROM entries LEFT JOIN sums USING(id)
+            WHERE k='J' AND (n IS NULL OR n<>ifnull(dr,0)-ifnull(cr,0))",
+        );
+        println!("全量 {company} 并发上限={workers} 耗时={seconds:.3} 待核凭证/对/超时对/结转待核={stats:?} 未还原={missing}");
+        let expected_vouchers: i64 = years.iter().map(|y| y.2 as i64).sum();
+        let expected_lines: i64 = years.iter().map(|y| y.3 as i64).sum();
+        核对!(scalar(&c, "SELECT count(DISTINCT v) FROM allocation") == expected_vouchers);
+        核对!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM entries WHERE k='J' AND (ifnull(dr,0)<>0)<>(ifnull(cr,0)<>0)"
+            ) == expected_lines
+        );
+        核对!(missing == 0 && stats[0][3] == "0");
+        核对!(company != "样本B" || seconds <= 90.0);
         let mut snapshots = vec![];
         for (y, last, vc, jc, bc, cc, rc, expected) in years {
             let from = y * 100 + 1;
@@ -307,7 +352,7 @@ fn 三套实账六模块() {
             let tx = c.unchecked_transaction().unwrap();
             for v in &vouchers {
                 let rows = closing::voucher(&tx, &v[0]).unwrap();
-                let pairs = counterpart::jobs::reverse(&tx, &rows, 200).unwrap();
+                let pairs = counterpart::jobs::reverse(&tx, &rows, counterpart::SPLIT_MS).unwrap();
                 counterpart::jobs::store(&tx, &v[0], &rows, &pairs, false).unwrap();
                 split += pairs.len();
                 for edge in &pairs {
