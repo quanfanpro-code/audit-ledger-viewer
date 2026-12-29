@@ -146,8 +146,23 @@ pub fn raw(c: &Connection, id: i64) -> Result<(Sheet, Card)> {
     ))
 }
 pub fn history(c: &Connection) -> Result<Value> {
+    let templates = sets(c, "SELECT sig,mapping FROM templates")?;
+    let mut options = BTreeMap::new();
+    for row in &templates {
+        let mapping::Template(_, fields, _) = serde_json::from_str(&row[1])?;
+        let mut card = Card::default();
+        (card.labels, card.fields) = fields.into_iter().unzip();
+        // 只生成候选，不改动模板中主动留空的列。
+        mapping::paired_headers(&mut card);
+        let dims = card
+            .fields
+            .into_iter()
+            .filter(|s| s.starts_with("维度:"))
+            .collect::<BTreeSet<_>>();
+        options.insert(&row[0], dims);
+    }
     Ok(
-        json!({"batches":sets(c,"SELECT id,file,sheet,created,sig FROM sources ORDER BY id DESC")?,"templates":sets(c,"SELECT sig,mapping FROM templates")?,"history":sets(c,"SELECT id,summary FROM history ORDER BY id DESC LIMIT 20")?,"rules":sets(c,"SELECT substr(key,6),value FROM config WHERE key LIKE 'rule:%'")?}),
+        json!({"batches":sets(c,"SELECT id,file,sheet,created,sig FROM sources ORDER BY id DESC")?,"templates":templates,"dimensionOptions":options,"history":sets(c,"SELECT id,summary FROM history ORDER BY id DESC LIMIT 20")?,"rules":sets(c,"SELECT substr(key,6),value FROM config WHERE key LIKE 'rule:%'")?}),
     )
 }
 pub fn clear(c: &Connection) -> Result<()> {
@@ -155,12 +170,17 @@ pub fn clear(c: &Connection) -> Result<()> {
     Ok(())
 }
 // 行数按原表保留，合计只取末级科目，独立辅助表排除已由明细核平的合计行。
-fn preview_amounts(c: &Connection, table: &str) -> Result<String> {
-    let mut excluded = db::balance::aux_subtotals(
+fn preview_amounts(c: &Connection, table: &str, cards: &mut [Card]) -> Result<String> {
+    let (mut excluded, groups) = db::balance::aux_subtotals(
         c,
         table,
         "(rawp,firstp) IN (SELECT rawp,firstp FROM scope WHERE k='H')",
     )?;
+    if table == "stage" {
+        for g in groups.into_values() {
+            cards[(-g.src - 1) as usize].aux_groups.push(g.group);
+        }
+    }
     for period in sets(c, "SELECT DISTINCT p,rawp FROM scope WHERE k='B'")? {
         excluded.extend(audit::excluded_balances(
             c,
@@ -209,6 +229,7 @@ impl Batch {
         ensure!(self.cards.len() == self.sheets.len(), "工作表已改变");
         for card in &mut self.cards {
             card.error.clear();
+            card.aux_groups.clear();
             if !card.matched.is_empty() {
                 card.period.clear();
                 card.matched.clear();
@@ -266,6 +287,7 @@ impl Batch {
                     "请核对表头和列数"
                 );
                 known &= card.known
+                    && card.dimension_note.is_empty()
                     && card.warning.is_empty()
                     && card.format != "HTML"
                     && card.format != "XML"
@@ -335,7 +357,7 @@ impl Batch {
         }
         let duplicates = sets(
             &tx,
-            "SELECT k,rawp,code FROM stage WHERE k IN ('B','H') GROUP BY k,rawp,firstp,code,dims HAVING count(*)>1 LIMIT 1",
+            "SELECT k,rawp,code FROM stage WHERE k='B' GROUP BY rawp,firstp,code HAVING count(*)>1 LIMIT 1",
         )?;
         if let Some(row) = duplicates.first() {
             anyhow::bail!(
@@ -344,12 +366,14 @@ impl Batch {
                 row[2]
             );
         }
+        let stage_amounts = preview_amounts(&tx, "stage", &mut self.cards)?;
+        known &= self.cards.iter().all(|c| c.aux_groups.is_empty());
         let periods = sets(&tx, "SELECT DISTINCT p FROM scope ORDER BY p")?;
         ensure!(
             !periods.is_empty(),
             "未识别到有效账表，请选择工作表并指定表头"
         );
-        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{},s.firstp FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp AND s.firstp=h.firstp GROUP BY s.k,s.rawp,s.firstp",preview_amounts(&tx,"entries")?))?;
+        let overlap=sets(&tx,&format!("SELECT s.k,s.rawp,count(*),{},s.firstp FROM scope s JOIN entries h ON h.k=s.k AND h.rawp=s.rawp AND s.firstp=h.firstp GROUP BY s.k,s.rawp,s.firstp",preview_amounts(&tx,"entries",&mut [])?))?;
         let cumulative=sets(&tx,"SELECT DISTINCT s.k,s.firstp,s.rawp,e.rawp FROM stage s JOIN entries e ON s.k=e.k AND e.p BETWEEN s.firstp AND s.p-1 AND e.firstp=s.firstp AND e.p>e.firstp WHERE s.firstp<s.p AND s.p%100<=12 AND s.k IN ('B','H')")?;
         let changes = if overlap.is_empty() {
             vec![]
@@ -366,7 +390,7 @@ impl Batch {
             &tx,
             &format!(
                 "SELECT k,rawp,count(*),{},-src,firstp,cover,included FROM stage h GROUP BY k,rawp,firstp,src ORDER BY p,firstp",
-                preview_amounts(&tx,"stage")?
+                stage_amounts
             ),
         )?;
         // 预览与提交读取同一份原始文本，红冲尾数和年初表头不能在试算时丢失。

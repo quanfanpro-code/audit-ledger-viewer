@@ -26,6 +26,8 @@ type Issue = {
   ackAt: string
   ackStatus: string
   change?: string
+  bookOpening?: string
+  refOpening?: string
   bookAmount?: string
   refAmount?: string
   bookDr?: string
@@ -95,6 +97,8 @@ const guidance: Record<string, string> = {
   跨年衔接: '对比上年期末和本年期初，先查年末调整和年初重分类。',
   辅助跨年衔接: '逐户核对上年期末与本年期初，关注客商更名、换码或调账。',
   账表发生核对: '按同一科目分别核对借方和贷方，检查漏导月份或调整期。',
+  辅助余额同维度多行:
+    '同一张表内相同维度的辅助余额保留原行，按分户汇总。请核对各行金额及科目合计。',
   辅助余额核对: '将各辅助对象的余额相加，与同一科目的总账余额核对。',
   科目余额变动: '用期初加借方、减贷方，与原表期末逐项核对。',
   凭证借贷: '打开凭证检查借贷金额，核实是否漏了分录。',
@@ -297,17 +301,21 @@ type MemberPage = {
     string | null,
     string | null,
     string | null,
+    (string | null)?,
+    (string | null)?,
   ][]
   nextAfterId: number
   hasMore: boolean
 }
 const expired = '账套已更新，请刷新体检后重新展开'
 function Members({
+  grouped,
   issueId,
   revision,
   source,
   refresh,
 }: {
+  grouped: boolean
   issueId: number
   revision: number
   source: Props['source']
@@ -339,7 +347,7 @@ function Members({
       live = false
     }
   }, [issueId, revision, pages])
-  if (!data) return <div>{error || '正在读取分录…'}</div>
+  if (!data) return <div>{error || '正在读取原行…'}</div>
   return (
     <>
       <div className="bar">
@@ -347,30 +355,35 @@ function Members({
           disabled={pages.length === 1}
           onClick={() => move(pages.slice(0, -1))}
         >
-          上页分录
+          {grouped ? '上页原行' : '上页分录'}
         </button>
         第 {countText(pages.length)} 页
         <button
           disabled={!data.hasMore}
           onClick={() => move([...pages, data.nextAfterId])}
         >
-          下页分录
+          {grouped ? '下页原行' : '下页分录'}
         </button>
       </div>
       <div style={{ overflow: 'auto', maxHeight: '32vh' }}>
-        {data.members.map(([id, src, line, raw, voucher, memo, dr, cr]) => (
-          <div key={id}>
-            {voucher ? voucherText(voucher) : periodText(raw)} · 分录{' '}
-            {countText(id)}　{memo}　
-            {dr != null && '借 ' + auditAmount(dr) + '　'}
-            {cr != null && '贷 ' + auditAmount(cr) + '　'}
-            {src != null && line != null && (
-              <button onClick={() => source(String(src), String(line))}>
-                来源 {src} 第 {countText(line)} 行
-              </button>
-            )}
-          </div>
-        ))}
+        {data.members.map(
+          ([id, src, line, raw, voucher, memo, dr, cr, opening, closing]) => (
+            <div key={id}>
+              {voucher ? voucherText(voucher) : periodText(raw)} ·{' '}
+              {grouped
+                ? '期初 ' + auditAmount(opening)
+                : '分录 ' + countText(id)}
+              　{memo}　{dr != null && '借 ' + auditAmount(dr) + '　'}
+              {cr != null && '贷 ' + auditAmount(cr) + '　'}
+              {grouped && '期末 ' + auditAmount(closing) + '　'}
+              {src != null && line != null && (
+                <button onClick={() => source(String(src), String(line))}>
+                  来源 {src} 第 {countText(line)} 行
+                </button>
+              )}
+            </div>
+          ),
+        )}
       </div>
     </>
   )
@@ -433,12 +446,13 @@ export function Checks(p: Props) {
   const flow = item === '账表发生核对'
   const aux = item === '辅助跨年衔接'
   const cross = aux || item === '跨年衔接'
+  const grouped = item === '辅助余额同维度多行'
   const duplicate = item === '疑似重复'
   const undo = filter === '已核实'
   const pair =
     item === '科目余额变动'
       ? ['推算期末', '原表期末']
-      : item === '辅助余额核对'
+      : grouped || item === '辅助余额核对'
         ? ['科目余额', '辅助余额']
         : item === '辅助分配'
           ? ['主账借方', '辅助借方', '主账贷方', '辅助贷方']
@@ -1106,8 +1120,21 @@ export function Checks(p: Props) {
                     <h4>
                       {source?.label ?? (k === 'book' ? '原账' : '核对口径')}
                     </h4>
+                    {(grouped ||
+                      selected.bookOpening != null ||
+                      selected.refOpening != null) && (
+                      <div>
+                        期初{' '}
+                        {auditAmount(
+                          selected[k === 'book' ? 'bookOpening' : 'refOpening'],
+                        )}
+                      </div>
+                    )}
                     {value != null && !flow && (
-                      <b className="num">{auditAmount(value)} 元</b>
+                      <b className="num">
+                        {(grouped || item === '辅助余额核对') && '期末 '}
+                        {auditAmount(value)} 元
+                      </b>
                     )}
                     {(dr != null || cr != null) && (
                       <div className="num">
@@ -1145,12 +1172,15 @@ export function Checks(p: Props) {
           )}
           {typeof selected.issueId === 'number' &&
             (selected.memberCount ?? 0) > 0 &&
-            ['账表发生核对', '红冲归零', '疑似重复'].includes(item) && (
+            (grouped ||
+              ['账表发生核对', '红冲归零', '疑似重复'].includes(item)) && (
               <details>
                 <summary>
-                  涉及分录 {countText(selected.memberCount ?? 0)} 行
+                  {grouped ? '涉及原表' : '涉及分录'}{' '}
+                  {countText(selected.memberCount ?? 0)} 行
                 </summary>
                 <Members
+                  grouped={grouped}
                   issueId={selected.issueId}
                   revision={overview.revision}
                   source={p.source}

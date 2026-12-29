@@ -422,6 +422,8 @@ fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
     c.execute_batch(&sql)?;
     if p % 100 <= 12 {
         compare_aux(c, p)?;
+    } else {
+        compare_aux_scope(c, p, &key)?;
     }
 
     if p % 100 == 12 {
@@ -431,17 +433,29 @@ fn run_period(c: &Connection, p: i64, key: &str) -> Result<()> {
 }
 // 总账和辅助只在科目合计层补齐覆盖差额，不把总账调整分摊给单个客商。
 fn compare_aux(c: &Connection, p: i64) -> Result<()> {
-    let leaves = super::balance::aux_leaves(c, &format!("p={p}"))?;
+    compare_aux_scope(c, p, &p.to_string())
+}
+fn compare_aux_scope(c: &Connection, p: i64, raw: &str) -> Result<()> {
+    let filter = format!("p={p} AND rawp={raw}");
+    let (skip, groups) = super::balance::aux_subtotals(c, "entries", &filter)?;
+    if p % 100 > 12 && groups.is_empty() {
+        return Ok(());
+    }
+    let leaves = super::balance::exclude_ids(&skip);
     let mut stmt=c.prepare(&format!("WITH totals AS (
         SELECT code,firstp,count(*) n,CASE WHEN count(closing)=count(*) THEN sum(closing) END x,
         src,min(line) line,group_concat(DISTINCT src) srcs,min(cover) cover,min(included) included,
-        count(DISTINCT json_array(cover,included)) scopes FROM entries h
-        WHERE k='H' AND p=?1 {leaves} GROUP BY code,firstp)
+        count(DISTINCT json_array(cover,included)) scopes,
+        CASE WHEN count(opening)=count(*) THEN sum(opening) END op,
+        CASE WHEN count(coalesce(dr,cr))=count(*) THEN sum(ifnull(dr,0)) END debit,
+        CASE WHEN count(coalesce(dr,cr))=count(*) THEN sum(ifnull(cr,0)) END credit
+        FROM entries h WHERE k='H' AND {filter} {leaves} GROUP BY code,firstp)
         SELECT h.code,h.firstp,h.n,h.x,h.src,h.line,h.srcs,h.cover,h.included,h.scopes,
           b.closing,b.src,b.line,b.cover,b.included,
           b.code IS NOT NULL AND b.enabled NOT IN ('否','未启用','0') AND (b.enabled!='' OR EXISTS(
-          SELECT 1 FROM entries j WHERE j.p=?1 AND j.k='J' AND j.code=b.code AND j.dims!=''))
-        FROM totals h LEFT JOIN entries b ON b.k='B' AND b.p=?1 AND b.code=h.code AND b.firstp=h.firstp"))?;
+          SELECT 1 FROM entries j WHERE j.p=?1 AND j.k='J' AND j.code=b.code AND j.dims!='')),
+          h.op,h.debit,h.credit,b.opening,b.dr,b.cr
+        FROM totals h LEFT JOIN entries b ON b.k='B' AND b.p=?1 AND b.rawp={raw} AND b.code=h.code AND b.firstp=h.firstp"))?;
     let mut rows = stmt.query([p])?;
     let mut changes = BTreeMap::<String, BTreeMap<String, Option<i128>>>::new();
     if p % 100 == 12 {
@@ -514,15 +528,94 @@ fn compare_aux(c: &Connection, p: i64) -> Result<()> {
             (Some(_), Some(_)) => ("待核实", "范围待核".into()),
             _ => ("未执行", "未提供期末".into()),
         };
-        record(
-            c,
-            p,
-            "辅助余额核对",
-            status,
-            &result,
-            &code,
-            json!({"from":r.get::<_,i64>(1)?,"rows":r.get::<_,i64>(2)?+i64::from(b.is_some()),"bookAmount":b,"refAmount":h,"refSrc":r.get::<_,Option<i64>>(4)?,"refLine":r.get::<_,Option<i64>>(5)?,"refIds":r.get::<_,Option<String>>(6)?,"bookSrc":r.get::<_,Option<i64>>(11)?,"bookLine":r.get::<_,Option<i64>>(12)?,"scope":i64::from(scope),"cover":bc,"included":bt,"auxCover":hc,"auxIncluded":ht}),
-        )?;
+        let first: i64 = r.get(1)?;
+        let mut ev = json!({"from":first,"rows":r.get::<_,i64>(2)?+i64::from(b.is_some()),"bookAmount":b,"refAmount":h,"refSrc":r.get::<_,Option<i64>>(4)?,"refLine":r.get::<_,Option<i64>>(5)?,"refIds":r.get::<_,Option<String>>(6)?,"bookSrc":r.get::<_,Option<i64>>(11)?,"bookLine":r.get::<_,Option<i64>>(12)?,"scope":i64::from(scope),"cover":bc,"included":bt,"auxCover":hc,"auxIncluded":ht});
+        let mut related = groups
+            .values()
+            .filter(|g| g.group.code == code && g.group.firstp == first)
+            .peekable();
+        if related.peek().is_none() {
+            if p % 100 <= 12 {
+                record(c, p, "辅助余额核对", status, &result, &code, ev)?;
+            }
+            continue;
+        }
+        let (d, t): (Option<i64>, Option<i64>) = (r.get(20)?, r.get(21)?);
+        let book = [r.get(19)?, d.or(t.map(|_| 0)), t.or(d.map(|_| 0)), b];
+        let aux = [r.get(16)?, r.get(17)?, r.get(18)?, h];
+        let mut diff = Vec::new();
+        let mut complete = true;
+        for (i, name) in ["期初", "借方", "贷方", "期末"].iter().enumerate() {
+            let comparable = i == 0 || !uncertain && (i == 3 || ht == bt);
+            match (book[i], aux[i]) {
+                (Some(x), Some(y)) if comparable => {
+                    if x != y {
+                        diff.push(*name)
+                    }
+                }
+                _ => complete = false,
+            }
+        }
+        ev["bookOpening"] = json!(book[0]);
+        ev["refOpening"] = json!(aux[0]);
+        if !uncertain && ht == bt {
+            ev["bookDr"] = json!(book[1]);
+            ev["bookCr"] = json!(book[2]);
+            ev["refDr"] = json!(aux[1]);
+            ev["refCr"] = json!(aux[2]);
+        }
+        let (state, reason) = if !diff.is_empty() {
+            let reason = format!("{}不一致", diff.join("、"));
+            if scope {
+                ("有差异", reason)
+            } else {
+                ("待核实", format!("范围待核，{reason}"))
+            }
+        } else if !complete {
+            ("待核实", "资料不完整或覆盖范围待核".to_owned())
+        } else {
+            ("已相符", "主辅期初、借方、贷方、期末相符".to_owned())
+        };
+        ev["auxRaw"] = json!(related.peek().unwrap().group.rawp);
+        record(c, p, "辅助余额核对", state, &reason, &code, ev.clone())?;
+        for g in related {
+            let mut evidence = ev.clone();
+            evidence["object"] = json!(g.group.dims);
+            evidence["rows"] = json!(g.members.len());
+            evidence["memberCount"] = json!(g.members.len());
+            evidence["members"] = json!(g.members);
+            evidence["refSrc"] = json!(g.src);
+            evidence["refLine"] = json!(g.group.lines[0]);
+            let identical = g.members.windows(2).all(|x| x[0] == x[1]);
+            let partial = g.amounts.contains(&None);
+            let status = if state != "已相符" {
+                state
+            } else if identical || partial {
+                "待核实"
+            } else {
+                "说明"
+            };
+            let note = if identical {
+                "，成员金额完全相同，请核实是否重复复制"
+            } else if partial {
+                "，成员资料不完整"
+            } else {
+                ""
+            };
+            record(
+                c,
+                p,
+                "辅助余额同维度多行",
+                status,
+                &format!(
+                    "{}，由原表 {} 行汇总，{reason}{note}",
+                    g.group.dims,
+                    g.members.len()
+                ),
+                &code,
+                evidence,
+            )?;
+        }
     }
     Ok(())
 }
@@ -630,16 +723,20 @@ fn record(
     code: &str,
     ev: Value,
 ) -> Result<()> {
-    let key = json!([
-        item,
-        ev["from"],
-        p,
-        ev["cover"],
-        ev["included"],
-        code,
-        ev["kind"],
-        ev["object"]
-    ]);
+    let key = if item == "辅助余额同维度多行" {
+        json!([item, ev["auxRaw"], ev["from"], code, ev["object"]])
+    } else {
+        json!([
+            item,
+            ev["from"],
+            p,
+            ev["cover"],
+            ev["included"],
+            code,
+            ev["kind"],
+            ev["object"]
+        ])
+    };
     let delta = |side: &str| -> Result<Option<i64>> {
         let a = ev[format!("ref{side}")].as_i64();
         let b = ev[format!("book{side}")].as_i64();
@@ -648,8 +745,8 @@ fn record(
             .transpose()?)
     };
     c.prepare_cached("INSERT INTO issues(p,rawp,raw_period,item,status,result,code,v,src,line,evidence,group_key,row_count,dr_delta,cr_delta)
-        VALUES(?1,CAST(?1 AS TEXT),CAST(coalesce(?13,?1) AS TEXT),?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,?12)")?.execute(
-        params![p,item,status,result,code,ev["refSrc"].as_i64().or(ev["bookSrc"].as_i64()),ev["refLine"].as_i64().or(ev["bookLine"].as_i64()),ev.to_string(),key.to_string(),ev["rows"].as_i64().unwrap_or(1),delta("Dr")?,delta("Cr")?,ev["rawSource"].as_i64()])?;
+        VALUES(?1,CAST(coalesce(?14,?1) AS TEXT),CAST(coalesce(?14,?13,?1) AS TEXT),?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,?12)")?.execute(
+        params![p,item,status,result,code,ev["refSrc"].as_i64().or(ev["bookSrc"].as_i64()),ev["refLine"].as_i64().or(ev["bookLine"].as_i64()),ev.to_string(),key.to_string(),ev["rows"].as_i64().unwrap_or(1),delta("Dr")?,delta("Cr")?,ev["rawSource"].as_i64(),ev["auxRaw"].as_str()])?;
     Ok(())
 }
 
@@ -678,18 +775,21 @@ pub fn members(c: &Connection, a: &Value) -> Result<Value> {
     let limit = a["limit"].as_i64().unwrap_or(100);
     ensure!((1..=500).contains(&limit) && after >= 0, "分页范围无效");
     let (item,code,p,first,cover,included,seed):(String,String,i64,Option<i64>,Option<i64>,Option<String>,Option<i64>)=c.query_row(
-        "SELECT item,code,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included'),json_extract(evidence,'$.object') FROM issues WHERE rowid=? AND item IN ('账表发生核对','红冲归零','疑似重复')",[id],
+        "SELECT item,code,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included'),CASE WHEN item='辅助余额同维度多行' THEN rowid ELSE json_extract(evidence,'$.object') END FROM issues WHERE rowid=? AND item IN ('账表发生核对','红冲归零','疑似重复','辅助余额同维度多行')",[id],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
     let duplicate = item == "疑似重复";
-    ensure!(duplicate || cover.is_some(), "该事项没有分录成员");
-    let predicate = if duplicate {
+    let group = item == "辅助余额同维度多行";
+    ensure!(group || duplicate || cover.is_some(), "该事项没有分录成员");
+    let predicate = if group {
+        "e.k='H' AND e.code=?1 AND e.firstp=?2 AND EXISTS(SELECT 1 FROM issues i WHERE i.rowid=?6 AND e.src=i.src AND e.rawp=i.rawp AND e.dims=json_extract(i.evidence,'$.object'))"
+    } else if duplicate {
         "e.k='J' AND e.v=b.v AND e.p=b.p AND e.rawp=b.rawp AND e.day IS b.day AND e.code IS b.code
         AND e.memo IS b.memo AND e.dr IS b.dr AND e.cr IS b.cr AND e.dims IS b.dims AND e.ref IS b.ref AND b.id=?6"
     } else {
         MEMBER_SCOPE
     };
     let join = if duplicate { ",entries b" } else { "" };
-    let mut stmt=c.prepare(&format!("SELECT e.id,e.src,e.line,e.rawp,e.v,e.memo,e.dr,e.cr FROM entries e{join} WHERE {predicate} AND e.id>?7 ORDER BY e.id LIMIT ?8"))?;
+    let mut stmt=c.prepare(&format!("SELECT e.id,e.src,e.line,e.rawp,e.v,e.memo,e.dr,e.cr,e.opening,e.closing FROM entries e{join} WHERE {predicate} AND e.id>?7 ORDER BY e.id LIMIT ?8"))?;
     let until = if p % 100 == 12 { p + 87 } else { p };
     let mut rows = stmt.query(params![
         code,
@@ -697,7 +797,7 @@ pub fn members(c: &Connection, a: &Value) -> Result<Value> {
         until,
         p,
         cover,
-        if duplicate {
+        if duplicate || group {
             seed.map(|n| n.to_string())
         } else {
             included
@@ -707,7 +807,7 @@ pub fn members(c: &Connection, a: &Value) -> Result<Value> {
     ])?;
     let mut list = vec![];
     while let Some(r) = rows.next()? {
-        list.push(json!([
+        let mut member = json!([
             r.get::<_, i64>(0)?,
             r.get::<_, Option<i64>>(1)?,
             r.get::<_, Option<i64>>(2)?,
@@ -716,7 +816,16 @@ pub fn members(c: &Connection, a: &Value) -> Result<Value> {
             r.get::<_, Option<String>>(5)?,
             r.get::<_, Option<i64>>(6)?.map(super::query::money),
             r.get::<_, Option<i64>>(7)?.map(super::query::money)
-        ]));
+        ]);
+        if group {
+            for i in [8, 9] {
+                member
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(r.get::<_, Option<i64>>(i)?.map(super::query::money)));
+            }
+        }
+        list.push(member);
     }
     let more = list.len() > limit as usize;
     list.truncate(limit as usize);
@@ -1849,7 +1958,8 @@ impl Reviews {
             "WITH parts AS (
               SELECT i.group_key, json_array(i.item,i.status,coalesce(i.raw_period,i.rawp),i.code,i.v,
                 {result},i.row_count,i.dr_delta,i.cr_delta,
-                CASE WHEN i.item='调整期覆盖' AND NOT {old_adjustment} THEN {adjustment} ELSE json_extract({evidence},'$.from','$.cover','$.included','$.adj','$.kind',
+                CASE WHEN i.item='辅助余额同维度多行' THEN json_extract(i.evidence,'$.members','$.bookOpening','$.refOpening','$.bookAmount','$.refAmount','$.bookDr','$.bookCr','$.refDr','$.refCr','$.cover','$.included','$.auxCover','$.auxIncluded')
+                  WHEN i.item='调整期覆盖' AND NOT {old_adjustment} THEN {adjustment} ELSE json_extract({evidence},'$.from','$.cover','$.included','$.adj','$.kind',
                   '$.bookAmount','$.refAmount','$.bookDr','$.bookCr','$.refDr','$.refCr',
                   '$.delta','$.prior','$.current','$.memberCount','$.verifiedOpening') END,
                 CASE WHEN i.item NOT IN ('疑似重复','辅助分配') THEN {object} END,

@@ -32,6 +32,8 @@ export interface Card {
   year: string
   hidden: number
   matched: string
+  dimension_note?: string
+  aux_groups?: { code: string; dims: string; lines: number[] }[]
   error: string
   file: string
   sheet: string
@@ -462,6 +464,8 @@ export function ImportPanel({
               ...c,
               error: '',
               warning: '',
+              aux_groups: [],
+              dimension_note: p.fields ? '' : c.dimension_note,
               ...p,
               matched: manual ? '' : c.matched,
               known: false,
@@ -593,7 +597,15 @@ export function ImportPanel({
                         !x.kind ? 'skipped' : problem ? 'warn' : 'badge'
                       }
                     >
-                      {!x.kind ? '已跳过' : problem ? '需核对' : '已就绪'}
+                      {!x.kind
+                        ? '已跳过'
+                        : problem
+                          ? '需核对'
+                          : x.aux_groups?.length
+                            ? '多行汇总'
+                            : x.known && x.dimension_note
+                              ? '模板已补齐'
+                              : '已就绪'}
                     </b>
                   </button>
                 )
@@ -715,6 +727,14 @@ export function ImportPanel({
               <small>{c.known ? '已复用模板' : '请核对原列名和样例'}</small>
             )}
           </div>
+          {c.kind && c.dimension_note && <p>{c.dimension_note}</p>}
+          {c.kind &&
+            c.aux_groups?.map((g, i) => (
+              <p key={i}>
+                科目 {g.code}（{g.dims}）第 {g.lines.join('、')}{' '}
+                行维度相同，保留原行并汇总取数。
+              </p>
+            ))}
           {c.kind && (
             <div className={'period-box' + (needsPeriod ? ' missing' : '')}>
               <label>
@@ -864,7 +884,7 @@ export function ImportPanel({
             </small>
           </div>
           <datalist id="fields">
-            {fields.map((s) => (
+            {[...new Set([...fields, ...c.fields.filter(Boolean)])].map((s) => (
               <option key={s}>{s}</option>
             ))}
           </datalist>
@@ -995,6 +1015,7 @@ export function ImportPanel({
 export type History = {
   batches: string[][]
   templates: string[][]
+  dimensionOptions?: Record<string, string[]>
   history: string[][]
   rules: string[][]
 }
@@ -1015,6 +1036,12 @@ export function Templates({
     [sig, choose] = useState(''),
     [map, change] = useState<Record<string, string>>({}),
     [kind, type] = useState('')
+  const options = new Set([
+    '',
+    ...fields,
+    ...Object.values(map),
+    ...(data.dimensionOptions?.[sig] ?? []),
+  ])
   return (
     <div className="dialog templates">
       <div className="tools">
@@ -1064,13 +1091,11 @@ export function Templates({
                     value={v}
                     onChange={(e) => change({ ...map, [k]: e.target.value })}
                   >
-                    {[...new Set(['', ...fields, ...Object.values(map)])].map(
-                      (x) => (
-                        <option value={x} key={x}>
-                          {x || '未映射'}
-                        </option>
-                      ),
-                    )}
+                    {[...options].map((x) => (
+                      <option value={x} key={x}>
+                        {x || '未映射'}
+                      </option>
+                    ))}
                   </select>
                 </label>
               ))}

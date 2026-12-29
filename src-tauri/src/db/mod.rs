@@ -272,7 +272,7 @@ fn replay_dims(c: &Connection, v7: bool) -> Checked<()> {
         let Ok((s, mut card)) = importer::raw(c, src) else {
             continue;
         };
-        importer::mapping::paired_headers(&mut card);
+        importer::mapping::legacy_headers(&mut card);
         if importer::parse::stage(
             c,
             &s,

@@ -499,6 +499,10 @@ impl Session {
                         false,
                     )?;
                     current.period = card.period;
+                    current.matched = card.matched;
+                    if !card.year.is_empty() {
+                        current.year = card.year;
+                    }
                     current.cover = card.cover;
                     current.cumulative = card.cumulative;
                     self.batch.cards[i] = current;
@@ -563,9 +567,12 @@ impl Session {
             "template" => {
                 let tx = c.transaction()?;
                 if let Some(v) = a["mapping"].as_str() {
-                    let _: (String, std::collections::BTreeMap<String, String>) =
-                        serde_json::from_str(v)?;
-                    tx.execute("INSERT OR REPLACE INTO templates VALUES(?,?)", [key, v])?;
+                    let mut template: mapping::Template = serde_json::from_str(v)?;
+                    template.2 = 1;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO templates VALUES(?,?)",
+                        [key, &serde_json::to_string(&template)?],
+                    )?;
                 } else {
                     tx.execute("DELETE FROM templates WHERE sig=?", [key])?;
                 }
@@ -574,8 +581,11 @@ impl Session {
             }
             "source" => {
                 let (s, card) = importer::raw(c, id)?;
+                let members=card.aux_groups.iter().find(|g|g.lines.contains(&(index as i64))).map(|g|
+                    g.lines.iter().map(|&line|json!({"line":line,"row":s.rows.get((line as usize).saturating_sub(1))})).collect::<Vec<_>>()
+                );
                 Ok(
-                    json!({"labels":card.labels,"row":s.rows.get(index.saturating_sub(1)),"file":s.file,"sheet":s.sheet,"line":index}),
+                    json!({"labels":card.labels,"row":s.rows.get(index.saturating_sub(1)),"file":s.file,"sheet":s.sheet,"line":index,"members":members}),
                 )
             }
             "voucherNav" | "voucherAt" => {
@@ -1332,4 +1342,44 @@ fn g02_保存配置仅在清缓存后生成摘要() {
     let info = s.act("config", json!({"单位":"乙"}), &desk).unwrap();
     assert_eq!(info["revision"], 1);
     assert_eq!(info["org"], "乙");
+}
+
+#[test]
+fn 多行_重导原表保留累计配期与年初依据() {
+    let path = std::env::temp_dir().join(format!("累计配期-{}.auditbook", std::process::id()));
+    let mut c = db::open(&path).unwrap();
+    let input = |name: &str, body: &str| read::Sheet {
+        file: name.into(),
+        sheet: "表一".into(),
+        rows: body
+            .lines()
+            .map(|l| l.split(',').map(String::from).collect())
+            .collect(),
+        ..Default::default()
+    };
+    let mut b=Batch::new(&c,vec![
+        input("余额","科目编码,期初余额,累计借方,累计贷方,期末余额\n1002,15,30,0,45\n6001,0,0,30,-30"),
+        input("序时账","日期,凭证号,科目编码,借方,贷方\n20260101,1,1002,10,\n20260101,1,6001,,10\n20260201,2,1002,20,\n20260201,2,6001,,20")
+    ]).unwrap();
+    b.cards[0].year = "2026".into();
+    b.preview(&mut c).unwrap();
+    let proof = b.cards[0].matched.clone();
+    assert!(proof.contains("年度累计"));
+    b.commit(&mut c, "更新").unwrap();
+    let evidence = |c: &Connection| {
+        db::audit::sets(c,"SELECT firstp,opening,closing,json_extract(card,'$.matched') FROM entries JOIN sources ON entries.src=sources.id WHERE k='B' AND code='1002'").unwrap()
+    };
+    let before = evidence(&c);
+    let mut s = Session {
+        db: Some(c),
+        ..Default::default()
+    };
+    let job = Desk::default();
+    let cards = s.act("reload", json!({"ids":[1]}), &job).unwrap();
+    assert_eq!(cards[0]["matched"], proof);
+    let trial = s.act("preview", json!({"cards":cards}), &job).unwrap();
+    assert_eq!(trial["changes"][0][2], "0");
+    s.batch.commit(s.db.as_mut().unwrap(), "更新").unwrap();
+    assert_eq!(evidence(s.db.as_ref().unwrap()), before);
+    assert_eq!(&before[0][..3], ["202601", "150000", "450000"]);
 }

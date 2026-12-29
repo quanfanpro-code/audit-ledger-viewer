@@ -1312,21 +1312,168 @@ impl AuxIndex {
     }
 }
 
+pub(crate) struct AuxSum {
+    pub src: i64,
+    pub group: crate::importer::mapping::AuxGroup,
+    pub amounts: [Option<i64>; 4],
+    pub members: Vec<[Option<i64>; 4]>,
+    ids: Vec<i64>,
+    qty: Option<f64>,
+    unit: String,
+    price: String,
+}
+
+// 试算从原行登记，查询时重新核对来源、完整分组键和行号，不信任传回的预览卡片。
+fn aux_groups(c: &Connection, table: &str, scope: &str) -> Result<BTreeMap<i64, AuxSum>> {
+    use crate::importer::mapping::AuxGroup;
+    let mut stmt=c.prepare(&format!(
+        "SELECT rawp,firstp,code,dims,min(src),cover,included,
+          min(src)=max(src) AND count(src)=count(*) AND count(DISTINCT line)=count(*)
+          AND count(DISTINCT json_array(p,cover,included))=1,
+          json_group_array(json_array(rowid,line,opening,dr,cr,closing,qty,unit,price) ORDER BY line)
+         FROM {table} WHERE k='H' AND ({scope}) GROUP BY rawp,firstp,code,dims HAVING count(*)>1"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut sums = BTreeMap::new();
+    let mut cards = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let rawp: String = r.get(0)?;
+        let code: String = r.get(2)?;
+        let dims: String = r.get(3)?;
+        let valid = dims::parts(&dims).all(|s| {
+            !dims::unparsed(&dims, s)
+                && s.split_once(':')
+                    .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        });
+        anyhow::ensure!(
+            valid && r.get::<_, bool>(7)?,
+            "{rawp} 期间科目 {code} 的辅助余额重复，请核对来源、覆盖范围及辅助列"
+        );
+        let src: i64 = r.get(4)?;
+        type Member = (
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            String,
+            String,
+        );
+        let data: Vec<Member> = serde_json::from_str(&r.get::<_, String>(8)?)?;
+        let group = AuxGroup {
+            rawp,
+            firstp: r.get(1)?,
+            code,
+            dims,
+            cover: r.get(5)?,
+            included: r.get(6)?,
+            lines: data.iter().map(|x| x.1).collect(),
+        };
+        if table == "entries" {
+            let approved = match cards.entry(src) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let text:String=c.query_row("SELECT coalesce(json_extract(card,'$.aux_groups'),'[]') FROM sources WHERE id=?",[src],|r|r.get(0)).context("重复辅助余额缺少原表登记")?;
+                    e.insert(serde_json::from_str::<BTreeSet<AuxGroup>>(&text)?)
+                }
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            };
+            // 更新凭证会把整组旧余额标为失效（-1），原表卡仍保留导入时的覆盖范围。
+            let registered = approved.contains(&group)
+                || group.cover == -1
+                    && approved.iter().any(|old| {
+                        old.rawp == group.rawp
+                            && old.firstp == group.firstp
+                            && old.code == group.code
+                            && old.dims == group.dims
+                            && old.included == group.included
+                            && old.lines == group.lines
+                    });
+            anyhow::ensure!(
+                registered,
+                "{} 期科目 {} 存在未登记的重复辅助余额，请核实原表后重新导入",
+                group.rawp,
+                group.code
+            );
+        }
+        let mut totals = [Some(0i128); 4];
+        let mut members = Vec::new();
+        let mut qty = Some(0.);
+        let mut unit = data[0].7.clone();
+        let mut price = data[0].8.clone();
+        for (_, _, o, d, t, b, q, u, v) in &data {
+            let amounts = [*o, d.or(t.map(|_| 0)), t.or(d.map(|_| 0)), *b];
+            members.push([*o, *d, *t, *b]);
+            for (sum, value) in totals.iter_mut().zip(amounts) {
+                *sum = sum.zip(value).map(|(a, b)| a + i128::from(b));
+            }
+            if *u != unit {
+                unit = "混合".into();
+            }
+            if *v != price {
+                price.clear();
+            }
+            qty = qty
+                .zip(q.as_deref().and_then(|s| s.parse::<f64>().ok()))
+                .map(|(a, b)| a + b)
+                .filter(|n| n.is_finite());
+        }
+        if unit.is_empty() || unit == "混合" {
+            qty = None;
+        }
+        let mut amounts = [None; 4];
+        for (value, sum) in amounts.iter_mut().zip(totals) {
+            *value = sum
+                .map(i64::try_from)
+                .transpose()
+                .context("辅助余额汇总金额超限")?;
+        }
+        let ids = data.iter().map(|x| x.0).collect();
+        sums.insert(
+            data[0].0,
+            AuxSum {
+                src,
+                group,
+                ids,
+                amounts,
+                members,
+                qty,
+                unit,
+                price,
+            },
+        );
+    }
+    Ok(sums)
+}
+
 // 先在各原表内核平小计，再选月表或累计表，避免不同来源和覆盖范围相互抵消。
 pub(super) fn aux_leaves(c: &Connection, scope: &str) -> Result<String> {
-    let skip = aux_subtotals(c, "entries", scope)?;
-    Ok(if skip.is_empty() {
+    let (skip, _) = aux_subtotals(c, "entries", scope)?;
+    Ok(exclude_ids(&skip))
+}
+pub(super) fn exclude_ids(skip: &[i64]) -> String {
+    if skip.is_empty() {
         String::new()
     } else {
         format!(
             " AND h.id NOT IN (SELECT value FROM json_each('{}'))",
             json!(skip)
         )
-    })
+    }
 }
 
 // 临时导入表尚未分配正式 id，两种表均按各自的 rowid 排除小计。
-pub(crate) fn aux_subtotals(c: &Connection, table: &str, scope: &str) -> Result<Vec<i64>> {
+pub(crate) fn aux_subtotals(
+    c: &Connection,
+    table: &str,
+    scope: &str,
+) -> Result<(Vec<i64>, BTreeMap<i64, AuxSum>)> {
+    let combined = aux_groups(c, table, scope)?;
+    let remaining = combined
+        .values()
+        .flat_map(|g| g.ids.iter().skip(1).copied())
+        .collect::<BTreeSet<_>>();
     let mut stmt = c.prepare(&format!(
         "SELECT src,code,p,rawp,firstp,cover,included,rowid,dims,opening,dr,cr,closing
          FROM {table} WHERE k='H' AND cover>=0 AND src IS NOT NULL AND dims IS NOT NULL
@@ -1344,6 +1491,10 @@ pub(crate) fn aux_subtotals(c: &Connection, table: &str, scope: &str) -> Result<
             r.get::<_, i64>(5)?,
             serde_json::from_str::<BTreeSet<String>>(&r.get::<_, String>(6)?)?,
         );
+        let id: i64 = r.get(7)?;
+        if remaining.contains(&id) {
+            continue;
+        }
         let ds: String = r.get(8)?;
         let parts = dimensions(&ds).map(str::to_owned).collect::<Vec<_>>();
         let mut amounts: [Option<i64>; 4] = [r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?];
@@ -1352,10 +1503,12 @@ pub(crate) fn aux_subtotals(c: &Connection, table: &str, scope: &str) -> Result<
             amounts[1].get_or_insert(0);
             amounts[2].get_or_insert(0);
         }
-        groups
-            .entry(key)
-            .or_default()
-            .push((r.get::<_, i64>(7)?, ds.is_empty(), parts, amounts));
+        groups.entry(key).or_default().push((
+            id,
+            ds.is_empty(),
+            parts,
+            combined.get(&id).map_or(amounts, |g| g.amounts),
+        ));
     }
     let mut skip = Vec::new();
     for group in groups.values_mut().filter(|g| g.len() > 1) {
@@ -1401,7 +1554,11 @@ pub(crate) fn aux_subtotals(c: &Connection, table: &str, scope: &str) -> Result<
                 && amounts.iter().any(Option::is_some)
                 && sums == amounts.map(|v| i128::from(v.unwrap_or_default()))
             {
-                skip.push(*id);
+                if let Some(group) = combined.get(id) {
+                    skip.extend_from_slice(&group.ids);
+                } else {
+                    skip.push(*id);
+                }
             } else if !*blank {
                 leaves.push(i);
                 for k in parts {
@@ -1410,7 +1567,7 @@ pub(crate) fn aux_subtotals(c: &Connection, table: &str, scope: &str) -> Result<
             }
         }
     }
-    Ok(skip)
+    Ok((skip, combined))
 }
 
 // 未来累计表只提供本年已覆盖的起点和目录，不扩大分录区间。
@@ -1502,11 +1659,17 @@ fn build_inner(
         }
     }
     let mut index = AuxIndex::default();
-    let skip = if aux {
-        aux_leaves(c, &basis)?
+    let (mut skipped, groups) = if aux {
+        aux_subtotals(c, "entries", &basis)?
     } else {
-        String::new()
+        Default::default()
     };
+    let mut sources = BTreeMap::new();
+    for g in groups.values() {
+        skipped.extend_from_slice(&g.ids[1..]);
+        sources.insert((g.src, g.group.lines[0]), &g.group.lines);
+    }
+    let skip = exclude_ids(&skipped);
     let mut table_keys = BTreeSet::new();
     // 同一截止月只保留一种口径。跨年时，后续年度也应优先选取已完整覆盖的累计数。
     let priority = if cross_year {
@@ -1514,7 +1677,7 @@ fn build_inner(
     } else {
         String::new()
     };
-    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,id"))?;
+    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included,id FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,id"))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let key: (String, String) = (r.get(0)?, r.get(1)?);
@@ -1556,9 +1719,11 @@ fn build_inner(
             );
             continue;
         }
-        x.open = r.get(4)?;
-        x.close = r.get(5)?;
-        let (d, t) = (r.get::<_, Option<i64>>(6)?, r.get::<_, Option<i64>>(7)?);
+        let group = groups.get(&r.get::<_, i64>(17)?);
+        let [open, d, t, close] =
+            group.map_or([r.get(4)?, r.get(6)?, r.get(7)?, r.get(5)?], |g| g.amounts);
+        x.open = open;
+        x.close = close;
         x.has_flow = d.is_some() || t.is_some();
         x.d = d.unwrap_or(0);
         x.t = t.unwrap_or(0);
@@ -1568,6 +1733,13 @@ fn build_inner(
         x.src = r.get(10)?;
         x.line = r.get(11)?;
         x.b = true;
+        if let Some(g) = group {
+            x.missing_qty = g.qty.is_none();
+            x.qty = g.qty.unwrap_or_default();
+            x.unit = g.unit.clone();
+            x.price = g.price.clone();
+            continue;
+        }
         let qty = r
             .get::<_, Option<String>>(12)?
             .unwrap_or_default()
@@ -2558,6 +2730,13 @@ fn build_inner(
                 })
                 .map_or((0, 0), |x| (x.src, x.line));
         }
+        if let Some(lines) = sources.get(&(src, line)) {
+            label.push_str(&format!(" · 由原表 {} 行汇总", lines.len()));
+            table
+                .row_meta
+                .entry(json!([code, ds]).to_string())
+                .or_default()["sourceLines"] = json!(lines);
+        }
         result.push(vec![
             code.clone(),
             if q.full { full } else { a.name.clone() },
@@ -2830,12 +3009,12 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
             let id = json!([r[0], r[3]]).to_string();
             if let Some(members) = t.aux_members.remove(&(r[0].clone(), r[3].clone())) {
                 let keys = members.iter().map(|(_, k)| k).collect::<BTreeSet<_>>();
-                let mut meta =
-                    json!({"auxKeys":keys,"auxPeriodKeys":display_members(&members,annual)});
+                let meta = t.row_meta.entry(id.clone()).or_default();
+                meta["auxKeys"] = json!(keys);
+                meta["auxPeriodKeys"] = json!(display_members(&members, annual));
                 if let Some(ds) = link_dims(&r[3], &members) {
                     meta["auxiliary"] = json!(ds);
                 }
-                t.row_meta.insert(id.clone(), meta);
             }
             t.row_ids.push(id);
             r[3] = super::query::clean_dims_display(&r[3]);

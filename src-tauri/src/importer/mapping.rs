@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 pub struct Card {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dimension_note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_groups: Vec<AuxGroup>,
     #[serde(default)]
     pub hidden: usize,
     #[serde(default)]
@@ -35,13 +39,30 @@ pub struct Card {
     pub org: String,
     pub book: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AuxGroup {
+    pub rawp: String,
+    pub firstp: i64,
+    pub code: String,
+    pub dims: String,
+    pub cover: i64,
+    pub included: String,
+    pub lines: Vec<i64>,
+}
+
+// 仅去掉最外层，保留“项目编号·编码”中的“编号”。
+fn suffix(label: &str) -> Option<(&str, usize)> {
+    let raw = label.split('#').next()?;
+    ["编码", "名称", "代码", "编号"].iter().find_map(|s| {
+        let key = raw.strip_suffix(s)?.trim_end_matches(['·', '_', '-']);
+        (!key.is_empty()).then_some((key, usize::from(*s == "名称")))
+    })
+}
+fn base(label: &str) -> &str {
+    suffix(label).map_or_else(|| label.split('#').next().unwrap_or(label), |v| v.0)
+}
 pub fn dimension<'a>(label: &'a str, key: &'a str) -> &'a str {
-    let raw = label.split('#').next().unwrap_or(label);
-    let base = ["编码", "名称", "代码", "编号"]
-        .iter()
-        .find_map(|s| raw.strip_suffix(s))
-        .unwrap_or(raw)
-        .trim_end_matches(['·', '_', '-']);
+    let base = base(label);
     if matches!(key, "项目" | "产品") && base.contains(key) && base != key {
         base
     } else {
@@ -49,22 +70,76 @@ pub fn dimension<'a>(label: &'a str, key: &'a str) -> &'a str {
     }
 }
 
-// 部分旧模板将专栏的两列均留空，仅在明确的成对表头上补齐。
+// 迁移只按当时的“·编码/·名称”规则重放，不能引入新维度。
+pub fn legacy_headers(card: &mut Card) {
+    fill_pairs(card, true);
+}
 pub fn paired_headers(card: &mut Card) {
+    fill_pairs(card, false);
+}
+fn fill_pairs(card: &mut Card, legacy: bool) {
     let mut groups = BTreeMap::<&str, [Vec<usize>; 2]>::new();
     for (i, label) in card.labels.iter().enumerate() {
-        let base = label.split('#').next().unwrap_or(label);
-        for (side, suffix) in ["·编码", "·名称"].iter().enumerate() {
-            if let Some(kind) = base
-                .strip_suffix(suffix)
-                .filter(|k| !k.is_empty() && !k.contains("辅助"))
-            {
-                groups.entry(kind).or_default()[side].push(i);
+        if legacy {
+            let raw = label.split('#').next().unwrap_or(label);
+            for (side, end) in ["·编码", "·名称"].iter().enumerate() {
+                if let Some(key) = raw
+                    .strip_suffix(end)
+                    .filter(|s| !s.is_empty() && !s.contains("辅助"))
+                {
+                    groups.entry(key).or_default()[side].push(i);
+                }
+            }
+        } else if let Some((key, side)) = suffix(label) {
+            if !matches!(
+                key,
+                "科目"
+                    | "会计科目"
+                    | "总账科目"
+                    | "一级科目"
+                    | "一级"
+                    | "科目级次"
+                    | "公司"
+                    | "企业"
+                    | "主体"
+                    | "核算组织"
+                    | "核算单位"
+                    | "单位"
+                    | "账簿"
+                    | "账套"
+                    | "凭证"
+                    | "凭证类型"
+                    | "凭证类别"
+                    | "分录"
+                    | "单据"
+                    | "年度"
+                    | "期间"
+                    | "会计期间"
+                    | "月份"
+                    | "币种"
+                    | "货币"
+                    | "计量单位"
+                    | "汇率"
+                    | "数量"
+                    | "单价"
+                    | "辅助"
+                    | "辅助核算"
+                    | "辅助类别"
+                    | "辅助类型"
+                    | "核算项目"
+                    | "核算维度"
+            ) {
+                groups.entry(key).or_default()[side].push(i);
             }
         }
     }
+    let mut added = Vec::new();
     for (kind, [codes, names]) in groups {
         if codes.len() != names.len() {
+            if !legacy && !codes.is_empty() && !names.is_empty() {
+                card.warning
+                    .push_str(&format!("{kind}编码和名称列数不一致，请核对。"));
+            }
             continue;
         }
         for (i, j) in codes.into_iter().zip(names) {
@@ -74,8 +149,18 @@ pub fn paired_headers(card: &mut Card) {
             {
                 card.fields[i] = format!("维度:{kind}");
                 card.fields[j] = card.fields[i].clone();
+                added.push(kind);
             }
         }
+    }
+    if !legacy && !added.is_empty() {
+        added.dedup();
+        let action = if card.known {
+            "旧模板已补齐"
+        } else {
+            "自动识别"
+        };
+        card.dimension_note = format!("{action}辅助维度：{}", added.join("、"));
     }
 }
 pub fn field(s: &str) -> String {
@@ -209,13 +294,7 @@ pub fn field(s: &str) -> String {
         "税额",
         "客商",
     ]) {
-        return format!(
-            "维度:{}",
-            s.trim_end_matches("名称")
-                .trim_end_matches("编码")
-                .trim_end_matches("编号")
-                .trim_end_matches("代码")
-        );
+        return format!("维度:{}", base(s));
     } else if has(&["分录号", "分录行", "行号"]) {
         "分录号"
     } else {
@@ -325,14 +404,22 @@ pub fn skip(s: &Sheet, card: &Card, i: usize) -> bool {
         || label(field("凭证号"))
         || row.first().is_some_and(|v| label(v))
 }
+#[derive(Serialize, Deserialize)]
+pub struct Template(
+    pub String,
+    pub BTreeMap<String, String>,
+    #[serde(default)] pub u8,
+);
+
 pub fn template(card: &Card) -> Result<String> {
-    Ok(serde_json::to_string(&(
+    Ok(serde_json::to_string(&Template(
         card.kind.clone(),
         card.labels
             .iter()
             .cloned()
             .zip(card.fields.clone())
             .collect::<BTreeMap<_, _>>(),
+        1,
     ))?)
 }
 pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: bool) -> Result<Card> {
@@ -459,7 +546,6 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         }
     }
     card.labels = labels;
-    paired_headers(&mut card);
     card.sample = s
         .rows
         .iter()
@@ -559,7 +645,7 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
             )
             .optional()?;
         if let Some(old) = old {
-            let (kind, map): (String, BTreeMap<String, String>) = serde_json::from_str(&old)?;
+            let Template(kind, map, version) = serde_json::from_str(&old)?;
             card.kind = kind;
             card.fields = card
                 .labels
@@ -567,9 +653,13 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
                 .map(|s| map.get(s).cloned().unwrap_or_default())
                 .collect();
             card.known = true;
+            if version == 0 {
+                paired_headers(&mut card);
+            }
         }
     }
     if !card.known {
+        paired_headers(&mut card);
         for key in [
             "借",
             "贷",

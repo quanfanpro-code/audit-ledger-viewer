@@ -74,6 +74,9 @@ before(async () => {
         const years=Object.fromEntries([2025,2026].map(y=>[y,{from:y*100+1,to:y*100+1,missing:[],adjustments:[],cumulative:[]}]))
         return new Promise(ready=>root.render(<Pane key={Math.random()} visible active tab={tab} book={{org:'示例单位',start:202501,end:202601,periods:['202501','202601'],years,revision:1}} updateTab={x=>{window.tabTitle=x.title;window.view=x.view;ready()}}/>))
       }
+      import { ImportPanel, Templates } from './src/Import'
+      window.showImport = (card) => root.render(<ImportPanel initial={[card]} run={fn=>fn()} close={()=>{}}/>)
+      window.showTemplate = data => root.render(<Templates data={data} run={fn=>fn()} refresh={()=>{}}/>)
       import * as format from './src/format'
       window.accountFormat = format
       window.writeTable = writeTable
@@ -2866,4 +2869,160 @@ test('体检切换筛选后迟到的全部页结果不能弹出旧确认框', as
   await page.getByText('当前筛选下没有事项。').waitFor()
   assert.equal(await page.locator('dialog[open]').count(), 0)
   assert.equal(await page.evaluate(() => writes.length), 0)
+})
+
+test('多行 导入提示与模板自定义维度', async () => {
+  await page.evaluate(() =>
+    showImport({
+      file: '余额.xlsx',
+      sheet: '余额',
+      kind: 'B',
+      header: 1,
+      depth: 1,
+      hidden: 0,
+      period: '202601',
+      fields: ['科目编码', '维度:银行类别'],
+      labels: ['科目编码', '银行类别名称'],
+      sample: ['1002', '甲'],
+      known: true,
+      dimension_note: '旧模板已补齐银行类别',
+      aux_groups: [{ code: '1801', lines: [401, 402], dims: '项目:开办费' }],
+    }),
+  )
+  await page.getByText(/旧模板已补齐银行类别/).waitFor()
+  await page
+    .getByText(/1801.*401.*402.*汇总/)
+    .first()
+    .waitFor()
+  await page.evaluate(() =>
+    showTemplate({
+      batches: [],
+      history: [],
+      rules: [],
+      dimensionOptions: { 表: ['维度:片区'] },
+      templates: [
+        [
+          '表',
+          JSON.stringify([
+            'B',
+            { 片区代码: '', 片区名称: '', 单位编码: '', 单位名称: '' },
+          ]),
+        ],
+      ],
+    }),
+  )
+  await page.getByText(/模板 1 ·/).click()
+  await page.getByLabel('片区代码 对应列').selectOption('维度:片区')
+  assert.equal(await page.locator('option[value="维度:单位"]').count(), 0)
+})
+
+test('多行 辅助余额从首行切换到第二条来源', async () => {
+  await page.evaluate(async () => {
+    const api = window.__TAURI_INTERNALS__,
+      invoke = api.invoke
+    window.restoreSource = () => (api.invoke = invoke)
+    api.invoke = async (cmd, args) => {
+      if (args.op === 'source')
+        return {
+          file: '余额.xlsx',
+          sheet: '余额表',
+          line: 401,
+          labels: ['期末余额'],
+          row: ['60.00'],
+          members: [
+            { line: 401, row: ['60.00'] },
+            { line: 402, row: ['40.00'] },
+          ],
+        }
+      const data = await invoke(cmd, args)
+      if (!args.a.tabId?.endsWith('-list')) {
+        if (args.op === 'query') data.colKeys.push('src', 'line')
+        if (args.op === 'page') {
+          data.rows[0].cells[15] = '由原表 2 行汇总'
+          data.rows[0].cells.push('7', '401')
+        }
+      }
+      return data
+    }
+    await ledger()
+  })
+  try {
+    await page
+      .locator('[data-row="0"] [data-field="dr"]')
+      .click({ button: 'right' })
+    await page.getByText('查看原表来源').click()
+    const dialog = page.locator('dialog[open]')
+    await dialog.getByText(/由原表 2 行汇总/).waitFor()
+    assert.match(await dialog.innerText(), /60\.00/)
+    await dialog.getByRole('button', { name: '第 402 行' }).click()
+    assert.match(await dialog.innerText(), /40\.00/)
+    await page.keyboard.press('Escape')
+  } finally {
+    await page.evaluate(() => restoreSource())
+  }
+})
+
+test('多行 体检核对依据展开辅助余额的期初期末', async () => {
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__,
+      invoke = api.invoke
+    window.restoreAudit = () => (api.invoke = invoke)
+    api.invoke = async (cmd, args) => {
+      const item = '辅助余额同维度多行'
+      if (args.op === 'auditOverview')
+        return {
+          revision: 1,
+          coverage: [],
+          pending: 1,
+          acked: 0,
+          groups: [
+            {
+              item,
+              status: '待核实',
+              pending: 1,
+              acked: 0,
+              count: 1,
+              rowCount: 2,
+            },
+          ],
+        }
+      if (args.op === 'auditPage')
+        return {
+          revision: 1,
+          rows: [
+            {
+              cells: ['202601', item, '资料不完整', '1801', '', '', '', '', ''],
+              issueId: 8,
+              groupKey: '组',
+              ackStatus: '待核实',
+              rowCount: 2,
+              memberCount: 2,
+            },
+          ],
+        }
+      if (args.op === 'auditMembers')
+        return {
+          issueId: 8,
+          revision: 1,
+          hasMore: false,
+          members: [
+            [1, 7, 401, '202601', '', '', '2', '0', '58', '60'],
+            [2, 7, 402, '202601', '', '', '0', '1', '41', '40'],
+          ],
+        }
+      return invoke(cmd, args)
+    }
+    stageView('体检', ['202601'], { 2026: { from: 202601, to: 202601 } })
+  })
+  try {
+    await page.getByText('去核实').click()
+    await page.getByText('核对依据', { exact: true }).click()
+    const dialog = page.locator('dialog[open]')
+    await dialog.getByText(/涉及原表 2 行/).click()
+    await dialog.getByText(/来源 7 第 402 行/).waitFor()
+    assert.match(await dialog.innerText(), /期初 58.*期末 60/)
+    await page.keyboard.press('Escape')
+  } finally {
+    await page.evaluate(() => restoreAudit())
+  }
 })

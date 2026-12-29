@@ -710,8 +710,22 @@ fn 复核_重复辅助余额不能静默丢掉第二行() {
         "期间,科目编码,客户,期末余额\n202601,1122,甲,60\n202601,1122,甲,40",
     );
     let mut b = Batch::new(&c, vec![s]).unwrap();
-    assert!(b.preview(&mut c).is_err());
-    assert_eq!(scalar(&c, "SELECT count(*) FROM entries"), 0);
+    let trial = b.preview(&mut c).unwrap();
+    assert_eq!(trial["direct"], false);
+    assert_eq!(trial["totals"][0][2], "2");
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM entries WHERE k='H'"), 2);
+    let t = query(&c, &q("辅助余额")).unwrap();
+    assert_eq!(t.rows.len(), 1);
+    assert_eq!(t.rows[0][9], db::query::money(1_000_000));
+    assert_eq!(t.row_meta[&t.row_ids[0]]["sourceLines"], json!([2, 3]));
+    let id = scalar(
+        &c,
+        "SELECT rowid FROM issues WHERE item='辅助余额同维度多行' AND status='待核实'",
+    );
+    let data = db::audit::members(&c, &json!({"issueId":id})).unwrap();
+    assert_eq!(data["members"][0][2], 2);
+    assert_eq!(data["members"][1][2], 3);
 }
 
 #[test]
@@ -2471,4 +2485,344 @@ fn 三轮07_调整证据只解码辅助项且保留摘要() {
     let after = rows(&c);
     assert_eq!(after[0]["ackNote"], "已核对调整");
     assert_eq!(after[0]["ackAt"], before[0]["ackAt"]);
+}
+
+#[test]
+fn 复核_三十七列表头与系统字段边界() {
+    let c = fresh();
+    let names = "银行账户 银行类别 客商 业务性质 款项性质 人员档案 物料基本信息 不动产类别 不动产地址 部门 项目 税率 收支项目";
+    for (prefix, dims) in [
+        ("科目编码,科目名称,辅助核算编码,辅助核算名称,期初余额(借方),期初余额(贷方),累计发生额(借方),累计发生额(贷方),期末余额(借方),期末余额(贷方),科目级次",names),
+        ("日期,凭证类型,凭证号,摘要,科目编码,科目名称,借方金额,贷方金额,辅助核算编码,辅助核算名称,一级编码,一级科目,期间","客商 款项性质 部门 收支项目 银行账户 银行类别 税率 人员档案 业务性质 不动产类别 不动产地址 项目"),
+    ] {
+        let mut header = prefix.to_string();
+        for key in dims.split_whitespace() {
+            header.push_str(&format!(",{key}编码,{key}名称"));
+        }
+        let b = Batch::new(&c,vec![sheet("账表",&header)]).unwrap();
+        let fields = &b.cards[0].fields;
+        assert_eq!(fields.len(),37);
+        assert!(fields[10].is_empty());
+        if prefix.starts_with("日期") { assert!(fields[11].is_empty()); }
+        for (pair,key) in fields[prefix.split(',').count()..].chunks(2).zip(dims.split_whitespace()) {
+            assert_eq!(pair, [format!("维度:{key}"), format!("维度:{key}")]);
+        }
+    }
+    for key in "科目 会计科目 总账科目 一级科目 一级 科目级次 公司 企业 主体 核算组织 核算单位 单位 账簿 账套 凭证 凭证类型 凭证类别 分录 单据 年度 期间 会计期间 月份 币种 货币 计量单位 汇率 数量 单价 辅助 辅助核算 辅助类别 辅助类型 核算项目 核算维度".split_whitespace() {
+        let b = Batch::new(&c,vec![sheet("表",&format!("{key}编码,{key}名称"))]).unwrap();
+        assert!(b.cards[0].fields.iter().all(|x| !x.starts_with("维度:")),"{key}");
+    }
+    for (key, sep, end) in [
+        ("往来单位", "·", "编码"),
+        ("线路", "_", "代码"),
+        ("片区", "-", "编号"),
+        ("项目编号", "·", "编码"),
+        ("研发项目名称", "·", "编码"),
+    ] {
+        let b = Batch::new(
+            &c,
+            vec![sheet("表", &format!("{key}{sep}{end},{key}{sep}名称"))],
+        )
+        .unwrap();
+        assert_eq!(
+            b.cards[0].fields,
+            [format!("维度:{key}"), format!("维度:{key}")]
+        );
+    }
+}
+
+#[test]
+fn 多行_银行类别和款项性质分户() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额", "期间,科目编码,银行账户编码,银行账户名称,银行类别编码,银行类别名称,客商编码,客商名称,款项性质编码,款项性质名称,期末余额
+202601,1002,,账户,,甲行,,,,,60
+202601,1002,,账户,,乙行,,,,,40
+202601,2202,,,,,,甲,,设备,20
+202601,2202,,,,,,甲,,货款,30
+202601,224103,,,,,,甲,,设备,10
+202601,224103,,,,,,甲,,货款,25")]);
+    for (code, dim) in [
+        ("1002", "银行类别"),
+        ("2202", "款项性质"),
+        ("224103", "款项性质"),
+    ] {
+        for key in [dim, "原始组合"] {
+            let data = db::balance::aux_children(&c, code, 202601, 202601, key).unwrap();
+            assert_eq!(data["rows"].as_array().unwrap().len(), 2, "{data}");
+        }
+    }
+    let t = query(
+        &c,
+        &Query {
+            dim_filters: vec![("银行类别".into(), "乙行".into())],
+            ..q("辅助余额")
+        },
+    )
+    .unwrap();
+    assert_eq!(t.rows.len(), 1);
+    assert_eq!(t.rows[0][9], "40.00");
+}
+
+#[test]
+fn 多行_长期待摊费用三行两户核平() {
+    let mut c = fresh();
+    let s = sheet(
+        "余额",
+        &format!(
+            "期间,科目编码,项目,部门,期初余额,借方,贷方,期末余额\n{}202601,1801,,,0,0,0,0
+202601,1801,开办费,公司,-766935.89,0,0,-766935.89
+202601,1801,开办费,,19985,0,0,19985
+202601,1801,开办费,,746950.89,0,0,746950.89",
+            "\n".repeat(397)
+        ),
+    );
+    save(&mut c, vec![s]);
+    let t = query(&c, &q("辅助余额")).unwrap();
+    assert_eq!(t.rows.len(), 2);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='H' AND line BETWEEN 400 AND 402"
+        ),
+        3
+    );
+    assert_eq!(
+        scalar(&c, "SELECT sum(closing) FROM entries WHERE k='H'"),
+        0
+    );
+    let i = t.rows.iter().position(|r| r[15] == "401").unwrap();
+    assert_eq!(t.rows[i][9], "766935.89");
+    assert_eq!(t.row_meta[&t.row_ids[i]]["sourceLines"], json!([401, 402]));
+    db::audit::refresh_where(&c, "1").unwrap();
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM issues WHERE item='辅助余额同维度多行' AND status='说明'"
+        ),
+        1
+    );
+    c.execute("UPDATE entries SET line=403 WHERE line=402", [])
+        .unwrap();
+    assert!(query(&c, &q("辅助余额")).is_err());
+}
+
+#[test]
+fn 多行_主科目跨表跨文件空维度及冲突继续阻断() {
+    let mut c = fresh();
+    let body = "期间,科目编码,客户,期末余额\n202601,1122,甲,10";
+    let mut other = sheet("余额", body);
+    other.sheet = "表二".into();
+    for input in [
+        vec![sheet("余额","期间,科目编码,期末余额\n202601,1122,10\n202601,1122,20")],
+        vec![sheet("余额",body),other],
+        vec![sheet("余额",body),sheet("另一文件",body)],
+        vec![sheet("辅助余额","期间,科目编码,期末余额\n202601,1122,10\n202601,1122,20")],
+        vec![sheet("辅助余额","期间,科目编码,辅助,期末余额\n202601,1122,甲,10\n202601,1122,甲,20")],
+        vec![sheet("辅助余额","期间,科目编码,客户,辅助,期末余额\n202601,1122,甲,客户:乙,10\n202601,1122,甲,客户:乙,20")],
+    ] {
+        let mut b=Batch::new(&c,input).unwrap();
+        assert!(b.preview(&mut c).unwrap_err().to_string().contains("重复"));
+    }
+}
+
+#[test]
+fn 多行_借贷翻倍期末仍平必须报警() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            "期间,科目编码,客户,期初余额,借方,贷方,期末余额
+202601,1122,,0,10,10,0
+202601,1122,甲,0,10,10,0
+202601,1122,甲,0,10,10,0",
+        )],
+    );
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item IN ('辅助余额核对','辅助余额同维度多行') AND status IN ('待核实','有差异') AND result LIKE '%借方%贷方%' AND dr_delta=100000 AND cr_delta=100000"),2);
+    c.execute("UPDATE entries SET dr=200000,cr=200000 WHERE k='B'", [])
+        .unwrap();
+    db::audit::refresh_where(&c, "1").unwrap();
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='辅助余额同维度多行' AND status='待核实' AND result LIKE '%相同%'"),1);
+}
+
+#[test]
+fn 多行_分拆小计排除全部成员() {
+    let mut c = fresh();
+    let b = preview(
+        &mut c,
+        vec![sheet(
+            "辅助余额",
+            "期间,科目编码,客户,部门,期末余额
+202601,1122,甲,,60
+202601,1122,甲,,40
+202601,1122,甲,东,60
+202601,1122,甲,西,40",
+        )],
+    );
+    assert_eq!(b.summary["totals"][0][2], "4");
+    assert_eq!(b.summary["totals"][0][5], "100.0000");
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(query(&c, &q("辅助余额")).unwrap().rows.len(), 2);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT json_extract(evidence,'$.refAmount') FROM issues WHERE item='辅助余额核对'"
+        ),
+        1_000_000
+    );
+}
+
+#[test]
+fn 多行_空值红字数量单价() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "辅助余额",
+            "期间,科目编码,客户,期初余额,借方,贷方,期末余额,数量,单位,单价
+202601,1122,甲,10,-3,,7,2,件,5
+202601,1122,甲,,,4,,3,件,6
+202601,1122,乙,10,,,10,1,米,1
+202601,1122,乙,10,3,,13,2,件,1",
+        )],
+    );
+    let rows = query(&c, &q("辅助余额")).unwrap().rows;
+    let a = rows.iter().find(|r| r[3].contains('甲')).unwrap();
+    assert_eq!(
+        (&a[5..8], &a[9..13]),
+        (
+            &["", "-3.00", "4.00"].map(String::from)[..],
+            &["", "5", "件", ""].map(String::from)[..]
+        )
+    );
+    let b = rows.iter().find(|r| r[3].contains('乙')).unwrap();
+    assert_eq!(&b[6..8], ["", ""]);
+    assert_eq!(&b[10..12], ["", "混合"]);
+}
+
+#[test]
+fn 多行_旧模板只补齐空对并尊重确认留空() {
+    let mut c = fresh();
+    let input = || {
+        vec![sheet("余额","公司,账簿,期间,科目编码,银行类别编码,银行类别名称,线路代码,线路名称,片区编号,片区名称\n甲,主,202601,1002,01,乙行,,东,,南")]
+    };
+    let b = Batch::new(&c, input()).unwrap();
+    let card = &b.cards[0];
+    let mut old: Value = serde_json::from_str(&importer::mapping::template(card).unwrap()).unwrap();
+    old.as_array_mut().unwrap().truncate(2);
+    for k in &card.labels[4..] {
+        old[1][k] = json!("");
+    }
+    old[1]["片区名称"] = json!("摘要");
+    c.execute(
+        "INSERT INTO templates VALUES(?,?)",
+        rusqlite::params![card.sig, old.to_string()],
+    )
+    .unwrap();
+    let history = importer::history(&c).unwrap();
+    assert_eq!(
+        history["dimensionOptions"][&card.sig],
+        json!(["维度:线路", "维度:银行类别"])
+    );
+    let mut b = preview(&mut c, input());
+    assert_eq!(b.summary["direct"], false);
+    assert_eq!(
+        &b.cards[0].fields[4..],
+        [
+            "维度:银行类别",
+            "维度:银行类别",
+            "维度:线路",
+            "维度:线路",
+            "",
+            "摘要"
+        ]
+    );
+    assert!(json!(b.cards[0]).to_string().contains("补齐"));
+    b.cards[0].fields[6..8].fill(String::new());
+    b.preview(&mut c).unwrap();
+    b.commit(&mut c, "更新").unwrap();
+    let again = preview(&mut c, input());
+    assert_eq!(&again.cards[0].fields[6..8], ["", ""]);
+    assert_eq!(again.summary["changes"][0][2], "0");
+    assert_eq!(again.summary["changes"][0][3], "0");
+}
+
+#[test]
+fn 多行_重导换来源保留核实而成员金额改变重新打开() {
+    let mut c = fresh();
+    let input = |a, b| {
+        vec![sheet(
+            "辅助余额",
+            &format!("期间,科目编码,客户,期末余额\n202601,1122,甲,{a}\n202601,1122,甲,{b}"),
+        )]
+    };
+    let pending = |c: &Connection| {
+        db::query::audit_page(
+            c,
+            &json!({"auditItem":"辅助余额同维度多行","auditStatus":"待处理"}),
+        )
+        .unwrap()["rows"]
+            .clone()
+    };
+    save(&mut c, input(60, 40));
+    let rows = pending(&c);
+    db::audit::acknowledge(&mut c, &json!({"items":rows}), false).unwrap();
+    save(&mut c, input(60, 40));
+    assert_eq!(pending(&c), json!([]));
+    let b = preview(&mut c, input(55, 45));
+    assert_eq!(b.summary["changes"][0][2], "2");
+    assert_eq!(b.summary["changes"][0][3], "2");
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(pending(&c).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn 多行_表头两侧不等不配对且迁移只重放旧规则() {
+    let mut card = importer::mapping::Card {
+        labels: [
+            "线路编码",
+            "线路编号",
+            "线路名称",
+            "银行类别编码",
+            "银行类别名称",
+            "专项·编码",
+            "专项·名称",
+        ]
+        .map(String::from)
+        .into(),
+        fields: vec![String::new(); 7],
+        ..Default::default()
+    };
+    importer::mapping::legacy_headers(&mut card);
+    assert_eq!(&card.fields[..5], [""; 5]);
+    assert_eq!(&card.fields[5..], ["维度:专项"; 2]);
+    importer::mapping::paired_headers(&mut card);
+    assert_eq!(&card.fields[..3], [""; 3]);
+    assert!(card.warning.contains("线路"));
+    assert_eq!(&card.fields[3..5], ["维度:银行类别"; 2]);
+}
+
+#[test]
+fn 多行_只差期初也要核对并防止篡改覆盖范围() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            "期间,科目编码,客户,启用辅助,期初余额,借方,贷方,期末余额
+202601,1122,,是,101,0,0,100
+202601,1122,甲,,60,0,0,60
+202601,1122,甲,,40,0,0,40",
+        )],
+    );
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item IN ('辅助余额核对','辅助余额同维度多行') AND status='有差异' AND result LIKE '%期初不一致%'"),2);
+    for change in ["cover=0", "included='[1]'", "line=3"] {
+        c.execute_batch(&format!(
+            "SAVEPOINT tamper;UPDATE entries SET {change} WHERE line=4"
+        ))
+        .unwrap();
+        assert!(query(&c, &q("辅助余额")).is_err(), "{change}");
+        c.execute_batch("ROLLBACK TO tamper;RELEASE tamper")
+            .unwrap();
+    }
 }

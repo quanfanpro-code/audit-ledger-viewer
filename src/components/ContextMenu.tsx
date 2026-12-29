@@ -118,6 +118,7 @@ export type Source = {
   line: number
   labels: string[]
   row: string[]
+  members?: { line: number; row: string[] }[]
 }
 export function SourceDialog({
   source,
@@ -126,14 +127,30 @@ export function SourceDialog({
   source: Source
   close: () => void
 }) {
+  const [line, select] = useState(source.line)
+  const current = source.members?.find((m) => m.line === line) ?? source
   return (
     <Drawer title="原表来源" close={close}>
+      {source.members?.length ? (
+        <div className="bar">
+          由原表 {source.members.length} 行汇总
+          {source.members.map((m) => (
+            <button
+              key={m.line}
+              aria-pressed={m.line === current.line}
+              onClick={() => select(m.line)}
+            >
+              第 {m.line} 行
+            </button>
+          ))}
+        </div>
+      ) : null}
       <h3>
-        {source.file} / {source.sheet}　第 {source.line} 行
+        {source.file} / {source.sheet}　第 {current.line} 行
       </h3>
       {source.labels.map((s, i) => (
         <p key={i}>
-          {s}　<span className="digits">{source.row?.[i]}</span>
+          {s}　<span className="digits">{current.row?.[i]}</span>
         </p>
       ))}
     </Drawer>

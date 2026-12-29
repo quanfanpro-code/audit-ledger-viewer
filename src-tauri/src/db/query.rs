@@ -875,7 +875,9 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
             let labels = match row[1].as_str() {
                 "账表发生核对" => ["序时账", "科目余额表"],
                 "科目余额变动" => ["期初加借减贷", "原表期末"],
-                "辅助余额核对" => ["科目余额表", "辅助余额表"],
+                "辅助余额核对" | "辅助余额同维度多行" => {
+                    ["科目余额表", "辅助余额表"]
+                }
                 "跨年衔接" | "辅助跨年衔接" => ["上年期末含调整", "本年期初"],
                 "辅助分配" => ["主账", "辅助明细"],
                 _ => ["借方", "贷方"],
@@ -927,6 +929,8 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
             for k in [
                 "bookAmount",
                 "refAmount",
+                "bookOpening",
+                "refOpening",
                 "bookDr",
                 "bookCr",
                 "refDr",
