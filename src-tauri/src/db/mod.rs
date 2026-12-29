@@ -86,14 +86,37 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     Ok(db)
 }
 
+fn handoff_columns(c: &Connection) -> Checked<()> {
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='by_level')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        c.execute_batch(
+            "ALTER TABLE entries ADD COLUMN by_level INTEGER;
+        ALTER TABLE entries ADD COLUMN top_code TEXT;
+        ALTER TABLE entries ADD COLUMN top_name TEXT;
+        ALTER TABLE entries ADD COLUMN pairs TEXT;
+        ALTER TABLE entries ADD COLUMN preferred TEXT;
+        ALTER TABLE entries ADD COLUMN preference_rank INTEGER;",
+        )?;
+    }
+    Ok(())
+}
+
 fn refresh_book(db: &mut Connection) -> Checked<()> {
+    let tx = db.transaction()?;
+    handoff_columns(&tx)?;
+    tx.commit()?;
     let audit_pending = |c: &Connection| -> Checked<bool> {
-        Ok((setting(c, AUDIT_REFRESH)? != "1" || setting(c, AUX_REFRESH)? != "1")
-            && c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H','J'))",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?)
+        Ok(
+            (setting(c, AUDIT_REFRESH)? != "1" || setting(c, AUX_REFRESH)? != "1")
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H','J'))",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?,
+        )
     };
     let pending = |c: &Connection| -> Checked<bool> {
         Ok((setting(c, CLOSING_REFRESH)? != "1"
@@ -221,6 +244,7 @@ fn migrate(db: &mut Connection, upgrade: bool) -> Checked<()> {
             UPDATE schema_version SET version=6;",
         )?;
     }
+    handoff_columns(&tx)?;
     tx.execute_batch(crate::closing::SCHEMA)?;
     tx.execute_batch("INSERT OR IGNORE INTO config VALUES('按层级核对结转及本年利润明细','1');")?;
     for (col, ty) in [

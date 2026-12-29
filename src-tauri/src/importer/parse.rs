@@ -357,7 +357,7 @@ fn parse_aux<'a>(
     columns: &[(String, usize, usize)],
     cell: impl Fn(usize) -> &'a str,
     category: &str,
-) -> BTreeMap<String, String> {
+) -> (BTreeMap<String, String>, String, Option<String>) {
     let mut pairs = BTreeMap::<String, [&str; 2]>::new();
     let mut generic = vec![];
     let mut common = [""; 2];
@@ -374,6 +374,15 @@ fn parse_aux<'a>(
             pairs.entry(key.clone()).or_default()[*ix] = v
         }
     }
+    let hint = if common != ["", ""] {
+        let mut hits = pairs.iter().filter(|(_, p)| **p == common);
+        match (hits.next(), hits.next()) {
+            (Some((k, _)), None) => Some(k.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let join = |p: [&str; 2]| format!("{} {}", p[0], p[1]).trim().to_owned();
     let mut values = BTreeMap::new();
     if common != ["", ""] {
@@ -399,6 +408,11 @@ fn parse_aux<'a>(
             values.insert(name, join(common));
         }
     }
+    let raw = if pairs.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&pairs).unwrap()
+    };
     for (k, p) in pairs {
         values.insert(k, join(p));
     }
@@ -430,7 +444,7 @@ fn parse_aux<'a>(
             values.insert(k, val.into());
         }
     }
-    values
+    (values, raw, hint)
 }
 
 pub fn stage(
@@ -484,7 +498,7 @@ pub fn stage(
     single(org, &card.org)?;
     single(book, &card.book)?;
     let both = !detail && map.contains_key("借") && map.contains_key("累计借");
-    let mut insert=c.prepare("INSERT INTO stage(k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,enabled,src,line,ref,main,party,extra,rawp,included) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+    let mut insert=c.prepare("INSERT INTO stage(k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,dims,qty,unit,price,fx,enabled,src,line,ref,main,party,extra,rawp,included,by_level,top_code,top_name,pairs,preferred,preference_rank) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
     let mut bad = c.prepare("INSERT OR IGNORE INTO excluded VALUES(?,?,?,?,?,?)")?;
     let mut merged = HashMap::new();
     for &(r, j, b, k) in &s.merges {
@@ -503,6 +517,31 @@ pub fn stage(
         }
     }
     let start = card.header + card.depth - 1;
+    // 只在整表能区分主辅时使用级次，绝不逐行回退。
+    let by_level = card.kind == "B"
+        && if let Some(h) = &s.handoff {
+            h.meta["主辅判定"] == "科目级次列"
+        } else {
+            map.get("科目级次").is_some_and(|&j| {
+                let mut seen = [false; 2];
+                for (i, row) in s.rows.iter().enumerate().skip(start) {
+                    if super::mapping::skip(s, card, i) || row.iter().all(|v| v.trim().is_empty()) {
+                        continue;
+                    }
+                    seen[usize::from(row.get(j).is_some_and(|x| !x.trim().is_empty()))] = true;
+                    if seen == [true, true] {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+    ensure!(
+        !by_level || map.contains_key("科目级次"),
+        "账表说明要求科目级次列"
+    );
+    let legacy = card.labels.iter().any(|k| k == "辅助核算编码")
+        && card.labels.iter().any(|k| k == "辅助核算名称");
     let signed = signed_columns(s, card);
     let probing = probe.is_some();
     let mut auxiliary = super::matching::Totals::new();
@@ -540,7 +579,7 @@ pub fn stage(
             }
             let mut parse = || -> Result<String> {
                 let mut excluded = None;
-                let values = parse_aux(&dims, cell, get("类别"));
+                let (values, pairs, hint) = parse_aux(&dims, cell, get("类别"));
                 if code.is_empty() && !detail && !values.is_empty() {
                     code = &last_code
                 }
@@ -569,6 +608,29 @@ pub fn stage(
                     day.is_empty() || day.get(..4).and_then(|s| s.parse().ok()) == Some(p / 100),
                     "记账日期与会计年度不一致，请核实期间列"
                 );
+                if let Some(h) = s.handoff.as_ref().filter(|_| !probing) {
+                    let year = &h.meta["年度"];
+                    ensure!(
+                        year.is_empty() || year.contains(&(p / 100).to_string()),
+                        "年度与账表说明不符"
+                    );
+                    if detail {
+                        let (lo, hi) = (&h.meta["起始期间"], &h.meta["截止期间"]);
+                        ensure!(
+                            lo.is_empty() || (&p.to_string() >= lo && &p.to_string() <= hi),
+                            "期间与账表说明不符"
+                        );
+                        if p % 100 > 12 {
+                            let range = &h.meta["调整期范围"];
+                            ensure!(
+                                h.meta["含调整期"] == "是"
+                                    && range.split(',').any(|s| s == rawp
+                                        || rawp.strip_prefix(&format!("{}-", p / 100)) == Some(s)),
+                                "调整期与账表说明不符"
+                            );
+                        }
+                    }
+                }
                 let month = p % 100;
                 let (cover, included) = if !detail && month == 12 {
                     coverage(p, &card.cover)?
@@ -643,12 +705,29 @@ pub fn stage(
                 {
                     bail!("本位币借贷金额为空，请检查映射或补录明确的零值")
                 }
-                let k = if card.kind == "B" && !values.is_empty() {
+                let k = if card.kind == "B"
+                    && if by_level {
+                        get("科目级次").is_empty()
+                    } else {
+                        !values.is_empty()
+                    } {
                     "H"
                 } else {
                     &card.kind
                 };
-                let first = if card.cumulative { p - month + 1 } else { p };
+                let mut first = if card.cumulative { p - month + 1 } else { p };
+                if let Some(h) = s.handoff.as_ref().filter(|_| !detail && !probing) {
+                    if let Ok(start) = h.meta["起始期间"].parse::<i64>() {
+                        ensure!(
+                            start / 100 == p / 100
+                                && (start <= p || month == 12 && h.meta["含调整期"] == "是"),
+                            "起始期间与账表说明不符"
+                        );
+                        if !card.cumulative {
+                            first = start.min(p);
+                        }
+                    }
+                }
                 let fx = ["币种", "原币借", "原币贷", "汇率"]
                     .into_iter()
                     .filter(|k| !get(k).is_empty())
@@ -697,6 +776,30 @@ pub fn stage(
                     second,
                     rawp,
                     included,
+                    pairs,
+                    get("一级编码"),
+                    get("一级科目"),
+                    if let Some(h) = &s.handoff {
+                        h.choices.get(code).map(|v| (v.0.clone(), 3))
+                    } else if legacy {
+                        hint.map(|key| {
+                            let rank = if matches!(key.as_str(), "主表项目" | "补充资料") {
+                                0
+                            } else {
+                                2
+                            };
+                            (key, rank)
+                        })
+                        .or_else(|| {
+                            let key = values.keys().next()?;
+                            (k == "H"
+                                && values.len() == 1
+                                && !matches!(key.as_str(), "未拆分" | "主表项目" | "补充资料"))
+                            .then(|| (key.clone(), 1))
+                        })
+                    } else {
+                        None
+                    },
                 ));
                 Ok(code.to_string())
             };
@@ -750,13 +853,17 @@ pub fn stage(
                 second,
                 rawp,
                 included,
+                pairs,
+                top_code,
+                top_name,
+                preferred,
             ) in parsed
             {
                 if let Some(totals) = probe.as_deref_mut() {
                     if crate::db::balance::summary_label(&code, name) {
                         summaries.push(code.clone());
                     }
-                    let target = if k == "H" && !ds.is_empty() {
+                    let target = if k == "H" && (card.kind == "B" || !ds.is_empty()) {
                         &mut auxiliary
                     } else {
                         totals
@@ -802,7 +909,13 @@ pub fn stage(
                         "",
                         "",
                         rawp,
-                        included
+                        included,
+                        by_level,
+                        top_code,
+                        top_name,
+                        pairs,
+                        preferred.as_ref().map(|x| &x.0),
+                        preferred.as_ref().map(|x| x.1)
                     ])?;
                     Ok(())
                 };

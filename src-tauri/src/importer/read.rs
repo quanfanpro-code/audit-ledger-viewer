@@ -7,6 +7,10 @@ use std::{fs, path::Path};
 pub struct Sheet {
     #[serde(skip)]
     pub hidden: usize,
+    #[serde(default)]
+    pub handoff: Option<Handoff>,
+    #[serde(default)]
+    pub trace: Vec<Vec<String>>,
     pub file: String,
     pub sheet: String,
     pub format: String,
@@ -25,17 +29,35 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
+    if file.to_lowercase().ends_with("_清洗核对.xlsx") {
+        return Ok(vec![]);
+    }
     if ext != "csv" {
         match open_workbook_auto(path) {
             Ok(mut book) => {
                 let mut out = vec![];
                 let mut hidden = 0;
+                if book
+                    .sheets_metadata()
+                    .iter()
+                    .any(|m| matches!(m.name.as_str(), "读表结果" | "字段定位" | "金额核对"))
+                {
+                    return Ok(vec![]);
+                }
+                let mut note = None;
+                let mut trace = None;
                 let visible: Vec<_> = book
                     .sheets_metadata()
                     .iter()
                     .filter(|m| m.typ == SheetType::WorkSheet)
                     .filter_map(|m| {
-                        if m.visible == SheetVisible::Visible {
+                        if m.name == "账表说明" && m.visible == SheetVisible::Visible {
+                            return None;
+                        }
+                        if m.name == "原始辅助余额" || m.name == "账表说明" {
+                            hidden += usize::from(m.visible != SheetVisible::Visible);
+                            Some(m.name.clone())
+                        } else if m.visible == SheetVisible::Visible {
                             Some(m.name.clone())
                         } else {
                             hidden += 1;
@@ -51,7 +73,10 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                     let data = book.worksheet_range(&sheet).map_err(|_| {
                         anyhow::anyhow!("无法读取工作表 {sheet}，请检查文件是否损坏或加密")
                     })?;
-                    let Some((y, x)) = data.start() else { continue };
+                    let Some((y, x)) = data.start() else {
+                        ensure!(sheet != "账表说明", "账表说明为空，请重新生成成品");
+                        continue;
+                    };
                     let mut rows = vec![vec![]; y as usize];
                     for row in data.rows() {
                         let mut cells = vec![String::new(); x as usize];
@@ -65,6 +90,14 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                             }
                         }));
                         rows.push(cells);
+                    }
+                    if sheet == "账表说明" {
+                        note = Some(rows);
+                        continue;
+                    }
+                    if sheet == "原始辅助余额" {
+                        trace = Some(rows);
+                        continue;
                     }
                     let merges = match &mut book {
                         calamine::Sheets::Xlsx(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
@@ -90,9 +123,23 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                         format: ext.clone(),
                         rows,
                         merges,
+                        ..Default::default()
                     });
                 }
                 ensure!(!out.is_empty(), "工作簿没有数据");
+                if let Some(rows) = note {
+                    ensure!(out.len() == 1, "账表说明要求唯一主表");
+                    out[0].hidden = out[0].hidden.saturating_sub(1);
+                    out[0].handoff = Some(Handoff::parse(rows, &out[0], trace.is_some())?);
+                }
+                if let Some(rows) = trace {
+                    if let Some(main) = out
+                        .iter_mut()
+                        .find(|s| s.sheet == "余额表" || s.sheet == "科目余额表")
+                    {
+                        if rows[0].iter().map(String::as_str).eq("科目编码 科目名称 原始维度 辅助编码 辅助名称 期初净额 借方发生额 贷方发生额 期末净额 源文件 工作表 源行号".split_whitespace()){main.hidden=main.hidden.saturating_sub(1);main.trace=rows;}else{ensure!(main.handoff.is_none(),"原始辅助余额表头不符");}
+                    }
+                }
                 return Ok(out);
             }
             Err(_) if ext != "xls" => {
@@ -161,7 +208,7 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
         sheet: "表1".into(),
         format: format.into(),
         rows,
-        merges: vec![],
+        ..Default::default()
     }])
 }
 
@@ -338,4 +385,148 @@ fn markup(text: &str, file: &str) -> Result<Vec<Sheet>> {
         s.format = if html { "HTML" } else { "XML" }.into();
     }
     Ok(sheets)
+}
+
+use std::collections::BTreeMap;
+#[derive(Serialize, Deserialize, Default)]
+pub struct Handoff {
+    pub meta: BTreeMap<String, String>,
+    pub fields: Vec<String>,
+    pub choices: BTreeMap<String, (String, String)>,
+}
+impl Handoff {
+    fn parse(rows: Vec<Vec<String>>, s: &Sheet, trace: bool) -> Result<Self> {
+        let mut h = Self::default();
+        let err = "账表说明与原表不一致，请重新生成成品";
+        let header = s.rows.first().context(err)?;
+        ensure!(
+            rows.len() >= 17 + header.len()
+                && rows.iter().all(|r| r.len() == 4)
+                && rows[0] == ["区块", "键", "值", "备注"],
+            "{err}"
+        );
+        for (key,r) in "协议版本 来源工具 表类型 公司名称 公司编码 账簿名称 年度 起始期间 截止期间 发生额口径 含调整期 调整期范围 主辅判定 金额精度 主表工作表 原始辅助余额表".split_whitespace().zip(&rows[1..]){
+ ensure!(r[0]=="元信息"&&r[1]==key,"{err}");
+ h.meta.insert(key.into(),r[2].clone());
+ }
+        let m = &h.meta;
+        let j = s.sheet == "序时账";
+        let basis = m["发生额口径"].as_str();
+        ensure!(
+            m["协议版本"] == "1"
+                && m["来源工具"] == "ledger-cleaner"
+                && m["主表工作表"] == s.sheet
+                && m["表类型"] == if j { "序时账" } else { "科目余额表" }
+                && m["原始辅助余额表"] == if trace { "原始辅助余额" } else { "" }
+                && matches!(m["含调整期"].as_str(), "是" | "否" | "未知")
+                && (m["含调整期"] == "是") != m["调整期范围"].is_empty()
+                && matches!(m["金额精度"].parse::<u8>(), Ok(0..=6)),
+            "{err}"
+        );
+        ensure!(
+            if j {
+                !trace && basis == "序时账逐笔" && matches!(m["主辅判定"].as_str(), "" | "逐笔分录")
+            } else {
+                s.sheet == "余额表"
+                    && matches!(basis, "" | "年度累计" | "本期发生" | "双组口径")
+                    && matches!(m["主辅判定"].as_str(), "科目级次列" | "无级次列")
+            },
+            "{err}"
+        );
+        let (start, end) = (&m["起始期间"], &m["截止期间"]);
+        ensure!(start.is_empty() == end.is_empty() && start <= end, "{err}");
+        let years = m["年度"].split('-').collect::<Vec<_>>();
+        if !m["年度"].is_empty() {
+            ensure!(
+                years.len() <= 2
+                    && years[0] <= years[years.len() - 1]
+                    && years
+                        .iter()
+                        .all(|y| matches!(y.parse::<i64>(), Ok(1900..=2199))),
+                "{err}"
+            );
+        }
+        for token in m["调整期范围"].split(',').filter(|_| m["含调整期"] == "是") {
+            ensure!(
+                token == "年末调整"
+                    || token.len() == 6
+                        && token.bytes().all(|v| v.is_ascii_digit())
+                        && &token[4..] > "12"
+                        && (m["年度"].is_empty()
+                            || (&token[..4] >= years[0] && &token[..4] <= years[years.len() - 1])),
+                "{err}"
+            );
+        }
+        for p in [start, end].into_iter().filter(|p| !p.is_empty()) {
+            ensure!(
+                p.len() == 6
+                    && p.bytes().all(|c| c.is_ascii_digit())
+                    && &p[4..] != "00"
+                    && (m["年度"].is_empty() || m["年度"].contains(&p[..4])),
+                "{err}"
+            );
+        }
+        let current = basis == "本期发生"
+            || basis == "双组口径" && rows.get(23).is_some_and(|r| r[2] == "本期借");
+        let fixed = if j {
+            "日期 凭证类型 凭证号 摘要 科目编码 科目名称 借方金额 贷方金额 主辅助编码 主辅助名称 一级编码 一级科目 期间"
+        } else if current {
+            "科目编码 科目名称 主辅助编码 主辅助名称 期初借 期初贷 本期借 本期贷 期末借 期末贷 科目级次"
+        } else {
+            "科目编码 科目名称 主辅助编码 主辅助名称 期初借 期初贷 累计借 累计贷 期末借 期末贷 科目级次"
+        };
+        let mut fixed = fixed.split_whitespace();
+        for (i, (col, r)) in header.iter().zip(&rows[17..]).enumerate() {
+            ensure!(
+                r[0] == "列角色" && &r[1] == col && r[3] == (i + 1).to_string(),
+                "{err}"
+            );
+            let role = r[2].as_str();
+            let field = if let Some(expected) = fixed.next() {
+                ensure!(role == expected, "{err}");
+                match role {
+                    "主辅助编码" | "主辅助名称" => "辅助",
+                    "凭证类型" => "凭证字",
+                    "借方金额" | "本期借" => "借",
+                    "贷方金额" | "本期贷" => "贷",
+                    v => v,
+                }
+                .to_owned()
+            } else if let Some((side, key)) = role.split_once(':') {
+                let end = side.strip_prefix("维度").context(err)?;
+                ensure!(
+                    matches!(end, "编码" | "名称")
+                        && !key.is_empty()
+                        && !key.contains(['；', ':'])
+                        && col
+                            .strip_suffix(end)
+                            .map(|v| v.strip_suffix('·').unwrap_or(v))
+                            == Some(key),
+                    "{err}"
+                );
+                format!("维度:{key}")
+            } else {
+                ensure!(
+                    role == "其他" && !col.ends_with("编码") && !col.ends_with("名称"),
+                    "{err}"
+                );
+                String::new()
+            };
+            h.fields.push(field);
+        }
+        ensure!(fixed.next().is_none(), "{err}");
+        let mut last = "";
+        for r in &rows[17 + header.len()..] {
+            ensure!(
+                r[0] == "科目主辅助"
+                    && r[1].as_str() > last
+                    && !r[2].is_empty()
+                    && !r[3].is_empty(),
+                "{err}"
+            );
+            last = &r[1];
+            h.choices.insert(r[1].clone(), (r[2].clone(), r[3].clone()));
+        }
+        Ok(h)
+    }
 }

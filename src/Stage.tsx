@@ -45,6 +45,7 @@ type Move = {
   code: string
   object: string
   aux: string
+  unassigned?: string
   auxKey: string
   auxKeys: string[]
   item: string
@@ -95,6 +96,7 @@ type Page = {
   auto: boolean
 }
 type Drill = {
+  unassigned?: string
   rawPeriod?: string
   adjustments?: string[]
   voucher?: string

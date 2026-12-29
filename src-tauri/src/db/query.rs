@@ -15,6 +15,8 @@ pub struct Query {
     pub exact_code: bool,
     #[serde(alias = "exactAux")]
     pub exact_aux: bool,
+    #[serde(alias = "missingDim", alias = "unassigned")]
+    pub missing_dim: String,
     #[serde(alias = "auxKeys")]
     pub aux_keys: Vec<String>,
     #[serde(alias = "auxPeriodKeys")]
@@ -86,6 +88,16 @@ impl Query {
         }
     }
     pub(crate) fn matches_aux(&self, ds: &str) -> bool {
+        if !self.missing_dim.is_empty() {
+            return if matches!(self.missing_dim.as_str(), "*" | "原始组合") {
+                ds.is_empty()
+            } else {
+                !balance::dimensions(ds).any(|s| {
+                    s.split_once(':')
+                        .is_some_and(|(k, _)| k == self.missing_dim)
+                })
+            };
+        }
         if !self.aux_keys.is_empty() {
             return self.aux_keys.iter().any(|k| k == ds);
         }
@@ -401,7 +413,7 @@ impl Table {
         };
         let ids = &self.ids[start..end];
         let mut st=c.prepare_cached(&format!("SELECT e.day,e.word,e.no,e.code,e.name,e.memo,{},e.dr,e.cr,e.p,e.main,e.party,e.qty,e.unit,e.price,e.fx,s.file,s.sheet,e.line,e.id,e.v,e.src,e.extra,e.link,
- EXISTS(SELECT 1 FROM marks WHERE kind='分录' AND key=CAST(coalesce(e.link,e.id) AS TEXT)),EXISTS(SELECT 1 FROM marks WHERE kind='凭证' AND key=e.v),e.rawp FROM entries e JOIN sources s ON s.id=e.src WHERE e.id=?",super::audit::effective("e")))?;
+ EXISTS(SELECT 1 FROM marks WHERE kind='分录' AND key=CAST(coalesce(e.link,e.id) AS TEXT)),EXISTS(SELECT 1 FROM marks WHERE kind='凭证' AND key=e.v),e.rawp,coalesce(e.top_code,''),coalesce(e.top_name,'') FROM entries e JOIN sources s ON s.id=e.src WHERE e.id=?",super::audit::effective("e")))?;
         let mut out = Vec::with_capacity(ids.len());
         for (id, run) in ids {
             let row = st.query_row([id], |r| {
@@ -465,6 +477,10 @@ impl Table {
                     values.extend_from_slice(org);
                 }
                 for key in &self.dim_keys {
+                    if matches!(key.as_str(), "一级编码" | "一级科目") {
+                        values.push(t(if key == "一级编码" { 27 } else { 28 })?);
+                        continue;
+                    }
                     let value = dims::parts(&raw)
                         .filter_map(|x| x.split_once(':'))
                         .find(|(k, _)| k == key)
@@ -1025,7 +1041,10 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
     }
     let is_aux = q.page == "辅助明细";
     let detail = is_aux || q.page == "明细";
-    let (flows, dims) = if is_aux {
+    let (flows, dims) = if is_aux && !q.missing_dim.is_empty() {
+        let (flows, _) = balance::aux_entries(c)?;
+        (format!("({flows} OR (k='J' AND dims='' AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.link=entries.id)))"),super::audit::effective("entries"))
+    } else if is_aux {
         balance::aux_entries(c)?
     } else {
         ("k='J'".into(), "dims".into())
@@ -1063,7 +1082,17 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
             quote(&format!("；{key}:{value}{end}"))
         ));
     }
-    if !q.aux_period_keys.is_empty() {
+    if !q.missing_dim.is_empty() {
+        ensure!(!q.missing_dim.contains(['；', ':', '\0']), "辅助条件无效");
+        if matches!(q.missing_dim.as_str(), "*" | "原始组合") {
+            rules.push(format!("({dims})=''"));
+        } else {
+            rules.push(format!(
+                "instr('；'||({dims})||'；',{})=0",
+                quote(&format!("；{}:", q.missing_dim))
+            ));
+        }
+    } else if !q.aux_period_keys.is_empty() {
         let keys = q
             .aux_period_keys
             .iter()
@@ -1116,6 +1145,7 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         base.raw_period.clear();
         if is_aux {
             base.dim_filters.clear();
+            base.missing_dim.clear();
             base.aux.clear();
             base.aux_keys.clear();
             base.aux_period_keys.clear();

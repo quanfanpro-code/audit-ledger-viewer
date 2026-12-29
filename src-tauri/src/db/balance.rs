@@ -839,7 +839,9 @@ pub(crate) const BUSINESS_ONLY: &str = "NOT EXISTS(
 // 已逐行关联的分录由独立辅助明细替代。其余行按同凭证、同日、同科目核对。
 // 两边借贷分别相等时取独立辅助明细，覆盖不全时保留主账已有的辅助，未关联原行仍在体检中。
 pub(crate) fn aux_flows(c: &Connection) -> Result<String> {
-    let main = "k='J' AND dims!='' AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.link=entries.id)";
+    let main = "k='J' AND (dims!='' OR (p/100,code) IN
+        (SELECT p/100,code FROM entries WHERE k='H' AND dims='' AND by_level=1 AND cover>=0))
+        AND NOT EXISTS(SELECT 1 FROM entries a WHERE a.link=entries.id)";
     if !c.query_row(
         "SELECT EXISTS(SELECT 1 FROM entries WHERE k='A' AND link IS NULL)",
         [],
@@ -919,9 +921,9 @@ pub(crate) fn dimensions(dims: &str) -> impl Iterator<Item = &str> {
 }
 
 #[derive(Default)]
-pub(super) struct AuxIndex(BTreeMap<(i64, String, String), BTreeSet<String>>);
+pub(crate) struct AuxIndex(BTreeMap<(i64, String, String), BTreeSet<String>>);
 impl AuxIndex {
-    pub(super) fn insert(&mut self, year: i64, code: &str, dims: &str) {
+    pub(crate) fn insert(&mut self, year: i64, code: &str, dims: &str) {
         for first in dimensions(dims) {
             self.0
                 .entry((year, code.into(), first.into()))
@@ -1344,16 +1346,25 @@ impl AuxIndex {
         })
     }
 
-    pub(super) fn resolve<'a>(
+    pub(crate) fn resolve<'a>(
         &'a self,
         year: i64,
         code: &'a str,
         dims: &'a str,
         eligible: impl Fn(&str) -> bool,
     ) -> Option<&'a str> {
-        let mut matches = self.matching(year, code, dims).filter(|key| eligible(key));
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        let mut result = None;
+        let mut size = 0;
+        for key in self.matching(year, code, dims).filter(|k| eligible(k)) {
+            let n = dimensions(key).count();
+            if n > size {
+                size = n;
+                result = Some(key)
+            } else if n == size {
+                result = None
+            }
+        }
+        result
     }
 }
 
@@ -1374,7 +1385,8 @@ fn aux_groups(c: &Connection, table: &str, scope: &str) -> Result<BTreeMap<i64, 
     let mut stmt=c.prepare(&format!(
         "SELECT rawp,firstp,code,dims,min(src),cover,included,
           min(src)=max(src) AND count(src)=count(*) AND count(DISTINCT line)=count(*)
-          AND count(DISTINCT json_array(p,cover,included))=1,
+          AND count(DISTINCT json_array(p,cover,included))=1
+          AND (dims!='' OR min(coalesce(by_level,0))=1),
           json_group_array(json_array(rowid,line,opening,dr,cr,closing,qty,unit,price) ORDER BY line)
          FROM {table} WHERE k='H' AND ({scope}) GROUP BY rawp,firstp,code,dims HAVING count(*)>1"
     ))?;
@@ -1385,11 +1397,12 @@ fn aux_groups(c: &Connection, table: &str, scope: &str) -> Result<BTreeMap<i64, 
         let rawp: String = r.get(0)?;
         let code: String = r.get(2)?;
         let dims: String = r.get(3)?;
-        let valid = dims::parts(&dims).all(|s| {
-            !dims::unparsed(&dims, s)
-                && s.split_once(':')
-                    .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
-        });
+        let valid = dims.is_empty()
+            || dims::parts(&dims).all(|s| {
+                !dims::unparsed(&dims, s)
+                    && s.split_once(':')
+                        .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+            });
         anyhow::ensure!(
             valid && r.get::<_, bool>(7)?,
             "{rawp} 期间科目 {code} 的辅助余额重复，请核对来源、覆盖范围及辅助列"
@@ -1520,7 +1533,8 @@ pub(crate) fn aux_subtotals(
         .flat_map(|g| g.ids.iter().skip(1).copied())
         .collect::<BTreeSet<_>>();
     let mut stmt = c.prepare(&format!(
-        "SELECT src,code,p,rawp,firstp,cover,included,rowid,dims,opening,dr,cr,closing
+        "SELECT src,code,p,rawp,firstp,cover,included,rowid,dims,opening,dr,cr,closing,
+            dims='' AND coalesce(by_level,0)=1
          FROM {table} WHERE k='H' AND cover>=0 AND src IS NOT NULL AND dims IS NOT NULL
          AND code IS NOT NULL AND firstp IS NOT NULL AND rawp IS NOT NULL AND ({scope})"
     ))?;
@@ -1537,7 +1551,7 @@ pub(crate) fn aux_subtotals(
             serde_json::from_str::<BTreeSet<String>>(&r.get::<_, String>(6)?)?,
         );
         let id: i64 = r.get(7)?;
-        if remaining.contains(&id) {
+        if remaining.contains(&id) || r.get::<_, bool>(13)? {
             continue;
         }
         let ds: String = r.get(8)?;
@@ -1708,7 +1722,9 @@ fn build_inner(
     };
     let filters = cond;
     let cond = format!("{window}{filters}");
-    let selected = |ds: &str| q.matches_aux(ds) && (!aux || q.matches_dims(ds));
+    let selected = |ds: &str| {
+        q.matches_aux(ds) && (!aux || q.matches_dims(ds) || q.page == "辅助展开" && ds.is_empty())
+    };
     let mut anchored = BTreeSet::new();
     let mut cumulative_codes = BTreeSet::new();
     if aux && estimate && !q.dim_filters.is_empty() {
@@ -1841,6 +1857,26 @@ fn build_inner(
             }
         }
     }
+    // 只有余额表确实列出空分户，才归入未挂主维度的分录。成员键仍保留原始组合。
+    let mut empty_keys = BTreeMap::new();
+    if aux && accounts.keys().any(|(_, d)| d.is_empty()) {
+        for (code, v) in catalog(c, if q.exact_code { &q.code } else { "" })? {
+            if !accounts.contains_key(&(code.clone(), String::new())) {
+                continue;
+            }
+            let dim = if q.page == "辅助展开" {
+                q.dim_filters.first().map(|(k, _)| k.as_str())
+            } else {
+                v["rule"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or(v["auto"].as_str())
+            };
+            if let Some(dim) = dim.filter(|k| !k.is_empty() && *k != "待核") {
+                empty_keys.insert(code, dim.to_owned());
+            }
+        }
+    }
     let mut cumulative_checks = BTreeMap::new();
     let mut monthly_checks = BTreeMap::new();
     let sql = if aux {
@@ -1876,7 +1912,18 @@ fn build_inner(
                 })
         };
         if aux && !accounts.get(&key).is_some_and(covers) {
-            if let Some(parent) = index.resolve(p / 100, &key.0, &key.1, |ds| {
+            if empty_keys
+                .get(&key.0)
+                .is_some_and(|dim| dim_value(&key.1, dim).is_none())
+                && accounts
+                    .get(&(key.0.clone(), String::new()))
+                    .is_some_and(covers)
+                && !index
+                    .matching(p / 100, &key.0, &key.1)
+                    .any(|d| accounts.get(&(key.0.clone(), d.into())).is_some_and(covers))
+            {
+                key.1.clear();
+            } else if let Some(parent) = index.resolve(p / 100, &key.0, &key.1, |ds| {
                 covers(&accounts[&(key.0.clone(), ds.to_owned())])
             }) {
                 if selected(parent) || !selected(&key.1) {
@@ -2986,11 +3033,12 @@ fn totals(table: &Table) -> Result<Value> {
         "parentChildDiff":diffs,"parentChildUnchecked":unchecked,"balanceReason":reason
     }))
 }
-fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
+pub(crate) fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
     let mut map = BTreeMap::<String, (String, BTreeSet<String>)>::new();
+    let inherited = crate::importer::preferences(c, "entries")?;
     let mut unknown = BTreeSet::new();
     let mut st = c.prepare(&format!(
-        "SELECT DISTINCT code,name,dims,main='待核' FROM entries WHERE dims!='' {}",
+        "SELECT DISTINCT code,name,dims,main='待核' FROM entries WHERE (dims!='' OR k='H' AND cover>=0) {}",
         if code.is_empty() {
             String::new()
         } else {
@@ -3010,6 +3058,7 @@ fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
         item.1
             .extend(dimensions(&raw).filter_map(|x| x.split_once(':').map(|(k, _)| k.to_string())));
     }
+    let present = map.keys().cloned().collect::<BTreeSet<_>>();
     for row in super::audit::sets(
         c,
         "SELECT substr(key,6), (SELECT name FROM entries WHERE k='J' AND code=substr(config.key,6) LIMIT 1) FROM config WHERE key LIKE 'rule:%' AND value<>''",
@@ -3024,8 +3073,20 @@ fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
             .map(|x| format!("{x}:{x}"))
             .collect::<Vec<_>>()
             .join("；");
-        let auto = crate::importer::parse::primary(&code, &name, &keys, "", dims.len()).0;
-        let status = if !rule.is_empty() && dims.contains(&rule) {
+        let business = dims
+            .iter()
+            .filter(|s| !matches!(s.as_str(), "补充资料" | "主表项目"))
+            .collect::<Vec<_>>();
+        let auto = inherited.get(&code).cloned().unwrap_or_else(|| {
+            if business.len() == 1 {
+                business[0].clone()
+            } else {
+                crate::importer::parse::primary(&code, &name, &keys, "", dims.len()).0
+            }
+        });
+        let status = if dims.is_empty() && rule.is_empty() && !unknown.contains(&code) {
+            "未挂辅助"
+        } else if !rule.is_empty() && dims.contains(&rule) {
             "已指定"
         } else if !rule.is_empty() || auto == "待核" || auto.is_empty() || unknown.contains(&code)
         {
@@ -3035,7 +3096,7 @@ fn catalog(c: &Connection, code: &str) -> Result<BTreeMap<String, Value>> {
         };
         out.insert(
             code.clone(),
-            json!({"code":code,"name":name,"dims":dims,"auto":auto,"rule":rule,"status":status,"hasAux":!dims.is_empty()||unknown.contains(&code)}),
+            json!({"code":code,"name":name,"dims":dims,"auto":auto,"rule":rule,"status":status,"hasAux":present.contains(&code)}),
         );
     }
     Ok(out)
@@ -3093,6 +3154,12 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
                 meta["auxPeriodKeys"] = json!(display_members(&members, annual));
                 if let Some(ds) = link_dims(&r[3], &members) {
                     meta["auxiliary"] = json!(ds);
+                }
+            }
+            if r[3].is_empty() {
+                let meta = t.row_meta.entry(id.clone()).or_default();
+                if meta["auxKeys"].is_null() {
+                    meta["auxKeys"] = json!([""]);
                 }
             }
             t.row_ids.push(id);
@@ -3325,7 +3392,7 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
             lo / 100 * 100
         ),
     )?;
-    let empty_account:bool=c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM entries h WHERE k='H' AND code=? AND p BETWEEN ? AND ? AND dims='' {leaves})"),rusqlite::params![code,lo/100*100,end],|r|r.get(0))?;
+    let empty_account:bool=c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM entries h WHERE k='H' AND code=? AND p BETWEEN ? AND ? AND (dims='' OR (by_level=1 AND dims='未拆分:未列明辅助项目')) {leaves})"),rusqlite::params![code,lo/100*100,end],|r|r.get(0))?;
     for (name, (x, members)) in groups {
         diff.add(x, true)?;
         let mut row = x.data(&crate::importer::dims::decode(&name));
@@ -3376,6 +3443,8 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
         unassigned.add(diff, false)?;
     }
     let mut unspecified = unassigned.data(&format!("未指定{key}"));
+    unspecified["missingDim"] = json!(if key == "原始组合" { "*" } else { key });
+    unspecified["hasBalance"] = json!(empty_account);
     unspecified["pending"] = json!(pending);
     Ok(
         json!({"rows":rows,"dimBy":key,"unassigned":unspecified,"diff":diff.data("待核差额"),"missingBalanceReason":if missing{"无余额依据"}else{""},"dims":cat["dims"]}),

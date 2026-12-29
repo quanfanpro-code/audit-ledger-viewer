@@ -38,7 +38,7 @@ export type Amounts = {
 type Children = {
   rows: Amounts[]
   dimBy: string
-  unassigned: Amounts & { pending: boolean }
+  unassigned: Amounts & { pending: boolean; hasBalance?: boolean }
   diff: Amounts
   missingBalanceReason: string
   dims: string[]
@@ -199,7 +199,7 @@ export async function balanceRows(
     }
     group.rows.forEach((x) => add(x, 'aux'))
     if (
-      unassigned.pending ||
+      unassigned.hasBalance || unassigned.pending ||
       [
         unassigned.opening,
         unassigned.dr,

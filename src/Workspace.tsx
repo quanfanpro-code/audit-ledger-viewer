@@ -28,7 +28,6 @@ import {
   crossSummary,
   auxWidths,
   auxLink,
-  dimParts,
 } from './views/辅助账'
 
 import { Display, type useSettings, amountText } from './偏好'
@@ -1240,31 +1239,6 @@ function Pane({
     }
 
     if (query.page === '明细' && query.unassigned) {
-      const keys = data.colKeys!,
-        dim = query.unassigned,
-        columns = journalFields(query, accountList)
-      // 主账只保留未挂指定维度的真实分录，核对差额没有对应的分录。
-      data.rows = (await readAll(tabId, data)).flatMap((r, i) => {
-        const dims =
-          r.auxiliary ?? r[keys.indexOf('dims')].split(' 【辅助信息不一致')[0]
-        const assigned =
-          dim === '原始组合'
-            ? !!dims
-            : dimParts(dims).some((s) => s.startsWith(dim + ':'))
-        return assigned ? [] : [project(r, keys, columns, i)]
-      })
-      const total = (key: string) =>
-        Number(
-          decimal4(
-            data.rows!.reduce(
-              (sum, r) => sum + units4(r.raw![keys.indexOf(key)]),
-              0n,
-            ),
-          ),
-        )
-      data.count = data.rows.length
-      data.debit = total('dr')
-      data.credit = total('cr')
       data.note = '仅列未挂该维度的主账分录，逐笔余额沿用原账，待核差额不作分录'
     } else if (query.page === '明细' && query.monthly)
       data.rows = monthlyRows(
@@ -1715,7 +1689,7 @@ function Pane({
                 exactAux: true,
               }
             : {}),
-          exactCode: detail,
+          exactCode: detail || row.rowKind === 'unassigned',
           side: ['dr', '借方发生'].includes(field)
             ? '借'
             : ['cr', '贷方发生'].includes(field)
@@ -2028,7 +2002,9 @@ function Pane({
               navigate(
                 params.voucher
                   ? '凭证'
-                  : params.aux || params.auxKeys?.length || params.dimFilters?.length
+                  : params.aux ||
+                      params.auxKeys?.length ||
+                      params.dimFilters?.length
                     ? '辅助明细'
                     : '明细',
                 params,
@@ -2181,6 +2157,8 @@ function Pane({
                             'price',
                             'fx',
                             'rawp',
+                            'dim:一级编码',
+                            'dim:一级科目',
                             ...new Set(
                               accounts.flatMap((a) =>
                                 (a.dims ?? [])
@@ -2213,6 +2191,30 @@ function Pane({
                         </>
                       )}
                       {page !== '余额' && filter('aux', '辅助项目 · 空格组合')}
+                      {(page === '序时账' || page === '明细') && (
+                        <select
+                          aria-label="空辅助筛选"
+                          value={q.unassigned ?? ''}
+                          onChange={(e) =>
+                            update({
+                              unassigned: e.target.value || undefined,
+                              aux: '',
+                              dimFilters: [],
+                              monthly: false,
+                            })
+                          }
+                        >
+                          <option value="">不限辅助</option>
+                          <option value="原始组合">全部辅助为空</option>
+                          {[
+                            ...new Set(accounts.flatMap((a) => a.dims ?? [])),
+                          ].map((k) => (
+                            <option key={k} value={k}>
+                              未挂{k}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       {!isBalance && (
                         <>
                           {filter('number', '凭证字号')}

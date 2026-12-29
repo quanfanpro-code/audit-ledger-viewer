@@ -404,6 +404,7 @@ export const Reclass = withPeriods((p) => {
                     to: Math.max(from, point),
                     code: r.code,
                     exactCode: true,
+                    unassigned: r.unassigned || undefined,
                     aux: r.auxKey,
                     auxKeys: r.auxKeys,
                     auxPeriodKeys: r.auxKeys?.map((key) => [Math.floor(point / 100), key]),

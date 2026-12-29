@@ -2504,8 +2504,7 @@ fn 复核_三十七列表头与系统字段边界() {
         let b = Batch::new(&c,vec![sheet("账表",&header)]).unwrap();
         let fields = &b.cards[0].fields;
         assert_eq!(fields.len(),37);
-        assert!(fields[10].is_empty());
-        if prefix.starts_with("日期") { assert!(fields[11].is_empty()); }
+        if prefix.starts_with("日期") { assert_eq!(&fields[10..12],["一级编码","一级科目"]); } else { assert_eq!(fields[10],"科目级次"); }
         for (pair,key) in fields[prefix.split(',').count()..].chunks(2).zip(dims.split_whitespace()) {
             assert_eq!(pair, [format!("维度:{key}"), format!("维度:{key}")]);
         }

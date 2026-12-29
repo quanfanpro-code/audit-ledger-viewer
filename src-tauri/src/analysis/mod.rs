@@ -581,7 +581,7 @@ fn frame(
                 continue;
             }
             for key in ["source", "item"] {
-                let row = json!({"item":m[key],"code":m["code"],"name":m["object"],"aux":m["aux"],"auxKey":m["auxKey"],"auxKeys":m["auxKeys"],"exactAux":m["exactAux"],"dimFilters":m["dimFilters"],"from":y*100+1,"to":point.max(y*100+1),"amount":m["amount"],"why":format!("{point} 重分类 {} → {}",strv(&m["source"]),strv(&m["item"]))});
+                let row = json!({"item":m[key],"code":m["code"],"name":m["object"],"aux":m["aux"],"unassigned":m["unassigned"],"auxKey":m["auxKey"],"auxKeys":m["auxKeys"],"exactAux":m["exactAux"],"dimFilters":m["dimFilters"],"from":y*100+1,"to":point.max(y*100+1),"amount":m["amount"],"why":format!("{point} 重分类 {} → {}",strv(&m["source"]),strv(&m["item"]))});
                 let map = if point == to {
                     &mut source
                 } else {

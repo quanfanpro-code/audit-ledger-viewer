@@ -280,7 +280,7 @@ export function JournalTools({
       </select>
       {q.unassigned && (
         <button onClick={() => update({ unassigned: undefined })}>
-          未指定{q.unassigned} ×
+          {q.unassigned === '原始组合' ? '全部辅助为空' : '未挂' + q.unassigned} ×
         </button>
       )}
       {q.page === '明细' && !q.unassigned && (

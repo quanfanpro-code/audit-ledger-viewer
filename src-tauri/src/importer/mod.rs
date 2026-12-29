@@ -62,11 +62,24 @@ pub(crate) fn refresh_migrated_dims(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+// 同一科目仅接受唯一选择。现金流附加列不替代业务分户。
+pub(crate) fn preferences(c: &Connection, table: &str) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for r in sets(c,&format!("WITH ranked AS (
+        SELECT code,preferred,preference_rank,max(preference_rank) OVER(PARTITION BY code) best
+        FROM {table} WHERE preferred IS NOT NULL
+    ) SELECT code,min(preferred) FROM ranked WHERE preference_rank=best GROUP BY code HAVING count(DISTINCT preferred)=1"))?{
+        out.insert(r[0].clone(),r[1].clone());
+    }
+    Ok(out)
+}
+
 fn refresh_dimensions(
     c: &Connection,
     table: &str,
     scope: &str,
 ) -> Result<BTreeMap<String, Dimension>> {
+    let inherited = preferences(c, table)?;
     let mut review = BTreeMap::new();
     let mut kinds: HashMap<_, HashSet<String>> = HashMap::new();
     let mut stmt = c.prepare(&format!(
@@ -103,9 +116,24 @@ fn refresh_dimensions(
         let dims: String = r.get(4)?;
         let rule = rules.get(&key.1).map_or("", String::as_str);
         let types = &kinds[&key];
-        let (a, b) = parse::primary(&key.1, &name, &dims, rule, types.len());
+        let inherited_rule = inherited.get(&key.1).map_or("", String::as_str);
+        let chosen = if rule.is_empty() {
+            inherited_rule
+        } else {
+            rule
+        };
+        let (mut a, b) = parse::primary(&key.1, &name, &dims, chosen, types.len());
+        if !chosen.is_empty()
+            && !dims::parts(&dims).any(|s| s.split_once(':').is_some_and(|(k, _)| k == chosen))
+        {
+            a.clear()
+        }
         if table == "stage" {
-            let auto = parse::automatic(&key.1, &name, &dims, types.len());
+            let auto = if inherited_rule.is_empty() {
+                parse::automatic(&key.1, &name, &dims, types.len())
+            } else {
+                inherited_rule.to_owned()
+            };
             let item = review.entry(key.1).or_insert_with(|| Dimension {
                 name: name.clone(),
                 dims: BTreeSet::new(),
@@ -130,7 +158,7 @@ fn refresh_dimensions(
     for ((_, code), types) in kinds {
         if let Some(item) = review.get_mut(&code) {
             item.dims.extend(types);
-            item.attention |= item.dims.len() > 1;
+            item.attention |= item.dims.len() > 1 && !inherited.contains_key(&code);
         }
     }
     Ok(review)
@@ -226,6 +254,12 @@ impl Batch {
         self.org = db::setting(&tx, "单位")?;
         self.book = db::setting(&tx, "账簿")?;
         let mut known = true;
+        let mut org_code = db::setting(&tx, "公司编码")?;
+        for s in &self.sheets {
+            if let Some(h) = &s.handoff {
+                parse::single(&mut org_code, &h.meta["公司编码"])?;
+            }
+        }
         ensure!(self.cards.len() == self.sheets.len(), "工作表已改变");
         for card in &mut self.cards {
             card.error.clear();
@@ -344,9 +378,24 @@ impl Batch {
         tx.execute_batch(
             "CREATE INDEX temp.sp ON stage(k,p,code);
  CREATE INDEX temp.sraw ON stage(k,rawp,code);
- INSERT INTO scope SELECT DISTINCT k,p,rawp,firstp FROM stage WHERE k IN ('B','H');
  CREATE INDEX temp.sv ON stage(v);",
         )?;
+        // 只补同一来源、同一口径的级次明细。已列主行（包括零余额）始终优先。
+        let missing="by_level=1 AND (rawp,firstp,code) NOT IN (SELECT rawp,firstp,code FROM stage WHERE k='B')";
+        let (skip, _) = db::balance::aux_subtotals(&tx, "stage", missing)?;
+        tx.execute_batch(&format!("INSERT INTO stage(k,p,rawp,firstp,cover,included,code,name,src,line,opening,dr,cr,closing,
+            dims,main,party,enabled,memo,day,word,no,v,ref,qty,unit,price,fx,extra)
+            SELECT 'B',p,rawp,firstp,cover,included,code,max(name),src,min(line),
+            CASE WHEN count(opening)=count(*) THEN sum(opening) END,
+            CASE WHEN count(coalesce(dr,cr))=count(*) THEN sum(ifnull(dr,0)) END,
+            CASE WHEN count(coalesce(dr,cr))=count(*) THEN sum(ifnull(cr,0)) END,
+            CASE WHEN count(closing)=count(*) THEN sum(closing) END,
+            '','','','是','按原表辅助明细汇总','','','','','','','','','',''
+            FROM stage WHERE k='H' AND {missing} AND rowid NOT IN (SELECT value FROM json_each('{}'))
+            GROUP BY rawp,firstp,code
+            HAVING count(DISTINCT src)=1 AND count(DISTINCT json_array(cover,included))=1
+            AND count(DISTINCT line)=count(*) AND count(DISTINCT nullif(name,''))<=1;
+            INSERT INTO scope SELECT DISTINCT k,p,rawp,firstp FROM stage WHERE k IN ('B','H');",json!(skip)))?;
         self.dimensions = dimensions(&tx, "stage")?;
         let same = sets(
             &tx,
@@ -572,6 +621,15 @@ impl Batch {
         let affected = Self::select(&tx, mode, &self.summary["changes"])?;
         ensure!(!affected.is_empty(), "没有可补入的新期间，原账未变");
         let unmapped = 导入映射::save(&tx, &self.mapping, choices, defer, mode == "补新")?;
+        if let Some(code) = self
+            .sheets
+            .iter()
+            .filter_map(|s| s.handoff.as_ref())
+            .map(|h| &h.meta["公司编码"])
+            .find(|v| !v.is_empty())
+        {
+            db::put(&tx, "公司编码", code)?;
+        }
         db::put(&tx, "单位", &self.org)?;
         db::put(&tx, "账簿", &self.book)?;
         for (code, dim) in rules {

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "账表衔接测试.rs"]
+mod 衔接;
 #[path = "年度取数测试.rs"]
 mod 年度取数;
 #[path = "任意调整期测试.rs"]
@@ -43,7 +45,6 @@ fn fresh() -> Connection {
 }
 fn sheet(file: &str, s: &str) -> Sheet {
     Sheet {
-        hidden: 0,
         file: file.into(),
         sheet: "表一".into(),
         format: "CSV".into(),
@@ -52,6 +53,7 @@ fn sheet(file: &str, s: &str) -> Sheet {
             .lines()
             .map(|l| l.split(',').map(str::to_owned).collect())
             .collect(),
+        ..Default::default()
     }
 }
 const J: &str =

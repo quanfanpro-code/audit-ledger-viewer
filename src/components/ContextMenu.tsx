@@ -118,6 +118,10 @@ export type Source = {
   line: number
   labels: string[]
   row: string[]
+  choice?: [string, string]
+  metadata?: Record<string, string>
+  traceLabels?: string[]
+  trace?: string[][]
   members?: { line: number; row: string[] }[]
 }
 export function SourceDialog({
@@ -148,6 +152,37 @@ export function SourceDialog({
       <h3>
         {source.file} / {source.sheet}　第 {current.line} 行
       </h3>
+      {source.choice && <p>主辅助　{source.choice.join(' · ')}</p>}
+      {source.metadata && (
+        <details>
+          <summary>账表说明</summary>
+          {Object.entries(source.metadata).map(([k, v]) => (
+            <p key={k}>
+              {k}　{v}
+            </p>
+          ))}
+        </details>
+      )}
+      {source.trace?.length ? (
+        <details>
+          <summary>本科目原始辅助余额（只读，分维度查看）</summary>
+          {[...new Set(source.trace.map((r) => r[2]))].map((dim) => (
+            <details key={dim}>
+              <summary>{dim}</summary>
+              {source
+                .trace!.filter((r) => r[2] === dim)
+                .map((r, i) => (
+                  <p key={i}>
+                    {r
+                      .slice(3)
+                      .map((v, j) => source.traceLabels?.[j + 3] + ' ' + v)
+                      .join(' · ')}
+                  </p>
+                ))}
+            </details>
+          ))}
+        </details>
+      ) : null}
       {source.labels.map((s, i) => (
         <p key={i}>
           {s}　<span className="digits">{current.row?.[i]}</span>

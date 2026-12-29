@@ -1,0 +1,443 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn 级次混合与旧模板升级() {
+    let mut c = fresh();
+    let input = || {
+        vec![sheet("余额","期间,科目编码,科目级次,客户,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,1,,0,10,0,10\n202601,1122,,,0,4,0,4\n202601,1122,,,0,6,0,6")]
+    };
+    let b = Batch::new(&c, input()).unwrap();
+    let card = &b.cards[0];
+    let mut t: Value = serde_json::from_str(&importer::mapping::template(card).unwrap()).unwrap();
+    t[1]["科目级次"] = json!("");
+    t[2] = json!(1);
+    c.execute(
+        "INSERT INTO templates VALUES(?,?)",
+        rusqlite::params![card.sig, t.to_string()],
+    )
+    .unwrap();
+    let b = preview(&mut c, input());
+    assert_eq!(b.cards[0].fields[2], "科目级次");
+    assert_eq!(b.cards[0].aux_groups[0].lines, [3, 4]);
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(scalar(&c, "select count(*) from entries where k='H'"), 2);
+    let x = db::balance::aux_children(&c, "1122", 202601, 202601, "").unwrap();
+    assert_eq!(x["unassigned"]["pending"], false, "{x}");
+}
+#[test]
+fn 原生表级次无区分() {
+    for level in ["", "1"] {
+        let mut c = fresh();
+        save(&mut c,vec![sheet("余额",&format!("期间,科目编码,科目级次,客户,期末余额\n202601,1122,{level},,10\n202601,1122,{level},甲,10"))]);
+        assert_eq!(scalar(&c, "select count(*) from entries where k='H'"), 1);
+    }
+}
+#[test]
+fn 成对维度优先且主体隔离() {
+    let mut c = fresh();
+    let b = Batch::new(
+        &c,
+        vec![sheet(
+            "表",
+            "关联公司编码,关联公司名称,项目状态编码,项目状态名称,合同日期·编码,合同日期·名称",
+        )],
+    )
+    .unwrap();
+    for (pair, k) in b.cards[0]
+        .fields
+        .chunks(2)
+        .zip(["关联公司", "项目状态", "合同日期"])
+    {
+        assert_eq!(pair, vec![format!("维度:{k}"); 2]);
+    }
+    let mut b = Batch::new(
+        &c,
+        vec![
+            sheet(
+                "2026年_甲_科目余额表.xlsx",
+                "期间,科目编码,期末余额\n202601,1,10",
+            ),
+            sheet(
+                "2026年_乙_科目余额表.xlsx",
+                "期间,科目编码,期末余额\n202601,2,10",
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(b.preview(&mut c).is_err());
+}
+#[test]
+fn 未挂维度和全空分别联查() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("序时账","期间,凭证号,科目编码,借方金额,贷方金额,部门,客户\n202601,1,1122,1,0,,\n202601,1,1122,2,0,甲,\n202601,1,1122,4,0,,乙\n202601,1,1001,0,7,,")]);
+    for (key, n) in [("", 7), ("*", 1), ("客户", 3), ("部门", 5)] {
+        let q: Query =
+            serde_json::from_value(json!({"page":"序时账","code":"1122","missingDim":key}))
+                .unwrap();
+        assert_eq!(query(&c, &q).unwrap().dr, n * 10000);
+    }
+}
+#[test]
+fn 最完整组合与并列() {
+    let mut i = db::balance::AuxIndex::default();
+    for k in ["部门:甲", "部门:甲；业务项目:乙"] {
+        i.insert(2026, "1", k);
+    }
+    let ds = "部门:甲；业务项目:乙；客户:丙";
+    assert_eq!(
+        i.resolve(2026, "1", ds, |_| true),
+        Some("部门:甲；业务项目:乙")
+    );
+    i.insert(2026, "1", "部门:甲；客户:丙");
+    assert_eq!(i.resolve(2026, "1", ds, |_| true), None);
+}
+#[test]
+fn 上游成品() {
+    let Some(dir) = std::env::var_os("LEDGER_HANDOFF") else {
+        return;
+    };
+    let mut c = fresh();
+    let mut input = vec![];
+    for path in fs::read_dir(dir).unwrap() {
+        input.extend(read(&path.unwrap().path()).unwrap());
+    }
+    assert_eq!(input.len(), 2);
+    let b = preview(&mut c, input);
+    let original = b.sheets.iter().find(|s| s.sheet == "余额表").unwrap();
+    assert_eq!(original.trace.len(), 2);
+    assert_eq!(original.trace[1][2], "部门");
+    assert_eq!(
+        original.handoff.as_ref().unwrap().choices["112201"].0,
+        "客户"
+    );
+    assert_eq!(b.org, "示例主体");
+    assert_eq!(b.book, "总账");
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM entries WHERE k='H'"), 2);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='J' AND top_code='1122' AND top_name='应收账款'"
+        ),
+        2
+    );
+    let id = scalar(&c, "select src from entries where k='H' limit 1");
+    let stored = importer::raw(&c, id).unwrap().0;
+    assert_eq!(stored.trace[1][11], "8");
+    assert_eq!(
+        scalar(
+            &c,
+            "select count(*) from entries where code='112201' and k='J' and main='' and dims<>''"
+        ),
+        1
+    );
+    let x = db::balance::aux_children(&c, "112201", 202601, 202601, "").unwrap();
+    assert_eq!(x["dimBy"], "客户");
+    assert_eq!(x["unassigned"]["dr"], "6.00", "{x}");
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE code='112201' AND main='待核'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn 本机分组核验() {
+    let Some(file) = std::env::var_os("LEDGER_BATCH") else {
+        return;
+    };
+    let batches: Vec<Vec<PathBuf>> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let load = |files: &[PathBuf]| {
+        files
+            .iter()
+            .flat_map(|p| read(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut c = fresh();
+    let mut mixed = Batch::new(&c, load(&[batches[0][0].clone(), batches[1][0].clone()])).unwrap();
+    assert!(mixed
+        .preview(&mut c)
+        .unwrap_err()
+        .to_string()
+        .contains("单体"));
+    std::thread::scope(|s| {
+        for (i, files) in batches.iter().enumerate() {
+            s.spawn(move||{
+ println!("开始组{i}");
+ let file=std::env::temp_dir().join(path("auditbook").file_name().unwrap());
+ let mut c=db::open(&file).unwrap();
+ let input=load(files);
+ assert_eq!(input.len(),if i==3{4}else{2});
+ let b=preview(&mut c,input);
+ println!("完成预览组{i}");
+ println!("组{i}主维度待核 {}",scalar(&c,"SELECT count(*) FROM stage WHERE main='待核'"));
+ let mut ps=b.cards.iter().filter(|k|k.kind=="B").map(|k|k.period.clone()).collect::<Vec<_>>();
+ ps.sort();
+ assert_eq!(ps,[vec!["202611"],vec!["202610"],vec!["202611"],vec!["202512","202612"]][i]);
+ b.commit(&mut c,"更新").unwrap();
+ let n=|k|scalar(&c,&format!("select count(*) from entries where k='{k}'"));
+ println!("组{i} {ps:?} 主{} 辅{} 逐笔{} {:?}",n("B"),n("H"),n("J"),sets(&c,"SELECT item,status,count(*) FROM issues GROUP BY item,status").unwrap());
+ if i<2 {assert_eq!((n("B"),n("H")),[(549,5097),(83,906)][i]);}
+ let unbalanced=scalar(&c,"WITH h AS (select rawp,firstp,code,sum(opening) o,sum(dr) d,sum(cr) t,sum(closing) x from entries where k='H' group by rawp,firstp,code) select count(*) from h join entries b using(rawp,firstp,code) where b.k='B' and (b.opening is not h.o or b.dr is not h.d or b.cr is not h.t or b.closing is not h.x)");
+ assert_eq!(unbalanced,0);
+ if i==1{assert_eq!(scalar(&c,"select count(*) from entries where k='H' and code='1801' and line between 400 and 402"),3);}
+ if i==2{assert_eq!(scalar(&c,"select count(*) from entries where k='H' and dims like '%未列明辅助项目%'"),6);}
+ for p in ps{
+ let to=p.parse::<i64>().unwrap();let year=to/100;let from=year*100+1;
+ let a=json!({"from":from,"to":to,"first":year,"last":year,"kind":1});
+ let bal=query(&c,&Query{from,to,..q("余额")}).unwrap();
+ assert!(bal.len()>0);
+ assert_eq!(bal.meta["fullTotals"]["balanced"],true,"组{i}试算不平");
+ assert!(query(&c,&Query{from,to,..q("体检")}).unwrap().len()>0);
+ let r=reports::run(&mut c,&a).unwrap();
+ println!("报表组{i} {to} 检查 {} 未映射 {} 提示数 {}",r["checks"],r["pending"].as_array().map_or(0,Vec::len),r["warnings"].as_array().map_or(0,Vec::len));
+ assert!(!r["balance"].is_null()&&!r["income"].is_null());
+ assert!(r["checks"].as_array().unwrap().iter().all(|x|x[6]=="0.00"),"{}",r["checks"]);
+ assert_eq!(scalar(&c,"select count(*) from closing where why like '%待核%'"),0);
+ assert!(!r["warnings"].as_array().unwrap().iter().any(|s|s.as_str().unwrap().contains("资产负债表不平")));
+ assert!(!analysis::Suite::build(&mut c,&a).unwrap().sheets.is_empty());
+ assert!(!monthly::read(&c,&a).unwrap().is_null());
+ let empty=sets(&c,&format!("SELECT code,dr,cr FROM entries WHERE k='H' AND (dims='' OR dims='未拆分:未列明辅助项目') AND p={to} ORDER BY code")).unwrap();
+ if i<=2{assert_eq!(empty.len(),6);}
+ for row in empty{
+ let code=&row[0];
+ let x=db::balance::aux_children(&c,code,from,to,"").unwrap();
+ assert_eq!(db::balance::catalog(&c,code).unwrap()[code]["hasAux"],true);
+ let key=x["unassigned"]["missingDim"].as_str().unwrap_or("");
+ let query_args:Query=serde_json::from_value(json!({"from":from,"to":to,"code":code,"exactCode":true,"page":"序时账","missingDim":key})).unwrap();
+ let t=query(&c,&query_args).unwrap();
+ let detail=query(&c,&Query{page:"明细".into(),..query_args}).unwrap();
+ assert_eq!((t.len(),t.dr,t.cr),(detail.len(),detail.dr,detail.cr));
+ println!("空分户 {code} {key} {} {} {} 差额{}",t.len(),t.dr,t.cr,x["diff"]);
+ assert_ne!(key,"");
+ assert_eq!(x["unassigned"]["pending"],false,"{}",x["diff"]);
+ assert_eq!(importer::parse::amount(x["unassigned"]["dr"].as_str().unwrap()).unwrap().unwrap() as i128,t.dr);
+ assert_eq!(importer::parse::amount(x["unassigned"]["cr"].as_str().unwrap()).unwrap().unwrap() as i128,t.cr);
+ assert_eq!((t.dr,t.cr),(row[1].parse().unwrap(),row[2].parse().unwrap()));
+ if let Some(n)=match code.as_str(){"1801.01.01"=>Some(1),"1801.02.01"=>Some(46),"1801.02.03"=>Some(27),"1801.02.99"=>Some(10),"630199"=>Some(5),"640302"|"640303"|"640304"=>Some(13),"640310"|"671199"=>Some(2),_=>None}{assert_eq!(t.len(),n);}
+ }
+ }
+ });
+        }
+    });
+}
+
+#[test]
+fn 空往来保留来源且不虚构客户() {
+    let mut c = fresh();
+    save(&mut c,vec![
+ sheet("余额","期间,科目编码,科目名称,科目级次,客户名称,期初余额,借方发生额,贷方发生额,期末余额\n202501,1122,应收账款,1,,0,0,30,-30\n202501,1122,应收账款,,甲,0,0,10,-10\n202501,1122,应收账款,,,0,0,20,-20"),
+ sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方,客户名称,部门名称\n20250101,1,1122,应收账款,,10,甲,\n20250101,1,1122,应收账款,,20,,乙\n20250101,1,1002,银行存款,30,,,")]);
+    let a = json!({"from":202501,"to":202501,"reclass":true});
+    let r = reports::run(&mut c, &a).unwrap();
+    let row = r["detail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["available"] == "20.00")
+        .unwrap();
+    assert_eq!(row["object"], "");
+    assert_eq!(row["origin"][1], 4);
+    assert_eq!(row["unassigned"], "客户");
+    assert_eq!(row["pending"], true);
+}
+#[test]
+fn 空辅助调整期及无编码全称() {
+    let mut c = fresh();
+    let mut input = vec![];
+    for (p, op, d, x) in [
+        (202512, 0, 10, 10),
+        (202513, 10, 3, 13),
+        (202601, 13, 0, 13),
+    ] {
+        let name = if p == 202601 {
+            "服务 二组"
+        } else {
+            "服务 一组"
+        };
+        input.push(sheet("余额",&format!("期间,科目编码,科目名称,科目级次,客户编码,客户名称,期初余额,借方发生额,贷方发生额,期末余额\n{p},1122,应收账款,1,,,{op},0,0,{op}\n{p},1122,应收账款,,,,{op},{d},0,{x}\n{p},1122,应收账款,,,{name},0,0,{d},-{d}")));
+    }
+    let mut b = Batch::new(&c, input).unwrap();
+    b.cards[0].cover = "12".into();
+    b.preview(&mut c).unwrap();
+    b.commit(&mut c, "更新").unwrap();
+    let keys = sets(
+        &c,
+        "SELECT json_extract(evidence,'$.object') FROM issues WHERE item='辅助跨年衔接'",
+    )
+    .unwrap();
+    assert!(keys.iter().any(|r| r[0].contains("服务 一组")), "{keys:?}");
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='辅助跨年衔接' AND json_extract(evidence,'$.object')='' AND status='有差异'"),0);
+}
+#[test]
+fn 空分户与非空分户同额不得剔除() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目级次,客户,期初余额,借方发生额,贷方发生额,期末余额\n202601,1122,1,,0,20,0,20\n202601,1122,,甲,0,10,0,10\n202601,1122,,,0,10,0,10")]);
+    assert_eq!(
+        scalar(
+            &c,
+            "select count(*) from issues where item='辅助余额核对' and status='已相符'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn 旧成品优先业务分户并保留其他维度() {
+    let mut c = fresh();
+    save(&mut c,vec![
+ sheet("余额","期间,科目编码,科目级次,辅助核算编码,辅助核算名称,部门编码,部门名称,借方发生额,期末余额\n202601,6603,1,,,,,12,12\n202601,6603,,,,,甲,10,10\n202601,6603,,,,,,2,2"),
+ sheet("序时账","期间,科目编码,凭证号,辅助核算编码,辅助核算名称,部门编码,部门名称,主表项目编码,主表项目名称,借方金额,贷方金额\n202601,6603,1,,收款,,甲,,收款,10,0\n202601,6603,1,,收款,,,,收款,2,0\n202601,1001,1,,,,,,,0,12")]);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='J' AND code='6603' AND main='甲'"
+        ),
+        1
+    );
+    assert_eq!(scalar(&c,"SELECT count(*) FROM entries WHERE k='J' AND code='6603' AND main='' AND dims='主表项目:收款'"),1);
+    db::put(&c, "rule:6603", "主表项目").unwrap();
+    importer::dimensions(&c, "entries").unwrap();
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='J' AND code='6603' AND main='收款'"
+        ),
+        2
+    );
+}
+#[test]
+fn 交接元信息有误时阻断() {
+    let mut w = rust_xlsxwriter::Workbook::new();
+    for name in ["余额表", "账表说明"] {
+        let s = w.add_worksheet();
+        s.set_name(name).unwrap().write(0, 0, "错列").unwrap();
+        if name == "账表说明" {
+            s.set_hidden(true);
+        }
+    }
+    let p = path("xlsx");
+    w.save(&p).unwrap();
+    assert!(read(&p).err().unwrap().to_string().contains("账表说明"));
+}
+
+#[test]
+fn 损益分户不受现金流附加维度干扰() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("序时账","期间,凭证号,科目编码,科目名称,借方金额,贷方金额,部门名称,主表项目编码,主表项目名称\n202601,1,6602,管理费用,10,0,甲,01,支付\n202601,1,1002,银行存款,0,10,,,\n202601,2,6602,管理费用,0,10,甲,,\n202601,2,4103,本年利润,10,0,,,")]);
+    assert_eq!(
+        scalar(
+            &c,
+            "select count(*) from closing where why='期间损益结转核平'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &c,
+            "select count(*) from entries where dims like '%主表项目:%'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn 同科目单列空缺不得推翻已匹配的主辅助() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目级次,辅助核算编码,辅助核算名称,部门编码,部门名称,业务项目编码,业务项目名称,期末余额\n202601,5101,1,,,,,,,12\n202601,5101,,,项目甲,,,,项目甲,10\n202601,5101,,,,,部门乙,,,2")]);
+    assert_eq!(
+        scalar(
+            &c,
+            "select count(*) from entries where k='H' and dims='部门:部门乙' and main=''"
+        ),
+        1
+    );
+    assert_eq!(
+        db::balance::catalog(&c, "5101").unwrap()["5101"]["auto"],
+        "业务项目"
+    );
+}
+
+#[test]
+fn 仅缺主行的科目按已证实明细汇总() {
+    let mut c = fresh();
+    let b=preview(&mut c,vec![sheet("余额","期间,科目编码,科目级次,客户,期初余额,借方发生额,贷方发生额,期末余额\n202601,1001,1,,0,0,12,-12\n202601,1122,,甲,0,10,0,10\n202601,1122,,,0,2,0,2")]);
+    let x = b.summary["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x[0] == "B")
+        .unwrap();
+    assert_eq!(x[3], "12.0000");
+    b.commit(&mut c, "更新").unwrap();
+    assert_eq!(scalar(&c, "select count(*) from entries where k='H'"), 2);
+    let t = query(&c, &q("余额")).unwrap();
+    assert_eq!(t.meta["fullTotals"]["balanced"], true);
+}
+#[test]
+fn 辅助明细只查全部空不依赖余额表() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202601, 10)]);
+    let t = query(
+        &c,
+        &Query {
+            missing_dim: "原始组合".into(),
+            ..q("辅助明细")
+        },
+    )
+    .unwrap();
+    assert_eq!((t.len(), t.cr), (1, 100000));
+}
+
+#[test]
+fn 旧占位的空分户只计一次() {
+    let mut c = fresh();
+    save(&mut c,vec![
+ sheet("余额","期间,科目编码,科目级次,辅助核算编码,辅助核算名称,部门编码,部门名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,6603,1,,,,,0,12,0,12\n202601,6603,,,甲,,甲,0,10,0,10\n202601,6603,,,未列明辅助项目,,,0,2,0,2"),
+ sheet("序时账","期间,科目编码,凭证号,辅助核算编码,辅助核算名称,部门编码,部门名称,借方金额,贷方金额\n202601,6603,1,,甲,,甲,10,0\n202601,6603,1,,,,,2,0\n202601,1001,1,,,,,0,12")]);
+    let x = db::balance::aux_children(&c, "6603", 202601, 202601, "").unwrap();
+    assert_eq!(x["unassigned"]["pending"], false, "{x}");
+    assert_eq!(x["unassigned"]["dr"], "2.00", "{x}");
+}
+
+#[test]
+fn 空交接表不能绕过校验() {
+    let mut w = rust_xlsxwriter::Workbook::new();
+    w.add_worksheet()
+        .set_name("余额表")
+        .unwrap()
+        .write(0, 0, "科目编码")
+        .unwrap();
+    w.add_worksheet()
+        .set_name("账表说明")
+        .unwrap()
+        .set_hidden(true);
+    let p = path("xlsx");
+    w.save(&p).unwrap();
+    assert!(read(&p).is_err());
+}
+
+#[test]
+fn 交接表校验主体与调整范围() {
+    let Some(dir) = std::env::var_os("LEDGER_HANDOFF") else {
+        return;
+    };
+    let mut c = fresh();
+    let mut s = read(&PathBuf::from(dir).join("序时账.xlsx"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.file = "2026年_示例主体_序时账.xlsx".into();
+    let meta = &mut s.handoff.as_mut().unwrap().meta;
+    meta.insert("公司名称".into(), String::new());
+    meta.insert("含调整期".into(), "是".into());
+    meta.insert("调整期范围".into(), "202614".into());
+    meta.insert("截止期间".into(), "202614".into());
+    s.rows[1][12] = "202613".into();
+    let mut b = Batch::new(&c, vec![s]).unwrap();
+    assert_eq!(b.cards[0].org, "示例主体");
+    assert!(b.preview(&mut c).is_err());
+}

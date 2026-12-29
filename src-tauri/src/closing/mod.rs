@@ -390,6 +390,13 @@ fn candidate(r: &[Line]) -> bool {
 
 fn aux_key(ds: &str) -> String {
     crate::importer::dims::parts(ds)
+        // 现金流附加信息不参与损益分户结清判断，原始分录仍完整保留。
+        .filter(|v| {
+            !matches!(
+                v.split_once(':').map(|x| x.0),
+                Some("主表项目" | "补充资料")
+            )
+        })
         .map(|v| {
             if let Some((key, _)) = v.split_once(' ') {
                 if key
@@ -489,7 +496,7 @@ fn settled(
         detail.0 += n;
         if candidates.contains(&row.get::<_, i64>(2)?) {
             touched.insert(code);
-            b.summary |= ds.is_empty();
+            b.summary |= key.is_empty();
             b.closing_keys.insert(key);
         } else {
             b.business |= n != 0;

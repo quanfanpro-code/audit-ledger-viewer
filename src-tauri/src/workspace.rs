@@ -484,6 +484,10 @@ impl Session {
                         old.push(card);
                     }
                 }
+                ensure!(
+                    !sheets.is_empty(),
+                    "所选文件没有可导入的账表，清洗核对表已跳过"
+                );
                 self.batch = Batch::new(c, sheets)?;
                 for (i, card) in old.into_iter().enumerate() {
                     let mut current = mapping::identify(
@@ -563,7 +567,7 @@ impl Session {
                 let tx = c.transaction()?;
                 if let Some(v) = a["mapping"].as_str() {
                     let mut template: mapping::Template = serde_json::from_str(v)?;
-                    template.2 = 1;
+                    template.2 = 2;
                     tx.execute(
                         "INSERT OR REPLACE INTO templates VALUES(?,?)",
                         [key, &serde_json::to_string(&template)?],
@@ -576,11 +580,23 @@ impl Session {
             }
             "source" => {
                 let (s, card) = importer::raw(c, id)?;
+                let code = card
+                    .fields
+                    .iter()
+                    .position(|k| k == "科目编码")
+                    .and_then(|i| s.rows.get(index.checked_sub(1)?)?.get(i));
+                let trace = s
+                    .trace
+                    .iter()
+                    .skip(1)
+                    .filter(|r| code.is_some() && r.first() == code)
+                    .collect::<Vec<_>>();
+                let choice = code.and_then(|k| s.handoff.as_ref()?.choices.get(k));
                 let members=card.aux_groups.iter().find(|g|g.lines.contains(&(index as i64))).map(|g|
                     g.lines.iter().map(|&line|json!({"line":line,"row":s.rows.get((line as usize).saturating_sub(1))})).collect::<Vec<_>>()
                 );
                 Ok(
-                    json!({"labels":card.labels,"row":s.rows.get(index.saturating_sub(1)),"file":s.file,"sheet":s.sheet,"line":index,"members":members}),
+                    json!({"labels":card.labels,"row":s.rows.get(index.saturating_sub(1)),"file":s.file,"sheet":s.sheet,"line":index,"members":members,"trace":trace,"traceLabels":s.trace.first(),"choice":choice,"metadata":s.handoff.as_ref().map(|h|&h.meta)}),
                 )
             }
             "voucherNav" | "voucherAt" => {

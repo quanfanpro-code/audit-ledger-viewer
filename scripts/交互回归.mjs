@@ -234,7 +234,7 @@ before(async () => {
               dims: ['客户', '项目'],
               dimBy: a.dimBy || '客户',
               rows: a.dimBy === '原始组合' ? window.branchRows : [],
-              unassigned: { pending: false },
+              unassigned: window.blankAccount ?? { pending: false },
               diff: {},
             }
           if (op === 'accountNames') return window.directory ?? window.subjects ?? []
@@ -3080,5 +3080,43 @@ test('第二批 月间待核保留借贷发生、待核金额和凭证联查', a
     assert.equal(await page.evaluate(() => link.code), '6001')
   } finally {
     await page.evaluate(() => { window.subjects = window.trendReport = undefined })
+  }
+})
+
+test('空辅助展开与筛选区分未挂客户和全部为空', async () => {
+  try {
+    await page.evaluate(async () => {
+      window.branchRows = []
+      window.blankAccount = {
+        hasBalance: true,
+        pending: false,
+        name: '未指定客户',
+        dr: '0',
+        cr: '0',
+        opening: '0',
+        closing: '0',
+      }
+      await ledger({ page: '余额' })
+    })
+    await page.getByLabel('展开 1122').click()
+    await page.locator('[data-row="1"] [data-field="name"]').dblclick()
+    await page.waitForFunction(() => view.q.page === '明细')
+    const q = await page.evaluate(
+      () =>
+        calls.findLast((x) => x.op === 'query' && x.a.q.page === '明细').a.q,
+    )
+    assert.deepEqual(
+      [q.code, q.exactCode, q.unassigned],
+      ['1122', true, '客户'],
+    )
+    await page.getByRole('button', { name: /更多筛选/ }).click()
+    await page.getByLabel('空辅助筛选').selectOption('原始组合')
+    await page.waitForFunction(() => view.q.unassigned === '原始组合')
+    await page.getByLabel('空辅助筛选').selectOption('')
+    await page.waitForFunction(() => !view.q.unassigned)
+  } finally {
+    await page.evaluate(() => {
+      window.branchRows = window.blankAccount = undefined
+    })
   }
 })

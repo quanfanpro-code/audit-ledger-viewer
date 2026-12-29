@@ -164,6 +164,9 @@ fn fill_pairs(card: &mut Card, legacy: bool) {
     }
 }
 pub fn field(s: &str) -> String {
+    if matches!(s, "科目级次" | "一级编码" | "一级科目") {
+        return s.to_owned();
+    }
     let has = |parts: &[&str]| parts.iter().any(|p| s.contains(p));
     let f = if has(&[
         "科目编码",
@@ -419,7 +422,7 @@ pub fn template(card: &Card) -> Result<String> {
             .cloned()
             .zip(card.fields.clone())
             .collect::<BTreeMap<_, _>>(),
-        1,
+        2,
     ))?)
 }
 pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: bool) -> Result<Card> {
@@ -431,7 +434,9 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         ..Default::default()
     };
     let clean = |s: &str| s.replace([' ', '\n', '\r', '　', '\t'], "");
-    let head = if start > 0 {
+    let head = if s.handoff.is_some() {
+        0
+    } else if start > 0 {
         start - 1
     } else {
         s.rows
@@ -459,7 +464,9 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     };
     ensure!(head < s.rows.len(), "表头超出范围");
     let mut n = 1;
-    if depth == 0 {
+    if s.handoff.is_some() {
+        n = 1;
+    } else if depth == 0 {
         while n < 4
             && s.rows.get(head + n).is_some_and(|r| {
                 // 期初、期末方向列都写“贷方”或“借方”时，首行数据不能吞作表头。
@@ -540,12 +547,18 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     }
     let mut seen = HashSet::new();
     for (i, v) in labels.iter_mut().enumerate() {
-        card.fields.push(field(v));
+        card.fields.push(String::new());
         if v.is_empty() || !seen.insert(v.clone()) {
             *v = format!("{v}#{}", i + 1)
         }
     }
     card.labels = labels;
+    paired_headers(&mut card);
+    for (label, f) in card.labels.iter().zip(&mut card.fields) {
+        if f.is_empty() {
+            *f = field(label.split('#').next().unwrap_or(label));
+        }
+    }
     card.sample = s
         .rows
         .iter()
@@ -636,6 +649,45 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     let mut sorted = card.labels.clone();
     sorted.sort();
     card.sig = serde_json::to_string(&(if aux { "辅" } else { "主" }, sorted))?;
+    if let Some(cap) = Regex::new(r"^\d{4}年_(.+)_(?:科目余额表|序时账)\.xlsx$")?.captures(&s.file)
+    {
+        super::parse::single(&mut card.org, &cap[1])?;
+    }
+    if let Some(h) = &s.handoff {
+        ensure!(head == 0 && n == 1, "账表说明的表头位置不符");
+        card.fields = h.fields.clone();
+        card.kind = if s.sheet == "序时账" { "J" } else { "B" }.into();
+        if !h.meta["公司名称"].is_empty() {
+            card.org = h.meta["公司名称"].clone();
+        }
+        card.book = h.meta["账簿名称"].clone();
+        card.year = h.meta["年度"].clone();
+        if card.year.contains('-') {
+            card.year.clear();
+        }
+        card.period = String::new();
+        card.cover.clear();
+        card.cumulative = card.fields.iter().any(|s| s == "累计借");
+        card.year_start = card.cumulative;
+        if card.kind == "B" {
+            card.period = h.meta["截止期间"].clone();
+            if card.cumulative && card.period.get(4..).is_some_and(|m| m > "12") {
+                card.period.replace_range(4.., "12");
+            }
+            card.cover = match h.meta["含调整期"].as_str() {
+                "是" => h.meta["调整期范围"].clone(),
+                "否" => "12".into(),
+                _ => String::new(),
+            };
+        }
+        card.dimension_note.clear();
+        card.warning.clear();
+        if matches!(h.meta["金额精度"].as_str(), "5" | "6") {
+            card.warning = "原表精度超过四位，入账按四位小数舍入，原值保留在来源行。".into();
+        }
+        card.known = true;
+        return Ok(card);
+    }
     if !auto {
         let old: Option<String> = c
             .query_row(
@@ -653,6 +705,18 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
                 .map(|s| map.get(s).cloned().unwrap_or_default())
                 .collect();
             card.known = true;
+            card.dimension_note.clear();
+            if version < 2 {
+                for (label, f) in card.labels.iter().zip(&mut card.fields) {
+                    if f.is_empty()
+                        && matches!(label.as_str(), "科目级次" | "一级编码" | "一级科目")
+                    {
+                        *f = label.clone();
+                        card.dimension_note
+                            .push_str(&format!("旧模板已补齐{label}。"));
+                    }
+                }
+            }
             if version == 0 {
                 paired_headers(&mut card);
             }

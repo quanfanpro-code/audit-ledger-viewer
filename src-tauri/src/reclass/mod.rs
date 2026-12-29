@@ -172,6 +172,7 @@ pub fn apply(
     let mut out = vec![];
     let mut used = BTreeSet::new();
     let mut granularities = BTreeMap::new();
+    let catalog = balance::catalog(c, "")?;
     for g in cfg.groups.iter().filter(|g| g.on) {
         ensure!(matches!(g.dir, -1 | 1), "请选择余额方向");
         let dest = target(&g.target, cat, local, g.dir)?;
@@ -201,7 +202,17 @@ pub fn apply(
                 block(dest);
                 continue;
             }
-            let main = crate::db::setting(c, &format!("rule:{code}"))?;
+            let mut main = crate::db::setting(c, &format!("rule:{code}"))?;
+            if main.is_empty() {
+                if let Some(auto) = catalog
+                    .get(code)
+                    .and_then(|v| v["auto"].as_str())
+                    .filter(|k| crate::importer::parse::party_kind(k))
+                {
+                    main = auto.to_owned();
+                }
+            }
+            let mut blanks = BTreeMap::new();
             if let Some(prev) = granularities.insert((code, g.dir), contract) {
                 ensure!(
                     prev == contract,
@@ -273,7 +284,18 @@ pub fn apply(
                         })
                     })
                     .unwrap_or(party);
-                let obj = if contract {
+                let blank = dims.is_empty()
+                    || !dims.contains('；')
+                        && dims
+                            .split_once(':')
+                            .is_some_and(|(_, v)| v == "未列明辅助项目");
+                let obj = if blank {
+                    let src = a[14].parse::<i64>().unwrap_or_default();
+                    let line = a[15].parse::<i64>().unwrap_or_default();
+                    let key = json!(["空辅助", src, line]).to_string();
+                    blanks.insert(key.clone(), [src, line]);
+                    key
+                } else if contract {
                     format!("{} / {}", dims::decode(party), dims::decode(id))
                 } else if let Some((identity, _)) =
                     aliases.get(&format!("{}:{}", p / 100, dims::decode(qualified)))
@@ -298,7 +320,7 @@ pub fn apply(
                 let row = objects.entry(obj).or_default();
                 row.0 += i128::from(n);
                 sum += i128::from(n);
-                row.2 |= contract && (id.is_empty() || party.is_empty());
+                row.2 |= blank || contract && (id.is_empty() || party.is_empty());
                 if let Some(tax) = part(dims, &["增值税", "税额"]) {
                     row.1 = Some(row.1.unwrap_or(0) + i128::from(val(tax)?))
                 }
@@ -307,7 +329,7 @@ pub fn apply(
                 }
             }
             let mut missing_aux = false;
-            if !contract && !has_party || objects.is_empty() {
+            if !contract && !has_party && blanks.is_empty() || objects.is_empty() {
                 missing_aux = !has_aux && c.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM entries WHERE k='B' AND code=? AND p BETWEEN ? AND ? AND enabled IN ('是','启用','1'))"
                 )?.query_row(params![code, p / 100 * 100 + 1, if q.to%100==12 {q.to+87} else {q.to}], |row| row.get::<_,bool>(0))?;
@@ -448,7 +470,19 @@ pub fn apply(
                     "{code} {obj} 累计转出超过原可转余额"
                 );
                 let included = !pending && edit["include"].as_bool().unwrap_or(true);
-                let source=c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (min(p,p/100*100+12)<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?;
+                let blank = blanks.get(&obj);
+                let unassigned = blank.map(|_| {
+                    if crate::importer::parse::party_kind(&main) {
+                        main.as_str()
+                    } else {
+                        "原始组合"
+                    }
+                });
+                let source = if let Some(row) = blank {
+                    Some(*row)
+                } else {
+                    c.query_row("SELECT src,line FROM entries WHERE k IN ('H','B') AND code=?1 AND p/100=?2 AND (min(p,p/100*100+12)<=?3 OR firstp=?3+1) AND (k='B' OR instr(dims,?4)>0) ORDER BY k='H' DESC,p DESC,id LIMIT 1",params![code,p/100,p,aux_filter],|r|Ok([r.get::<_,i64>(0)?,r.get::<_,i64>(1)?])).optional()?
+                };
                 if pending {
                     block(to);
                     warnings.insert(format!(
@@ -468,7 +502,7 @@ pub fn apply(
                         crate::reports::put(t, "其他流动负债", tax)?;
                     }
                 }
-                out.push(json!({"id":key,"legacyId":legacy_id,"point":p,"group":g.group,"code":code,"source":r.item,"object":obj,"aux":dims::decode(&aux_filter),"auxKey":aux_filter,"auxKeys":keys,"exactAux":!keys.is_empty(),"dimFilters":[],"target":chosen,"item":to,"dir":g.dir,"available":money(available),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
+                out.push(json!({"id":key,"legacyId":legacy_id,"point":p,"group":g.group,"code":code,"source":r.item,"object":if blank.is_some(){""}else{&obj},"unassigned":unassigned,"aux":if blank.is_some(){String::new()}else{dims::decode(&aux_filter).into_owned()},"auxKey":if blank.is_some(){""}else{&aux_filter},"auxKeys":if blank.is_some(){json!([])}else{json!(keys)},"exactAux":blank.is_none()&&!keys.is_empty(),"dimFilters":[],"target":chosen,"item":to,"dir":g.dir,"available":money(available),"tax":vat.map(money),"amount":money(amt),"include":included,"pending":pending,"manual":data.is_some(),"origin":source}));
             }
         }
     }

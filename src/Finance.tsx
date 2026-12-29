@@ -39,6 +39,7 @@ type Source = {
   amount: string
   why: string
   aux?: string
+  unassigned?: string
   auxKey?: string
   auxKeys?: string[]
   businessOnly?: boolean
@@ -2380,6 +2381,7 @@ export function Finance({
                         code: s.code,
                         exactCode: true,
                         aux: s.auxKey || (s.dimFilters?.length ? '' : (s.aux ?? '')),
+                        unassigned: s.unassigned || undefined,
                         auxKeys: s.auxKeys,
                         businessOnly: s.businessOnly,
                         exactAux: s.exactAux,

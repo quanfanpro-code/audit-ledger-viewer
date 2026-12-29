@@ -268,7 +268,7 @@ fn adjustment_match() -> String {
     let child = super::balance::CHILD_SQL;
     format!(
         "j.kind=b.k AND (j.code=b.code OR ({child}))
-        AND (b.k='B' OR b.dims='' OR b.dims=j.dims OR NOT EXISTS(
+        AND (b.k='B' OR b.dims=j.dims OR b.dims!='' AND NOT EXISTS(
             SELECT 1 FROM json_each('['||replace(json_quote(b.dims),'；','\",\"')||']') d
             WHERE instr('；'||j.dims||'；','；'||d.value||'；')=0))"
     )
@@ -286,19 +286,19 @@ fn adjustment_sources(c: &Connection, dec: i64, end: i64) -> Result<String> {
     };
     let leaves = super::balance::aux_leaves(c, &format!("({period}) AND firstp=p"))?;
     Ok(format!("WITH journals AS (
-        SELECT 'B' kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,NULL opening,NULL closing
+        SELECT 'B' kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,NULL opening,NULL closing,pairs
         FROM entries WHERE k='J' AND {period}
         UNION ALL
-        SELECT 'H',p,code,rawp,dr,cr,{dims},day,v,memo,ref,name,qty,unit,price,fx,src,line,NULL,NULL
+        SELECT 'H',p,code,rawp,dr,cr,{dims},day,v,memo,ref,name,qty,unit,price,fx,src,line,NULL,NULL,pairs
         FROM entries WHERE {period} AND ({aux})
     ), raw_sheets AS (
         SELECT * FROM entries WHERE k IN ('B','H') AND {period} AND cover>=0 AND firstp=p
         AND (coalesce(dr,cr) IS NOT NULL OR opening IS NOT NULL AND closing IS NOT NULL)
     ), sheets AS (
-        SELECT k,k kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,opening,closing
+        SELECT k,k kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,opening,closing,pairs
         FROM raw_sheets h WHERE 1=1 {leaves}
     ), standalone AS (
-        SELECT kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,opening,closing
+        SELECT kind,p,code,rawp,dr,cr,dims,day,v,memo,ref,name,qty,unit,price,fx,src,line,opening,closing,pairs
         FROM sheets b WHERE NOT EXISTS(SELECT 1 FROM journals j WHERE j.rawp=b.rawp AND {matches})
         AND NOT EXISTS(SELECT 1 FROM sheets j WHERE j.rawp=b.rawp AND j.code<>b.code AND {matches})
     ), totals AS (
@@ -1361,20 +1361,49 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             } else {
                 "跨年衔接"
             };
-            let object = |yr: i64, dims: &str| {
-                dims::parts(dims)
-                    .map(|part| {
-                        if let Some((id, _)) = aliases.get(&format!("{yr}:{}", dims::decode(part)))
-                        {
-                            return format!("合并:{id}");
-                        }
-                        let Some((k, v)) = part.split_once(':') else {
-                            return part.into();
-                        };
-                        format!("{k}:{}", v.split_once(' ').map_or(v, |(code, _)| code))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("；")
+            let object = |yr: i64, ds: &str, raw: String| -> Result<(String, String)> {
+                let pairs: BTreeMap<String, [String; 2]> = if raw.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    serde_json::from_str(&raw)?
+                };
+                let mut keys = Vec::new();
+                let mut names = Vec::new();
+                for part in dims::parts(ds) {
+                    let Some((k, v)) = part.split_once(':') else {
+                        keys.push(part.to_owned());
+                        names.push(part.to_owned());
+                        continue;
+                    };
+                    // 独立列优先。组合原文没有可靠的编码边界，保留全称。
+                    let (id, name) = if let Some([id, name]) = pairs.get(k) {
+                        (
+                            if id.is_empty() {
+                                v.to_owned()
+                            } else {
+                                dims::encode(id).into_owned()
+                            },
+                            dims::encode(name).into_owned(),
+                        )
+                    } else if let Some((id, name)) = v.split_once(' ').filter(|(id, n)| {
+                        !n.is_empty()
+                            && id.bytes().any(|b| b.is_ascii_digit())
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                    }) {
+                        // 旧账只把含数字的规范编码作为换码线索。
+                        (id.to_owned(), name.to_owned())
+                    } else {
+                        (v.to_owned(), v.to_owned())
+                    };
+                    let alias = aliases.get(&format!("{yr}:{}", dims::decode(part)));
+                    keys.push(
+                        alias.map_or_else(|| format!("{k}:{id}"), |(id, _)| format!("合并:{id}")),
+                    );
+                    names.push(format!("{k}:{name}"));
+                }
+                Ok((keys.join("；"), names.join("；")))
             };
             let mut old = BTreeMap::new();
             let mut new = BTreeMap::new();
@@ -1392,7 +1421,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                         count(coalesce(dr,cr))=count(*) complete,
                         sum(CASE WHEN coalesce(dr,cr) IS NULL THEN closing-opening
                             ELSE ifnull(dr,0)-ifnull(cr,0) END) net
-                    FROM adj WHERE p<{jan} AND (kind='B' OR dims!='') GROUP BY kind,p,rawp,code)
+                    FROM adj WHERE p<{jan} GROUP BY kind,p,rawp,code)
                     SELECT j.p,j.rawp,j.code FROM amounts j LEFT JOIN amounts h
                         ON h.kind='H' AND h.p=j.p AND h.rawp=j.rawp AND h.code=j.code
                     WHERE j.kind='B' AND (h.code IS NULL OR CASE WHEN j.complete AND h.complete THEN
@@ -1409,18 +1438,16 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             let mut sources = BTreeMap::new();
             let mut adjustments = BTreeMap::<(i64, String, String), Adjustments>::new();
             let mut extra_objects = BTreeMap::new();
-            let mut st=c.prepare(&format!("{adj} SELECT p,rawp,code,coalesce(dims,''),dr,cr,src,line,coalesce(name,''),opening,closing FROM adj WHERE kind='{kind}'"))?;
+            let mut st=c.prepare(&format!("{adj} SELECT p,rawp,code,coalesce(dims,''),dr,cr,src,line,coalesce(name,''),opening,closing,coalesce(pairs,'') FROM adj WHERE kind='{kind}'"))?;
             let mut rs = st.query([])?;
             while let Some(r) = rs.next()? {
                 let (p, raw, code, dims): (i64, String, String, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-                if aux && dims.is_empty() {
-                    continue;
-                }
-                let obj = if aux {
-                    object(p / 100, &dims)
+
+                let (obj, label) = if aux {
+                    object(p / 100, &dims, r.get(11)?)?
                 } else {
-                    String::new()
+                    Default::default()
                 };
                 let (d, t): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
                 let change = if d.is_none() && t.is_none() {
@@ -1442,7 +1469,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                 if p / 100 == y - 1 {
                     let a = extra_objects.entry((code, obj)).or_insert(Anchor {
                         n: None,
-                        name: if aux { dims.clone() } else { r.get(8)? },
+                        name: if aux { label } else { r.get(8)? },
                         dims,
                         src: r.get(6)?,
                         line: r.get(7)?,
@@ -1464,7 +1491,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                 String::new()
             };
             let mut stmt=c.prepare(&format!("SELECT p,firstp,code,coalesce(name,''),coalesce(dims,''),opening,closing,cover,included,src,line,dr,cr,
-                (SELECT CASE WHEN json_valid(card) THEN card END FROM sources s WHERE s.id=h.src)
+                (SELECT CASE WHEN json_valid(card) THEN card END FROM sources s WHERE s.id=h.src),coalesce(h.pairs,'')
                 FROM entries h WHERE k=?1 AND (p=?2 OR p BETWEEN ?3 AND ?3+11) {leaves} ORDER BY p,firstp"))?;
             let mut rows = stmt.query(params![kind, dec, jan])?;
             let mut cards = BTreeMap::new();
@@ -1478,11 +1505,12 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             while let Some(r) = rows.next()? {
                 let (p, first, code, dims): (i64, i64, String, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?);
-                let key = (code.clone(), object(p / 100, &dims));
+                let (obj, label) = object(p / 100, &dims, r.get(14)?)?;
+                let key = (code.clone(), obj);
                 let cover: i64 = r.get(7)?;
                 let a = Anchor {
                     n: r.get(6)?,
-                    name: if aux { dims.clone() } else { r.get(3)? },
+                    name: if aux { label } else { r.get(3)? },
                     dims: dims.clone(),
                     src: r.get(9)?,
                     line: r.get(10)?,
@@ -1731,14 +1759,7 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
             }
             let label = |code: &str, name: &str| {
                 if aux {
-                    let parts = dims::parts(name)
-                        .map(|s| {
-                            let (kind, v) = s.split_once(':').unwrap_or(("", s));
-                            format!("{kind}:{}", v.split_once(' ').map_or(v, |(_, n)| n))
-                        })
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    (code.to_owned(), parts)
+                    (code.to_owned(), name.to_owned())
                 } else {
                     (String::new(), name.to_owned())
                 }
