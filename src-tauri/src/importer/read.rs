@@ -23,6 +23,32 @@ pub struct Sheet {
     pub merges: Vec<(usize, usize, usize, usize)>,
 }
 pub fn read(path: &Path) -> Result<Vec<Sheet>> {
+    read_book(path, false)
+}
+
+// 核对资料可能与正式账表混放。要在读取账表说明前排除核对页，避免干扰主体和期间识别。
+fn check_page(sheet: &str, data: &calamine::Range<Data>) -> bool {
+    let fields: &[&str] = match sheet {
+        "读取与取数说明" => &["表种", "源文件", "工作表", "字段或项目", "原表列或行号"],
+        "转换规则" => &["科目编码", "科目名称", "选定维度", "规则依据", "限定公司"],
+        "清洗结果核对" => &["范围", "项目", "原表或来源", "清洗结果", "差额", "核对口径"],
+        "转换差异" => &["表种", "位置", "科目编码", "转换问题"],
+        "分户目录" => &["公司标识", "分户目录", "序时账行数", "余额表行数"],
+        "余额表来源" | "序时账来源" => {
+            &["源文件", "源工作表", "源表行号", "原分录行号", "公司标识"]
+        }
+        _ => return false,
+    };
+    data.rows().take(10).any(|r| {
+        r.iter()
+            .map(|v| v.get_string().unwrap_or("").trim())
+            .skip_while(|v| v.is_empty())
+            .take(fields.len())
+            .eq(fields.iter().copied())
+    })
+}
+
+pub(crate) fn read_book(path: &Path, batch: bool) -> Result<Vec<Sheet>> {
     let file = path
         .file_name()
         .context("缺少文件名")?
@@ -44,6 +70,7 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                     .map(|m| (m.name.clone(), m.visible != SheetVisible::Visible))
                     .collect();
                 let hidden_count = sheets.iter().filter(|(_, h)| *h).count();
+                let mut checks = false;
                 for (sheet, hidden) in sheets {
                     let reserved = matches!(
                         sheet.as_str(),
@@ -70,6 +97,10 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                         out.push(source);
                         continue;
                     };
+                    if batch && check_page(&sheet, &data) {
+                        checks = true;
+                        continue;
+                    }
                     let Some((y, x)) = data.start() else {
                         source.notice = "空白工作表。".into();
                         source.optional = true;
@@ -114,6 +145,9 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                     source.merges = merges;
                     source.rows = rows;
                     out.push(source);
+                }
+                if checks && out.is_empty() {
+                    return Ok(out);
                 }
                 ensure!(!out.is_empty(), "工作簿没有数据");
                 out.sort_by_key(|s| s.optional);

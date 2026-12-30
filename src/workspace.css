@@ -430,6 +430,26 @@ summary {
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+.new-book.bulk-books {
+  width: min(730px, 92vw);
+  max-height: 88vh;
+  padding: 22px;
+}
+.bulk-books header, .bulk-books section, .bulk-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.bulk-books header { margin-bottom: 16px; }
+.bulk-books section { flex-wrap: wrap; margin: 10px 0; }
+.bulk-books section p { width: 100%; }
+.bulk-books progress { width: 100%; accent-color: var(--accent, #2163cf); height: 10px; }
+.bulk-list { max-height: 46vh; overflow: auto; }
+.bulk-list > div { padding: 10px 8px; border-top: 1px solid var(--line, #dde4ee); }
+.bulk-list small { display: block; margin: 2px 0 0; }
+.bulk-list button, .bulk-list span { flex: none; }
+.bulk-actions { padding-top: 14px; text-align: right; border-top: 1px solid var(--line, #dde4ee); }
 .new-book::backdrop {
   background: var(--shade, #152e4866);
 }

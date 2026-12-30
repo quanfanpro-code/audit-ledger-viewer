@@ -76,6 +76,8 @@ before(async () => {
         return new Promise(ready=>root.render(<Pane key={Math.random()} visible active tab={tab} book={{org:'示例单位',start:202501,end:202601,periods:['202501','202601'],years,revision:1}} updateTab={x=>{window.tabTitle=x.title;window.view=x.view;ready()}}/>))
       }
       import { ImportPanel, Templates } from './src/Import'
+      import { BatchBooks } from './src/批量建账'
+      window.showBatch = () => root.render(<BatchBooks key={Math.random()} source="资料" parent="保存位置" close={()=>{}} open={async i=>{window.openedIndex=i}}/>)
       window.showImport = (card) => root.render(<ImportPanel key={card.file} initial={[card]} run={fn=>fn()} finish={async (...args)=>{window.imported=args}} close={()=>{}}/>)
       window.showTemplate = data => root.render(<Templates data={data} run={fn=>fn()} refresh={()=>{}}/>)
       import * as format from './src/format'
@@ -366,6 +368,67 @@ before(async () => {
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
 })
 after(async () => browser?.close())
+
+test('批量建账停止时完成当前主体，部分导入单列且可打开', async () => {
+  await page.evaluate(() => {
+    window.oldInvoke = window.__TAURI_INTERNALS__.invoke
+    window.calls = []
+    window.__TAURI_INTERNALS__.invoke = async (_, { op, a }) => {
+      window.calls.push(op)
+      if (op === 'bulkBegin') return { names: ['甲','乙'],output:'新一批' }
+      if (op === 'bulkNext') return new Promise(resolve => {window.finishSubject=()=>resolve(
+        {ok:true,files:1,years:[2026],count:0,note:'来源冲突，未计入统计'}
+      )})
+    }
+    window.showBatch()
+  })
+  try {
+    const modal=page.getByRole('dialog',{name:'批量生成账套'})
+    await modal.getByText('开始生成',{exact:true}).click()
+    await page.waitForFunction(()=>window.calls.includes('bulkNext'))
+    await modal.getByText('当前主体完成后停止').click()
+    await page.evaluate(()=>window.finishSubject())
+    await modal.getByText('打开结果目录',{exact:true}).waitFor()
+    const text=await modal.innerText()
+    assert.match(text,/已停止/)
+    assert.match(text,/部分导入 1/)
+    assert.doesNotMatch(text,/0 条分录/)
+    assert.equal(await modal.getByRole('button',{name:'打开账套'}).count(),1)
+    assert.deepEqual(await page.evaluate(()=>window.calls),['bulkBegin','bulkNext'])
+  }finally{
+    await page.evaluate(()=>{window.__TAURI_INTERNALS__.invoke=window.oldInvoke})
+  }
+})
+
+test('批量建账只生成新批次，失败继续，结果能打开', async () => {
+  await page.evaluate(() => {
+    window.oldInvoke = window.__TAURI_INTERNALS__.invoke
+    window.calls = []
+    window.__TAURI_INTERNALS__.invoke = async (_, { op, a }) => {
+      window.calls.push(op)
+      if (op === 'bulkBegin') return { names: ['甲','乙','丙'],output:'新批次' }
+      if (op === 'bulkNext') return [
+        {error:'坏表无法读取'},
+        {skipped:true,note:'没有业务账表'},
+        {ok:true,files:3,years:[2025,2026],count:41},
+      ][a.index]
+    }
+    window.showBatch()
+  })
+  try {
+    const modal=page.getByRole('dialog',{name:'批量生成账套'})
+    assert.equal(await modal.getByRole('combobox').count(),0)
+    await modal.getByText('开始生成',{exact:true}).click()
+    await modal.getByText('打开结果目录',{exact:true}).waitFor()
+    assert.match(await modal.innerText(), /坏表无法读取/)
+    assert.match(await modal.innerText(), /2025、2026/)
+    assert.deepEqual(await page.evaluate(()=>window.calls),['bulkBegin','bulkNext','bulkNext','bulkNext'])
+    await modal.getByRole('button',{name:'打开账套'}).click()
+    assert.equal(await page.evaluate(()=>window.openedIndex),2)
+  } finally {
+    await page.evaluate(()=>{window.__TAURI_INTERNALS__.invoke=window.oldInvoke})
+  }
+})
 
 for (const [periods, year, hi, adjustments] of [
   [['202609'], 2026, 9, []],

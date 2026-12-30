@@ -37,7 +37,23 @@ pub fn pack(c: &Connection, path: &Path) -> Checked<()> {
             && !path.exists(),
         "请选择未使用的 .auditbook 文件名"
     );
-    c.execute("VACUUM INTO ?", [path.to_str().unwrap_or_default()])?;
+    write_copy(c, path)
+}
+
+// 批量建账逐家使用独立临时库，只有导入成功的结果才落入目标目录。
+pub(crate) fn temporary_book() -> Checked<Connection> {
+    let mut db = Connection::open("")?;
+    resources::tune(&db, 1)?;
+    migrate(&mut db, false)?;
+    Ok(db)
+}
+pub(crate) fn write_copy(c: &Connection, path: &Path) -> Checked<()> {
+    c.execute(
+        "VACUUM INTO ?",
+        [path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("账套路径无效"))?],
+    )?;
     let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ensure!(
         copy.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",

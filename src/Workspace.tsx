@@ -47,6 +47,7 @@ import {
   type Trial,
 } from './Import'
 import './workspace.css'
+import { BatchBooks } from './批量建账'
 import { OriginalSheet } from './views/原表查阅'
 import { exportSheet } from './components/报表归属'
 import { Finance } from './Finance'
@@ -453,6 +454,24 @@ export function Workspace({
 }) {
   const [small, collapse] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [batchDirs, setBatchDirs] = useState<{
+    source: string
+    parent: string
+  }>()
+  const batchButton = (
+    <button
+      onClick={() =>
+        run(async () => {
+          const dirs = await call<{ source: string; parent: string } | null>(
+            'bulkSource',
+          )
+          if (dirs) setBatchDirs(dirs)
+        }, '选择按主体分文件夹的账表总目录')
+      }
+    >
+      批量生成账套
+    </button>
+  )
   const [guide, setGuide] = useState(false)
   const { prefs, dialog, show, themeButton } = display
 
@@ -672,6 +691,7 @@ export function Workspace({
             )}
             <button onClick={() => setCreating(true)}>新建账套</button>
             {button(book ? '切换账套' : '打开账套', 'open')}
+            {batchButton}
             {book && (
               <>
                 <button
@@ -739,6 +759,7 @@ export function Workspace({
                   新建账套
                 </button>
                 {button('打开账套', 'open')}
+                {batchButton}
               </div>
             ) : !book.periods.length ? (
               <div className="welcome empty-book">
@@ -803,6 +824,13 @@ export function Workspace({
               <button onClick={() => msg('')}>知道了</button>
             </div>
           ) : null}
+          {batchDirs && (
+            <BatchBooks
+              {...batchDirs}
+              close={() => setBatchDirs(undefined)}
+              open={(index) => manage('bulkOpen', { index })}
+            />
+          )}
           {creating && (
             <NewBook
               create={(dir, name) => manage('new', { dir, name })}

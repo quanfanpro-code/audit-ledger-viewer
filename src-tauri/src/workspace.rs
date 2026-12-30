@@ -18,6 +18,8 @@ use std::{
     },
 };
 use tauri::State;
+#[path = "批量建账.rs"]
+mod batch;
 #[derive(Default, Clone)]
 pub struct Desk {
     inner: Arc<Mutex<Session>>,
@@ -56,6 +58,7 @@ pub(crate) struct Session {
     pub(crate) db: Option<Connection>,
     path: PathBuf,
     batch: Batch,
+    generation: batch::Generation,
 }
 fn dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("超级小账套文件", &["auditbook"])
@@ -78,6 +81,18 @@ fn new_book_path(dir: &str, name: &str) -> Result<PathBuf> {
         r#"账套名称不能包含 \ / : * ? " < > | 或控制字符"#
     );
     Ok(dir.join(format!("{stem}.auditbook")))
+}
+fn publish(tmp: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    }
+    let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(tmp), wide(path));
+    if unsafe { MoveFileW(src.as_ptr(), dst.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 fn rects(a: &Value) -> Result<Vec<Rect>> {
     Ok(serde_json::from_value(a["rects"].clone())?)
@@ -283,13 +298,17 @@ impl Session {
         let index = a["index"].as_u64().unwrap_or(0) as usize;
         let id = a["id"].as_i64().unwrap_or_default();
         let key = a["key"].as_str().unwrap_or_default();
+        if op.starts_with("bulk") && op != "bulkOpen" {
+            return self.generation.act(op, index);
+        }
         if op == "pickDir" {
             return Ok(json!(rfd::FileDialog::new()
                 .set_title("请选择新账套的存储目录")
                 .pick_folder()));
         }
-        if matches!(op, "open" | "new" | "close" | "startup") {
+        if matches!(op, "open" | "new" | "close" | "startup" | "bulkOpen") {
             let path = match op {
+                "bulkOpen" => Some(self.generation.completed(index)?),
                 "open" => dialog().set_title("打开已有账套（.auditbook）").pick_file(),
                 "new" if a.get("dir").is_some() || a.get("name").is_some() => Some(new_book_path(
                     a["dir"].as_str().unwrap_or_default(),
@@ -1003,7 +1022,6 @@ impl Desk {
         data: &[u8],
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        use std::os::windows::ffi::OsStrExt;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let _writing = self
             .writers
@@ -1030,16 +1048,7 @@ impl Desk {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
             check()?;
-            extern "system" {
-                fn MoveFileW(from: *const u16, to: *const u16) -> i32;
-            }
-            let wide =
-                |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-            let (src, dst) = (wide(&tmp), wide(path));
-            if unsafe { MoveFileW(src.as_ptr(), dst.as_ptr()) } == 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            Ok(())
+            publish(&tmp, path)
         })();
         if result.is_err() {
             std::fs::remove_file(&tmp).context("未能清理本次导出临时文件")?;
