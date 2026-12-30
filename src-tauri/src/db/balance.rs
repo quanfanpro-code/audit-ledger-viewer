@@ -156,6 +156,7 @@ pub fn abs(v: Option<i64>) -> String {
 }
 #[derive(Default, Clone)]
 struct Point {
+    annual: bool,
     open: Option<i64>,
     close: Option<i64>,
     conflict: bool,
@@ -180,6 +181,7 @@ struct Point {
 }
 #[derive(Default)]
 struct Account {
+    roll_entries: bool,
     name: String,
     name_rank: Option<(bool, i64, bool)>,
     points: BTreeMap<(i64, String), Point>,
@@ -253,20 +255,6 @@ pub(crate) fn summary_label(code: &str, name: &str) -> bool {
 }
 pub(crate) fn summary_member(label: &str, code: &str) -> bool {
     code.len() == 3 && code.starts_with(label) && code.bytes().all(|b| b.is_ascii_digit())
-}
-pub(crate) fn verified_summary<'a>(
-    label: &str,
-    amount: (i128, i128),
-    rows: impl Iterator<Item = (&'a str, (i128, i128))>,
-) -> bool {
-    let mut n = 0;
-    let mut sum = (0, 0);
-    for (_, (d, t)) in rows.filter(|(k, _)| summary_member(label, k)) {
-        n += 1;
-        sum.0 += d;
-        sum.1 += t;
-    }
-    n >= 2 && amount == sum
 }
 
 // 调整取证和下级汇总仅接受完整分隔段或两位一级的数字编码。
@@ -353,7 +341,7 @@ pub fn bounds(c: &Connection, q: &Query) -> Result<(i64, i64)> {
         &format!(
             "SELECT min(start),max(p) FROM (
         SELECT p AS start,p FROM flows UNION ALL SELECT p,p FROM entries WHERE k='A'
-        UNION ALL SELECT start,p FROM ({BALANCE_PERIODS}))"
+        UNION ALL SELECT start,p FROM ({BALANCE_PERIODS})) WHERE p>0"
         ),
         [],
         |r| {
@@ -441,7 +429,11 @@ fn closing(
             base = x.open;
             anchored = true;
             at = x.first - 1;
-            label = format!("{p} 期初")
+            label = if x.annual {
+                format!("{}年度期初", p / 100)
+            } else {
+                format!("{p} 期初")
+            }
         }
         if p > end || p < at || inactive.contains(&p) {
             continue;
@@ -455,7 +447,11 @@ fn closing(
             base = x.close;
             anchored = true;
             at = p;
-            label = format!("{p} 余额表")
+            label = if x.annual {
+                format!("{}年度余额表", p / 100)
+            } else {
+                format!("{p} 余额表")
+            }
         } else if x.cover < 0 && !estimate {
             label = "旧表覆盖期已被替换".into()
         }
@@ -505,7 +501,7 @@ fn closing(
     let mut added = Vec::new();
     for p in at + 1..=end {
         let key = normal(p);
-        if !estimate && !periods.contains(&key) {
+        if !estimate && !a.roll_entries && !periods.contains(&key) {
             return (None, format!("缺少 {p} 分录或有效余额"));
         }
         if let Some(x) = a.points.get(&key) {
@@ -516,7 +512,7 @@ fn closing(
             };
             base = base.and_then(|v: i64| v.checked_add(dr)?.checked_sub(cr))
         }
-        if !estimate || a.points.get(&key).is_some_and(|x| x.j) {
+        if (!estimate && !a.roll_entries) || a.points.get(&key).is_some_and(|x| x.j) {
             added.push(key.1);
         }
     }
@@ -1652,13 +1648,7 @@ pub fn for_reclass(c: &Connection, q: &Query) -> Result<Table> {
 pub(crate) fn opening(c: &Connection, q: &Query) -> Result<Table> {
     build_inner(c, q, false, false, true)
 }
-fn build_inner(
-    c: &Connection,
-    q: &Query,
-    aux: bool,
-    for_moves: bool,
-    opening_names: bool,
-) -> Result<Table> {
+fn balance_table(aux: bool) -> Table {
     let mut table=Table::small("科目编码|科目名称|级次|辅助项目|期初方向|期初余额|借方发生|贷方发生|方向|期末余额|数量|单位|单价|余额来源|源表号|行号");
     table.kind = if aux {
         super::query::TableKind::AuxBalance
@@ -1670,14 +1660,37 @@ fn build_inner(
             .split('|')
             .map(String::from)
             .collect();
+    table
+}
+
+fn build_inner(
+    c: &Connection,
+    q: &Query,
+    aux: bool,
+    for_moves: bool,
+    opening_names: bool,
+) -> Result<Table> {
+    let mut table = balance_table(aux);
     let (from, to) = bounds(c, q)?;
-    let estimate = enabled(c)? && c.query_row(
+    let roll_entries = q.running_balance == Some(true) || q.balance_mode == "推算";
+    let original_month = q.page == "月间" && q.running_balance == Some(false);
+    let estimate = !original_month && enabled(c)? && c.query_row(
         "SELECT EXISTS(SELECT 1 FROM flows) OR (? AND EXISTS(SELECT 1 FROM entries WHERE k='A'))",
         [aux], |r| r.get::<_,bool>(0))?;
     let mut accounts = Accounts::new();
     let mut periods = BTreeSet::new();
     let dim = if aux { "dims" } else { "''" };
-    let (types, flow_dims) = if aux {
+    let (types, flow_dims) = if aux && q.page == "辅助明细" && !q.aux_source.is_empty() {
+        (
+            if q.aux_source == "主账" {
+                "k='J'"
+            } else {
+                "k='A'"
+            }
+            .into(),
+            "dims".into(),
+        )
+    } else if aux {
         aux_entries(c)?
     } else {
         ("k='J'".into(), String::new())
@@ -1686,7 +1699,7 @@ fn build_inner(
     let end = if to % 100 == 12 { to + 87 } else { to };
     // 保留累计表的查询范围，只切换名称取证时点。
     let name_at = if opening_names { from } else { end };
-    let start = if estimate { 0 } else { from / 100 * 100 + 1 };
+    let start = if estimate { 1 } else { from / 100 * 100 + 1 };
     let until = if estimate { to / 100 * 100 + 99 } else { end };
     let mut cond = String::new();
     if !estimate || aux {
@@ -1720,6 +1733,11 @@ fn build_inner(
     } else {
         format!("({window} OR {}){cond}", cumulative_basis(until))
     };
+    let basis = if !aux && q.page == "余额" && q.balance_mode != "辅助汇总" {
+        format!("{basis} AND memo IS NOT '按原表辅助明细汇总'")
+    } else {
+        basis
+    };
     let filters = cond;
     let cond = format!("{window}{filters}");
     let selected = |ds: &str| {
@@ -1751,7 +1769,7 @@ fn build_inner(
     } else {
         String::new()
     };
-    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included,id FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,id"))?;
+    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included,id FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,length(rawp)=4,id"))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let key: (String, String) = (r.get(0)?, r.get(1)?);
@@ -1776,6 +1794,9 @@ fn build_inner(
             index.insert(p / 100, &key.0, &key.1);
         }
         let rawp: String = r.get(15)?;
+        let annual = rawp.len() == 4;
+        // 年度表年初可以作滚算起点，只有取整年时才能取其累计发生和期末。
+        let entire_year = from <= p - 11 && to >= p;
         let a = accounts.entry(key).or_default();
         a.record_name(
             r.get(3)?,
@@ -1784,10 +1805,17 @@ fn build_inner(
             r.get::<_, i64>(9)? >= 0 && (!opening_names || p / 100 == from / 100),
             true,
         );
-        let x = a.points.entry((p, rawp.clone())).or_default();
+        let x = a
+            .points
+            .entry(if annual && entire_year {
+                normal(p)
+            } else {
+                (p, rawp.clone())
+            })
+            .or_default();
         if x.b {
             anyhow::ensure!(
-                x.first != r.get::<_, i64>(8)?,
+                annual || x.first != r.get::<_, i64>(8)?,
                 "{rawp} 期科目 {} 存在重复余额，请核实原表后重新导入",
                 r.get::<_, String>(0)?
             );
@@ -1797,8 +1825,9 @@ fn build_inner(
         let [open, d, t, close] =
             group.map_or([r.get(4)?, r.get(6)?, r.get(7)?, r.get(5)?], |g| g.amounts);
         x.open = open;
-        x.close = close;
-        x.has_flow = d.is_some() || t.is_some();
+        x.annual = annual;
+        x.close = close.filter(|_| !annual || entire_year);
+        x.has_flow = (!annual || entire_year) && (d.is_some() || t.is_some());
         x.d = d.unwrap_or(0);
         x.t = t.unwrap_or(0);
         x.first = r.get(8)?;
@@ -2155,6 +2184,9 @@ fn build_inner(
             annual_verified.extend(verified);
         }
     }
+    for a in accounts.values_mut() {
+        a.roll_entries = roll_entries;
+    }
     let mut coverage = BTreeMap::new();
     if aux && !index.0.is_empty() {
         coverage = index.coverage(
@@ -2311,7 +2343,12 @@ fn build_inner(
         }
     }
     let mut controls = BTreeMap::<(String, String), Vec<(String, i64, i64, Option<i64>)>>::new();
-    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included') FROM issues WHERE p BETWEEN {start} AND {through} AND item IN ('年初冲突','年初依据','期末冲突','红冲归零') AND json_extract(evidence,'$.kind')='{kind}' ORDER BY item='年初冲突'"))?{
+    let items = if roll_entries || q.page.is_empty() || q.page == "月间" {
+        "'红冲归零'"
+    } else {
+        "'年初冲突','年初依据','期末冲突','红冲归零'"
+    };
+    for r in super::audit::sets(c,&format!("SELECT code,coalesce(json_extract(evidence,'$.dims'),''),item,p,json_extract(evidence,'$.from'),json_extract(evidence,'$.verifiedOpening'),json_extract(evidence,'$.cover'),json_extract(evidence,'$.included') FROM issues WHERE p BETWEEN {start} AND {through} AND item IN ({items}) AND json_extract(evidence,'$.kind')='{kind}' ORDER BY item='年初冲突'"))?{
         let key=(r[0].clone(),r[1].clone());
         let p=r[3].parse()?;
         let first=r[4].parse()?;
@@ -2439,7 +2476,23 @@ fn build_inner(
                         && (x.open.is_some() || x.close.is_some())
                 })
         };
-        let (mut open, mut close, mut label) = if a.flow_only {
+        let (mut open, mut close, mut label) = if original_month {
+            let open = a
+                .points
+                .values()
+                .find_map(|x| x.open.filter(|_| x.first == from));
+            let close = a.points.get(&normal(to)).and_then(|x| x.close);
+            (
+                open,
+                close,
+                if open.is_some() || close.is_some() {
+                    "原表时点余额"
+                } else {
+                    "已导入分录"
+                }
+                .to_owned(),
+            )
+        } else if a.flow_only {
             (None, None, String::from("余额见辅助分项，发生额按凭证列示"))
         } else {
             let (open, open_label) = amount_at(&accounts, a, &periods, from - 1, estimate, true)?;
@@ -2449,7 +2502,10 @@ fn build_inner(
             }
             (open, close, label)
         };
-        if let Some(items) = controls.get(&(code.clone(), ds.clone())) {
+        if let Some(items) = controls
+            .get(&(code.clone(), ds.clone()))
+            .filter(|_| !original_month)
+        {
             for (item, p, f, verified) in items {
                 match item.as_str() {
                     "红冲归零" if from == *f && to == *p => {
@@ -2494,7 +2550,7 @@ fn build_inner(
         // 显式开启无表零起点推算时沿用原约定，已有原表的分户仍须核对覆盖。
         let gap = gaps
             .first()
-            .filter(|_| !estimate || a.points.values().any(|x| x.b));
+            .filter(|_| !roll_entries && (!estimate || a.points.values().any(|x| x.b)));
         if matches!(q.page.as_str(), "明细" | "辅助明细")
             && (!a.inactive.is_empty() || gap.is_some())
         {
@@ -2917,6 +2973,16 @@ fn build_inner(
                 }
                 row[6] = total.0[1].map(money).unwrap_or_default();
                 row[7] = total.0[2].map(money).unwrap_or_default();
+                let key = (row[0].clone(), String::new());
+                if total.0[1].is_some()
+                    && total.0[2].is_some()
+                    && a.children
+                        .iter()
+                        .all(|k| !table.incomplete_flows.contains(k))
+                {
+                    table.incomplete_flows.remove(&key);
+                    row[13] = row[13].replace(" · 发生额资料不全", "");
+                }
                 amounts.insert(row[0].clone(), total);
             }
         }
@@ -2953,7 +3019,9 @@ fn row_amounts(rows: &[Vec<String>]) -> Result<BTreeMap<String, Amounts>> {
         .collect()
 }
 
-fn totals(table: &Table) -> Result<Value> {
+type Paths = BTreeMap<String, Vec<String>>;
+
+fn totals(table: &Table, paths: &Paths) -> Result<Value> {
     let rows = &table.rows;
     let summaries = &table.summaries;
     let mut sums = [0i64; 6];
@@ -2962,7 +3030,16 @@ fn totals(table: &Table) -> Result<Value> {
     let mut consistent = [true; 3];
     let mut unchecked = Vec::new();
     let amounts = row_amounts(rows)?;
-    let branches = non_leaves(&amounts, summaries)?;
+    let mut branches = BTreeMap::<String, Amounts>::new();
+    let mut included = [!rows.is_empty(); 4];
+    for (code, amount) in &amounts {
+        if let Some(parent) = paths[code].iter().rev().find(|p| amounts.contains_key(*p)) {
+            branches
+                .entry(parent.clone())
+                .or_default()
+                .add(*amount, false)?;
+        }
+    }
     let mut diffs = Vec::new();
     let mut leaf = Amounts::default();
     for r in rows {
@@ -2995,8 +3072,14 @@ fn totals(table: &Table) -> Result<Value> {
         } else {
             leaf.add(amount, false)?;
         }
-        if ancestors(&r[0]).any(|s| amounts.contains_key(s)) {
+        if paths[&r[0]]
+            .iter()
+            .any(|s| amounts.contains_key(s) && !summaries.contains(s))
+        {
             continue;
+        }
+        for (ok, value) in included.iter_mut().zip(amount.0) {
+            *ok &= value.is_some();
         }
         let [a, dr, cr, b] = amount.0.map(Option::unwrap_or_default);
         for (s, x) in sums
@@ -3022,10 +3105,9 @@ fn totals(table: &Table) -> Result<Value> {
     } else {
         ""
     };
-    let pair = |i: usize| [sums[2 * i], sums[2 * i + 1]].map(|v| known[i].then(|| money(v)));
-    let [a, b] = pair(0);
-    let [d, h] = pair(1);
-    let [e, f] = pair(2);
+    let [o, debit, credit, closing] = included;
+    let [a, b, d, h, e, f] =
+        std::array::from_fn(|i| [o, o, debit, credit, closing, closing][i].then(|| money(sums[i])));
     Ok(json!({
         "openingDr":a,"openingCr":b,"dr":d,"cr":h,"closingDr":e,"closingCr":f,
         "openingBalanced":balanced[0],"movementBalanced":balanced[1],"closingBalanced":balanced[2],
@@ -3134,8 +3216,167 @@ fn display_members(keys: &BTreeSet<(i64, String)>, annual: bool) -> Vec<(i64, &s
         .collect()
 }
 
+// 每次只读一张原表的一个期间。年度索引中的 12 不代表客户写明了 12 月。
+fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
+    let mut t = balance_table(aux);
+    let include_summary = aux || q.balance_mode == "辅助汇总";
+    let kind = if aux { "H" } else { "B" };
+    let (from, to) = bounds(c, q)?;
+    let until = if to % 100 == 12 { to + 87 } else { to };
+    let mut ranges = Vec::new();
+    let mut selected = None;
+    let mut stmt = c.prepare(
+        "SELECT DISTINCT firstp,p,rawp FROM entries
+        WHERE k=?1 AND p>0 AND p BETWEEN ?2 AND ?3 AND (?4='' OR rawp=?4)
+        AND (length(rawp)<>4 OR (firstp>=?2 AND p<=?5))
+        AND (?6 OR memo IS NOT '按原表辅助明细汇总')
+        ORDER BY (firstp=?2 AND p=?5) DESC,p/100 DESC,(p%100<=12) DESC,
+                 (firstp=?2) DESC,p DESC,firstp,rawp",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![
+        kind,
+        from,
+        until,
+        q.raw_period,
+        to,
+        include_summary
+    ])?;
+    while let Some(r) = rows.next()? {
+        let (first, p, raw): (i64, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let key = format!("{first}:{raw}");
+        let annual = raw == (p / 100).to_string();
+        let label = if annual {
+            format!("{raw}年度")
+        } else if p % 100 > 12 {
+            format!("{raw}调整期")
+        } else if first == p {
+            format!("{}年{}月", p / 100, p % 100)
+        } else {
+            format!("{}年{}至{}月", p / 100, first % 100, p % 100)
+        };
+        let range = json!({"key":key,"from":(!annual).then_some(first),"to":(!annual).then_some(p),"rawPeriod":raw,"label":label});
+        if selected.is_none() || key == q.balance_range_key {
+            t.meta["balanceRange"] = range.clone();
+            selected = Some((first, p, raw, label));
+        }
+        ranges.push(range);
+    }
+    t.meta["balanceRanges"] = json!(ranges);
+    let mut paths = Paths::new();
+    let Some((first, p, raw, label)) = selected else {
+        t.note = "所选期间没有对应原表".into();
+        return Ok((t, paths));
+    };
+    let mut stmt = c.prepare(
+        "SELECT code,name,extra,dims,opening,dr,cr,closing,qty,unit,price,src,line,top_code,memo
+        FROM entries WHERE k=? AND firstp=? AND p=? AND rawp=?
+        AND (? OR memo IS NOT '按原表辅助明细汇总') ORDER BY code,src,line",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![kind, first, p, raw, include_summary])?;
+    let mut levels = BTreeMap::new();
+    let source = if raw.len() == 4 || p % 100 > 12 {
+        label
+    } else {
+        format!("{label}（{raw}）")
+    };
+    while let Some(r) = rows.next()? {
+        let text = |i| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
+        let code = text(0)?;
+        let ds = text(3)?;
+        let name = text(1)?;
+        let open = r.get(4)?;
+        let dr: Option<i64> = r.get(5)?;
+        let cr: Option<i64> = r.get(6)?;
+        let close = r.get(7)?;
+        let src: i64 = r.get(11)?;
+        let line: i64 = r.get(12)?;
+        if aux
+            && (!q.matches_aux(&ds)
+                || !q.matches_dims(&ds)
+                || !q.code.is_empty()
+                    && q.code != code
+                    && (q.exact_code || !is_child_code(&q.code, &code))
+                || !(code.contains(&q.search)
+                    || name.contains(&q.search)
+                    || dims::decode(&ds).contains(&q.search))
+                || q.zero && close == Some(0)
+                || q.idle && (dr, cr) == (Some(0), Some(0))
+                || q.hide_all_zero && [open, dr, cr, close] == [Some(0); 4])
+        {
+            continue;
+        }
+        let level = text(2)?.parse::<usize>().ok().filter(|n| *n > 0);
+        let top = text(13)?;
+        let mut path = Vec::new();
+        if !aux {
+            // 有级次时以原表为准。旧表没有级次时才按原有分隔符和编码规则补充。
+            if level != Some(1) {
+                let parent = code
+                    .char_indices()
+                    .rev()
+                    .map(|(i, _)| &code[..i])
+                    .find(|s| {
+                        levels.get(*s).is_some_and(|n| match level {
+                            Some(m) => *n < m,
+                            None => is_child_code(s, &code),
+                        })
+                    })
+                    .or_else(|| levels.contains_key(&top).then_some(top.as_str()));
+                if let Some(parent) = parent {
+                    path = paths[parent].clone();
+                    path.push(parent.to_owned());
+                }
+            }
+            anyhow::ensure!(
+                !paths.contains_key(&code),
+                "{source}科目 {code} 存在多份原表，请先选定来源"
+            );
+            paths.insert(code.clone(), path.clone());
+        }
+        let n = level.unwrap_or(path.len() + 1);
+        levels.insert(code.clone(), n);
+        let basis = if text(14)? == "按原表辅助明细汇总" {
+            "辅助明细汇总"
+        } else {
+            "原表"
+        };
+        t.rows.push(vec![
+            code,
+            name,
+            n.to_string(),
+            ds,
+            dir(open),
+            abs(open),
+            dr.map(money).unwrap_or_default(),
+            cr.map(money).unwrap_or_default(),
+            dir(close),
+            abs(close),
+            text(8)?,
+            text(9)?,
+            text(10)?,
+            format!("{source}{basis}"),
+            src.to_string(),
+            line.to_string(),
+        ]);
+    }
+    if aux {
+        t.sort(q);
+        for row in &mut t.rows {
+            let id = json!([row[0], row[3], row[14], row[15]]).to_string();
+            t.row_meta
+                .insert(id.clone(), json!({"auxiliary":row[3],"auxKeys":[row[3]]}));
+            t.row_ids.push(id);
+            row[3] = super::query::clean_dims_display(&row[3]);
+        }
+    }
+    Ok((t, paths))
+}
+
 pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     if q.page == "辅助余额" {
+        if q.balance_mode == "原表" {
+            return Ok(original(c, q, true)?.0);
+        }
         let mut t = build(c, q, true)?;
         let (from, to) = bounds(c, q)?;
         let annual = year_keys(c, from, to)?;
@@ -3169,26 +3410,69 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     }
     let all = Query {
         page: "余额".into(),
+        balance_mode: q.balance_mode.clone(),
         from: q.from,
         to: q.to,
         level: usize::MAX,
         full: q.full,
         ..Default::default()
     };
-    let mut t = build(c, &all, false)?;
-    let full = totals(&t)?;
+    let original_view = matches!(q.balance_mode.as_str(), "原表" | "辅助汇总");
+    let (mut t, mut paths) = if original_view {
+        original(c, q, false)?
+    } else {
+        let t = build(c, &all, false)?;
+        let keys = t
+            .rows
+            .iter()
+            .map(|r| r[0].as_str())
+            .collect::<BTreeSet<_>>();
+        let paths = keys
+            .iter()
+            .map(|k| {
+                (
+                    k.to_string(),
+                    ancestors(k)
+                        .filter(|s| keys.contains(s))
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            })
+            .collect();
+        (t, paths)
+    };
+    let amounts = row_amounts(&t.rows)?;
+    for r in &t.rows {
+        if summary_label(&r[0], &r[1]) && non_leaves(&amounts, [&r[0]])?.contains_key(&r[0]) {
+            t.summaries.insert(r[0].clone());
+        }
+    }
+    for (code, path) in &mut paths {
+        if let Some(s) = code
+            .get(..2)
+            .filter(|s| t.summaries.contains(*s) && summary_member(s, code))
+        {
+            path.insert(0, s.to_owned());
+        }
+    }
+    let full = totals(&t, &paths)?;
     if !t.incomplete_flows.is_empty() {
         t.note = "发生额资料不全，仅列已知数".into();
     }
     let catalog = catalog(c, "")?;
-    let branches = parents(t.rows.iter().map(|r| r[0].as_str()));
+    let branches = paths
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
     let mut seen = BTreeMap::new();
+    let mut full_names = BTreeMap::new();
     let mut visible = BTreeSet::new();
     let (from, to) = bounds(c, q)?;
     let mut diffs = BTreeMap::<String, Vec<Value>>::new();
     let source = |r: &[String]| json!({"label":r[13],"src":r[14],"line":r[15]});
     anyhow::ensure!(to / 100 - from / 100 <= 9999, "年度范围无效");
-    for year in from / 100 + 1..=to / 100 {
+    for year in (from / 100 + 1..=to / 100).filter(|_| !original_view) {
         let prev = build(
             c,
             &Query {
@@ -3228,9 +3512,9 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
             .get(..2)
             .filter(|s| t.summaries.contains(*s) && summary_member(s, code));
         let level = r[2].parse::<usize>()? + usize::from(header.is_some());
-        let parents = header
-            .into_iter()
-            .chain(ancestors(code))
+        let parents = paths[code]
+            .iter()
+            .map(String::as_str)
             .filter(|s| seen.contains_key(s))
             .collect::<Vec<_>>();
         seen.insert(code.as_str(), r[1].as_str());
@@ -3240,6 +3524,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
             .chain([r[1].as_str()])
             .collect::<Vec<_>>();
         let children = branches.contains(code.as_str()) || t.summaries.contains(code);
+        let full_name = names.join("/");
         let show = match q.level_mode.as_str() {
             "exact" => level == q.level.max(1),
             "leaf" => !children,
@@ -3250,16 +3535,26 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
                     || !q.code.is_empty()
             }
         };
-        if !(q.search.is_empty() || code.contains(&q.search) || names.join("/").contains(&q.search))
-            || !q.code.is_empty() && code != &q.code && !is_child_code(&q.code, code)
+        if !(q.search.is_empty() || code.contains(&q.search) || full_name.contains(&q.search))
+            || !q.code.is_empty()
+                && code != &q.code
+                && !paths[code].contains(&q.code)
+                && !is_child_code(&q.code, code)
             || q.exact_code && !q.code.is_empty() && code != &q.code
             || q.zero && signed(r, 8)? == Some(0)
-            || q.idle && val(&r[6])? == 0 && val(&r[7])? == 0
+            || q.idle
+                && !r[6].is_empty()
+                && !r[7].is_empty()
+                && val(&r[6])? == 0
+                && val(&r[7])? == 0
             || q.hide_all_zero && Amounts::read(r)?.0 == [Some(0); 4]
         {
             continue;
         }
         if show {
+            if q.full && original_view && !parents.is_empty() {
+                full_names.insert(code.clone(), full_name);
+            }
             visible.insert(code.clone());
             let dims = catalog
                 .get(code)
@@ -3270,6 +3565,9 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
     }
     t.rows.retain(|r| visible.contains(&r[0]));
     for r in &mut t.rows {
+        if let Some(name) = full_names.remove(&r[0]) {
+            r[1] = name;
+        }
         if r[0]
             .get(..2)
             .is_some_and(|s| t.summaries.contains(s) && summary_member(s, &r[0]))
@@ -3277,7 +3575,8 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
             r[2] = "2".into();
         }
     }
-    t.meta = json!({"fullTotals":full,"filteredTotals":totals(&t)?});
+    t.meta["fullTotals"] = full;
+    t.meta["filteredTotals"] = totals(&t, &paths)?;
     t.sort(q);
     Ok(t)
 }
@@ -3328,7 +3627,19 @@ fn dim_value<'a>(ds: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+#[cfg(test)]
 pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str) -> Result<Value> {
+    aux_children_for(c, code, from, to, dim_by, "")
+}
+
+pub fn aux_children_for(
+    c: &Connection,
+    code: &str,
+    from: i64,
+    to: i64,
+    dim_by: &str,
+    range_key: &str,
+) -> Result<Value> {
     anyhow::ensure!(!code.is_empty(), "请选择科目");
     let q = Query {
         code: code.into(),
@@ -3352,6 +3663,9 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
             })
             .unwrap_or("原始组合")
     };
+    if !range_key.is_empty() {
+        return original_children(c, &q, key, &cat["dims"], range_key);
+    }
     let parent = build(c, &q, false)?.rows;
     let mut detail = q.clone();
     if key != "原始组合" {
@@ -3448,6 +3762,87 @@ pub fn aux_children(c: &Connection, code: &str, from: i64, to: i64, dim_by: &str
     unspecified["pending"] = json!(pending);
     Ok(
         json!({"rows":rows,"dimBy":key,"unassigned":unspecified,"diff":diff.data("待核差额"),"missingBalanceReason":if missing{"无余额依据"}else{""},"dims":cat["dims"]}),
+    )
+}
+
+// 原表展开与母行使用相同起止和原始期间。没有对应辅助原表时只列区间内的发生额。
+fn original_children(
+    c: &Connection,
+    q: &Query,
+    key: &str,
+    dims: &Value,
+    range_key: &str,
+) -> Result<Value> {
+    let (from, to) = bounds(c, q)?;
+    let until = if to % 100 == 12 { to + 87 } else { to };
+    let mut stmt = c.prepare(
+        "SELECT firstp,p,rawp,opening,dr,cr,closing FROM entries
+        WHERE k='B' AND code=? AND p>0 AND p BETWEEN ? AND ? AND firstp||':'||rawp=?",
+    )?;
+    let mut parent = stmt.query(rusqlite::params![q.code, from, until, range_key])?;
+    let row = parent.next()?.context("请重新选择原表期间")?;
+    let (first, p, raw): (i64, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+    let mut diff = Amounts([row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?]);
+    anyhow::ensure!(parent.next()?.is_none(), "存在多份原表，请先选定来源");
+    let scope = format!(
+        "code={} AND firstp={first} AND p={p} AND rawp={}",
+        quote(&q.code),
+        quote(&raw)
+    );
+    let leaves = aux_leaves(c, &scope)?;
+    let mut groups = BTreeMap::<String, (Amounts, BTreeSet<String>)>::new();
+    let mut unassigned = Amounts::default();
+    let mut empty = false;
+    let mut read = |sql: &str| -> Result<bool> {
+        let mut stmt = c.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(r) = rows.next()? {
+            found = true;
+            let ds: String = r.get(0)?;
+            let x = Amounts([r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]);
+            diff.add(x, true)?;
+            if let Some(obj) = dim_value(&ds, key) {
+                let (amount, members) = groups.entry(obj.into()).or_default();
+                amount.add(x, false)?;
+                members.insert(ds);
+            } else {
+                empty = true;
+                unassigned.add(x, false)?;
+            }
+        }
+        Ok(found)
+    };
+    let actual = read(&format!(
+        "SELECT dims,opening,dr,cr,closing FROM entries h WHERE k='H' AND {scope}{leaves}"
+    ))?;
+    if !actual {
+        let (types, dim) = aux_entries(c)?;
+        read(&format!(
+            "SELECT {dim},NULL,sum(dr),sum(cr),NULL FROM entries WHERE {types}
+            AND code={} AND p BETWEEN {first} AND {p} GROUP BY {dim}",
+            quote(&q.code)
+        ))?;
+    }
+    let mut rows = vec![];
+    for (name, (amount, members)) in groups {
+        let mut row = amount.data(&crate::importer::dims::decode(&name));
+        row["auxKeys"] = json!(members);
+        if key == "原始组合" {
+            row["displayAux"] = json!(name);
+            row["auxiliary"] = json!(name);
+        } else if row["name"] != name {
+            row["auxiliary"] = json!(format!("{key}:{name}"));
+        }
+        rows.push(row);
+    }
+    let mut unspecified = unassigned.data(&format!("未指定{key}"));
+    unspecified["missingDim"] = json!(if key == "原始组合" { "*" } else { key });
+    unspecified["hasBalance"] = json!(actual && empty);
+    unspecified["pending"] = json!(diff.0.iter().flatten().any(|&x| x != 0));
+    Ok(
+        json!({"rows":rows,"dimBy":key,"dims":dims,"diff":diff.data("待核差额"),"unassigned":unspecified,
+        "missingBalanceReason":if actual{""}else{"无同期间辅助原表，仅列分录发生额"}}),
     )
 }
 

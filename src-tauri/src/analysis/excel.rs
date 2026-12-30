@@ -854,7 +854,12 @@ pub fn snapshot(a: &Value, progress: impl FnMut(usize) -> Result<()>) -> Result<
                 let year = col["year"].as_i64().context("缺少报表年度")?;
                 headers.push(format!("{year}年 · {period} · {}", strv(&col["version"])));
                 meta.push(json!({"role":"amount","year":year,"period":period}));
-                for w in arr(&col["warnings"]) {
+                let field = if key == "balance" {
+                    "balanceWarnings"
+                } else {
+                    "incomeWarnings"
+                };
+                for w in arr(col.get(field).unwrap_or(&col["warnings"])) {
                     warnings.push(format!("{year}年 {}", strv(w)));
                 }
             }

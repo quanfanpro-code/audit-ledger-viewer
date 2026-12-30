@@ -22,6 +22,132 @@ fn book() -> Connection {
     );
     db::open(p.as_ref()).unwrap()
 }
+#[test]
+fn 原账170_原表分页搜索含非统计行及未舍入原文() {
+    let mut c = book();
+    let sheet = crate::importer::read::Sheet {
+        file: "样本.csv".into(),
+        sheet: "原表".into(),
+        rows: [
+            "日期,凭证号,科目编码,借方金额,贷方金额,状态",
+            "2026-03-01,记1,1002,1.123456,,正常",
+            "2026-03-02,记2,1002,100,,作废",
+        ]
+        .iter()
+        .map(|s| s.split(',').map(str::to_string).collect())
+        .collect(),
+        ..Default::default()
+    };
+    let mut batch = crate::importer::Batch::new(&c, vec![sheet]).unwrap();
+    batch.preview(&mut c).unwrap();
+    batch.commit(&mut c, "更新").unwrap();
+    let mut s = Session::default();
+    s.db = Some(c);
+    let data = ask(
+        &mut s,
+        "originalRows",
+        json!({"id":1,"search":"记","offset":0}),
+    );
+    assert_eq!(data["count"], 2);
+    assert_eq!(data["rows"][0][1][3], "1.123456");
+    assert_eq!(data["rows"][1][0], 3);
+    let only = ask(&mut s, "originalRows", json!({"id":1,"search":"作废"}));
+    assert_eq!(only["count"], 1);
+}
+
+#[test]
+fn 原账170_差额核实与刷新失败均不改原账复制及导出() {
+    let mut c = book();
+    let make = |file: &str, raw: &str| crate::importer::read::Sheet {
+        file: file.into(),
+        sheet: "表".into(),
+        rows: raw
+            .lines()
+            .map(|r| r.split(',').map(str::to_string).collect())
+            .collect(),
+        ..Default::default()
+    };
+    let mut b=crate::importer::Batch::new(&c,vec![
+       make("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202610,1002,银行存款,0,8,0,8\n202610,4001,实收资本,0,0,8,-8"),
+       make("序时","日期,凭证号,科目编码,借方,贷方\n2026-10-09,1,1002,10,0\n2026-10-09,1,4001,0,10")
+    ]).unwrap();
+    b.preview(&mut c).unwrap();
+    b.commit(&mut c, "更新").unwrap();
+    let read = |c: &Connection| {
+        let t = q(
+            c,
+            json!({"page":"余额","balanceMode":"原表","from":202610,"to":202610,"level":99}),
+        );
+        assert_eq!(t.rows[0][6], "8.00");
+        let rows = t.rows.clone();
+        let s = crate::exporter::Selection::new(c, std::sync::Arc::new(t), &[], "整表").unwrap();
+        let mut w = Xlsx::new(Cursor::new(s.render(c, false, |_| Ok(())).unwrap())).unwrap();
+        (
+            rows,
+            s.copy(c, 0).unwrap(),
+            w.worksheet_range_at(0).unwrap().unwrap(),
+        )
+    };
+    let before = read(&c);
+    let rows = db::audit::sets(
+        &c,
+        "SELECT group_key FROM issues WHERE item='账表发生核对' AND status='有差异'",
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        db::audit::overview(&c).unwrap()["pending"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert_eq!(read(&c), before);
+    let mut page = db::query::audit_page(&c, &json!({"auditItem":"账表发生核对"})).unwrap();
+    let group = page["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["groupKey"] == rows[0][0])
+        .unwrap();
+    db::audit::acknowledge(
+        &mut c,
+        &json!({"items":[group],"note":"原表与凭证差额"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(read(&c), before);
+    c.execute_batch("CREATE TRIGGER fail_check BEFORE INSERT ON issues BEGIN SELECT RAISE(ABORT,'体检测试'); END;").unwrap();
+    db::audit::refresh_optional(&c, &[202610].into()).unwrap();
+    db::audit::try_again(&c).unwrap();
+    let stale = db::audit::overview(&c).unwrap();
+    assert!(!stale["retryMessage"].as_str().unwrap().is_empty());
+    assert_eq!(stale["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(read(&c), before);
+    c.execute_batch("DROP TRIGGER fail_check").unwrap();
+    db::audit::try_again(&c).unwrap();
+    assert_eq!(db::audit::overview(&c).unwrap()["retryMessage"], "");
+    assert_eq!(read(&c), before);
+}
+
+#[test]
+fn 原账170_辅助目录切换原表和主辅来源不复用其他口径() {
+    let c = sample();
+    c.execute_batch(
+        "INSERT INTO entries(k,p,firstp,rawp,code,dims,src,line,opening,closing)
+        VALUES('H',202602,202601,'202602','1122','客户:二月',1,4,0,0),
+              ('H',202603,202601,'202603','1122','客户:三月',1,5,0,0);",
+    )
+    .unwrap();
+    let mut s = session(c);
+    let mut list = |page: &str, key: &str, source: &str| {
+        ask(&mut s,"auxDirectory",json!({"q":{"page":page,"balanceMode":"原表","balanceRangeKey":key,"auxSource":source},"dim":"客户"}))["items"].clone()
+    };
+    assert_eq!(list("辅助余额", "202601:202602", ""), json!(["二月"]));
+    assert_eq!(list("辅助余额", "202601:202603", ""), json!(["三月"]));
+    assert_eq!(list("辅助明细", "", "主账").as_array().unwrap().len(), 2);
+    assert_eq!(list("辅助明细", "", "辅助账"), json!([]));
+}
+
 fn sample() -> Connection {
     let c = book();
     c.execute_batch("INSERT INTO sources(id,file,sheet) VALUES(1,'原账','表');
@@ -263,6 +389,13 @@ fn session(c: Connection) -> Session {
     let mut s = Session::default();
     s.db = Some(c);
     s
+}
+#[test]
+fn 原账170_查账菜单直接读取制度标题() {
+    let c = sample();
+    db::put(&c, "制度:2026", "民非·2026新制度").unwrap();
+    let mut s = session(c);
+    assert_eq!(ask(&mut s, "info", json!({}))["profitTitle"], "业务活动表");
 }
 fn aux() -> Connection {
     let c = sample();
@@ -1299,15 +1432,23 @@ fn 对方分级合并子户并跨明细去重凭证() {
 #[test]
 fn 对方分级首笔缺一级名称仍使用其他明细的一级信息() {
     let mut s = 分级配对账套();
-    s.db.as_ref().unwrap().execute_batch(
-        "INSERT INTO entries(k,p,rawp,v,code,name,dr,cr) VALUES
+    s.db.as_ref()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO entries(k,p,rawp,v,code,name,dr,cr) VALUES
         ('J',202601,'202601','v0','1002.02','乙户',50000,0),
         ('J',202601,'202601','v0','122102','个人',0,50000);
         INSERT INTO allocation(v,i,j,a,b,why) VALUES('v0',15,16,50000,-50000,'直接');",
-    ).unwrap();
+        )
+        .unwrap();
     let req = json!({"from":202601,"to":202601,"accountScope":"1002.02"});
     let data = ask(&mut s, "pairGroups", req);
-    let row = data["groups"].as_array().unwrap().iter().find(|g| g["peerCode"] == "1221").unwrap();
+    let row = data["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["peerCode"] == "1221")
+        .unwrap();
     assert_eq!(row["peer"], "其他应收款");
     assert_eq!(row["debit"], "45.00");
 }
@@ -1344,8 +1485,10 @@ fn 对方分级导出回读父子行占比与明细双方科目() {
 #[test]
 fn 对方分级按本方科目方向返回借贷口径() {
     let mut s = 分级配对账套();
-    s.db.as_ref().unwrap().execute_batch(
-        "INSERT INTO entries(k,p,rawp,code,name,closing) VALUES
+    s.db.as_ref()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO entries(k,p,rawp,code,name,closing) VALUES
         ('B',202601,'202601','2221','应交税费',10000),
         ('B',202601,'202601','2221.01','应交税费/应交增值税',10000),
         ('B',202601,'202601','1231','坏账准备',-5000),
@@ -1357,7 +1500,8 @@ fn 对方分级按本方科目方向返回借贷口径() {
         ('B',202601,'202601','6901','以前年度损益调整',0),
         ('B',202601,'202601','3001','清算资金往来',0),
         ('B',202601,'202601','9901','自定义暂挂',-8000);",
-    ).unwrap();
+        )
+        .unwrap();
     for (code, expected) in [
         ("1002", "借"),
         ("1002.01", "借"),
@@ -1398,7 +1542,12 @@ fn 对方分级双击各级包含本级直记且未定单列() {
         let req = json!({"from":202601,"to":202601,"accountScope":account,"peerScope":peer});
         let data = ask(&mut s, "pairs", req);
         let rows = data["rows"].as_array().unwrap();
-        assert_eq!(rows.iter().map(|r| r[2].as_str().unwrap()).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r[2].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ids
+        );
     }
 }
 

@@ -33,6 +33,7 @@ export const MonthlyView = withPeriods((p) => {
     [year, choose] = useState(last),
     [month, change] = useState(12),
     [first, begin] = useState(years[0].year)
+  const [runningBalance, roll] = useState(false)
   const [trend, switchView] = useState(false),
     [line, draw] = useState(false),
     [wide, pivot] = useState(false),
@@ -90,6 +91,7 @@ export const MonthlyView = withPeriods((p) => {
       const results = await Promise.all(
         keys.map((aux) =>
           call<Monthly>('months', {
+            runningBalance: !trend && runningBalance,
             from,
             to,
             mode: mode === 'same_month' ? mode : 'continuous',
@@ -110,7 +112,10 @@ export const MonthlyView = withPeriods((p) => {
               (r) =>
                 [
                   r[0] + ' ' + JSON.stringify([r[1], r[12]]),
-                  { raw: r.slice(0, 13).map(String), auxKeys: Array.isArray(r[13]) ? r[13] : undefined },
+                  {
+                    raw: r.slice(0, 13).map(String),
+                    auxKeys: Array.isArray(r[13]) ? r[13] : undefined,
+                  },
                 ] as const,
             ),
           ),
@@ -135,11 +140,14 @@ export const MonthlyView = withPeriods((p) => {
       function net(n: number, a: Account) {
         const report = reports.get(n)
         if (!report) return ['', '', '', '']
-        const matches = (code: string) => code === a.code || isChildCode(a.code, code)
-        const missing = report.missingIncome.some((key) =>
-          key.startsWith('科目:') && matches(key.slice(3)),
+        const matches = (code: string) =>
+          code === a.code || isChildCode(a.code, code)
+        const missing = report.missingIncome.some(
+          (key) => key.startsWith('科目:') && matches(key.slice(3)),
         )
-        const unreliable = !report.coverage.ok || missing ||
+        const unreliable =
+          !report.coverage.ok ||
+          missing ||
           Object.entries(report.reliability).some(
             ([code, state]) =>
               matches(code) &&
@@ -152,7 +160,8 @@ export const MonthlyView = withPeriods((p) => {
           ),
         )
         const entries = report.trace.filter((t) => matches(t[1]))
-        if (!entries.length) return ['', '', '', vouchers.size ? String(vouchers.size) : '']
+        if (!entries.length)
+          return ['', '', '', vouchers.size ? String(vouchers.size) : '']
         const sum = (i: number) =>
           entries.reduce((s, t) => s + Math.round(+t[i] * 10000), 0) / 10000
         const value =
@@ -162,7 +171,12 @@ export const MonthlyView = withPeriods((p) => {
               s + Math.round((+t[4] - +t[5]) * 10000) * rule.side * rule.show
             )
           }, 0) / 10000
-        return [unreliable ? '' : String(value), String(sum(5)), String(sum(6)), String(vouchers.size)]
+        return [
+          unreliable ? '' : String(value),
+          String(sum(5)),
+          String(sum(6)),
+          String(vouchers.size),
+        ]
       }
       const rows = periods.map((n) =>
         items.map((a) => {
@@ -195,9 +209,28 @@ export const MonthlyView = withPeriods((p) => {
     return () => {
       live = false
     }
-  }, [items, trend, from, to, mode, month, p.revision, p.override])
+  }, [
+    items,
+    trend,
+    runningBalance,
+    from,
+    to,
+    mode,
+    month,
+    p.revision,
+    p.override,
+  ])
   const heads = trend
-    ? ['经营发生', '同比', '环比', '排除结转', '待核结转', '原始借方', '原始贷方', '待核凭证数']
+    ? [
+        '经营发生',
+        '同比',
+        '环比',
+        '排除结转',
+        '待核结转',
+        '原始借方',
+        '原始贷方',
+        '待核凭证数',
+      ]
     : ['月初余额', '借方发生', '贷方发生', '月末余额', '净发生额']
   const fields = items.length === 1 ? heads.map((_, i) => i) : [field]
   const headers = items.flatMap((a) =>
@@ -219,7 +252,10 @@ export const MonthlyView = withPeriods((p) => {
       exactCode: !!a.aux,
       aux: a.aux,
       auxKeys: data?.rows[i][j].auxKeys,
-      auxPeriodKeys: data?.rows[i][j].auxKeys?.map((key) => [Math.floor(n / 100), key]),
+      auxPeriodKeys: data?.rows[i][j].auxKeys?.map((key) => [
+        Math.floor(n / 100),
+        key,
+      ]),
       exactAux: !!a.aux,
       side: trend ? '' : column === 1 ? '借' : column === 2 ? '贷' : '',
     })
@@ -250,7 +286,11 @@ export const MonthlyView = withPeriods((p) => {
       rows: wide
         ? headers.map((h, j) => [h, ...matrix.map((r) => r[j])])
         : matrix.map((r, i) => [String(periods[i]), ...r]),
-      note: trend ? '经营趋势 · 排除已确认结转' : '原账月度账 · 借正贷负',
+      note: trend
+        ? '经营趋势 · 排除已确认结转'
+        : runningBalance
+          ? '按分录推算余额 · 借正贷负'
+          : '原表时点余额与分录发生额 · 借正贷负',
     })
       .then(msg)
       .catch((e) => warn(String(e)))
@@ -270,7 +310,15 @@ export const MonthlyView = withPeriods((p) => {
           if (e.key === 'Enter') drill(i, a, fields[j % fields.length])
         }}
       >
-        {!v ? '未提供' : v.includes('%') || isNaN(+v) ? v : trend && fields[j % fields.length] === 7 ? v : <Money v={v} />}
+        {!v ? (
+          '未提供'
+        ) : v.includes('%') || isNaN(+v) ? (
+          v
+        ) : trend && fields[j % fields.length] === 7 ? (
+          v
+        ) : (
+          <Money v={v} />
+        )}
       </td>
     )
   }
@@ -292,6 +340,16 @@ export const MonthlyView = withPeriods((p) => {
             {s}
           </button>
         ))}
+        {!trend && (
+          <label>
+            <input
+              type="checkbox"
+              checked={runningBalance}
+              onChange={(e) => roll(e.target.checked)}
+            />
+            按分录推算余额
+          </label>
+        )}
         <select
           aria-label="时间模式"
           value={mode}
@@ -376,7 +434,9 @@ export const MonthlyView = withPeriods((p) => {
         </button>
         {trend
           ? '待核时保留原始发生，双击金额查看凭证'
-          : '借正贷负 · 月初 + 借 − 贷 = 月末'}
+          : runningBalance
+            ? '按分录推算余额，借正贷负'
+            : '余额取原表，发生额按分录统计'}
         {items.length > 5 ? ' · 图表仅前五项' : ''}
         {message}
       </div>

@@ -46,6 +46,7 @@ pub struct Frame {
     order: Vec<String>,
     meaning: Map<String, Value>,
     pub bases: Map<String, String>,
+    points: Set<String>,
     pub info: Set<String>,
     pub warnings: Set<String>,
     pub details: Set<String>,
@@ -315,7 +316,6 @@ fn frame(
     let mut accounts = Map::new();
     let cross = p.from / 100 != p.to / 100;
     let mut same_forms = true;
-    let mut blocked = false;
     let mut missing_revenue = false;
     let mut meanings = Map::new();
     let mut presentation = Vec::new();
@@ -356,7 +356,6 @@ fn frame(
         if !last.is_null() && last["settings"]["forms"] != r["settings"]["forms"] {
             same_forms = false;
         }
-        blocked |= r["incomePending"] == true;
         // 期末余额不能沿用上个年度已消失的科目。
         accounts.clear();
         let mut local = Map::<String, Vec<Id>>::new();
@@ -592,10 +591,17 @@ fn frame(
         }
         for row in arr(&r["balance"]) {
             let k = strv(&row[0]);
+            f.points.insert(k.into());
             let kind = strv(&r["catalog"][k]["kind"]);
-            let base = if kind == "负债" || k.ends_with("负债合计") {
+            let base = if kind == "负债"
+                || k.ends_with("负债合计")
+                || matches!(k, "已归属负债小计" | "待分配负债")
+            {
                 "负债合计"
-            } else if kind == "权益" || k == "权益合计" || k.starts_with("其中") {
+            } else if kind == "权益"
+                || matches!(k, "权益合计" | "已归属权益小计" | "待分配权益")
+                || k.starts_with("其中")
+            {
                 "权益合计"
             } else {
                 "资产合计"
@@ -701,7 +707,6 @@ fn frame(
         f.warnings
             .insert("跨年自定义公式不一致，相关项目留空".into());
     } else if cross
-        && !blocked
         && last["settings"]["forms"]
             .as_object()
             .is_some_and(|m| !m.is_empty())
@@ -722,7 +727,7 @@ fn frame(
     if cross {
         Arc::make_mut(&mut last)["presentationParts"] = Value::Array(presentation);
     }
-    connect(g, &mut f.ids, &last, same_forms && !blocked)?;
+    connect(g, &mut f.ids, &last, same_forms)?;
     for k in ["资产合计", "权益合计", "负债合计"] {
         let key = format!("期初{k}");
         let ids = f
@@ -753,7 +758,8 @@ fn frame(
         }
     }
     if !p.ok {
-        f.info.insert("缺月，展示已知发生额，比较及年化停用".into());
+        f.info
+            .insert("按已有资料列示，期间发生额缺少起止依据时不年化".into());
     }
     f.info.extend(f.warnings.iter().cloned());
     Ok(f)
@@ -981,12 +987,9 @@ fn connect(g: &mut Graph, ids: &mut Map<String, Id>, r: &Value, custom: bool) ->
 
 pub use sheets::{Sheet, Suite};
 pub fn report_period(c: &Connection, a: &Value) -> Result<Period> {
-    Period::new(
-        a["from"].as_i64().context("起始月份")?,
-        a["to"].as_i64().context("截止月份")?,
-        &sheets::coverage(c)?.1,
-        false,
-    )
+    let from = a["from"].as_i64().context("起始月份")?;
+    let to = a["to"].as_i64().context("截止月份")?;
+    sheets::coverage(c)?.1.period(from, to, false)
 }
 pub fn settings(c: &Connection, a: &Value) -> Result<Value> {
     let tx = c.unchecked_transaction()?;

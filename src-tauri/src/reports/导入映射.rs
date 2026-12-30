@@ -183,9 +183,16 @@ pub fn save(
     c: &Connection,
     preview: &[Review],
     choices: &[Choice],
-    defer: bool,
+    _defer: bool,
     only_new: bool,
 ) -> Result<usize> {
+    if choices.is_empty() {
+        return Ok(preview
+            .iter()
+            .flat_map(|g| &g.rows)
+            .filter(|r| r.item.is_empty() && r.reason != "已取消映射")
+            .count());
+    }
     let current = review(c)?;
     ensure!(
         only_new || current == preview,
@@ -238,9 +245,5 @@ pub fn save(
             db::put(c, &format!("表样:{v}:{y}"), &serde_json::to_string(&cfg)?)?;
         }
     }
-    ensure!(
-        pending == 0 || defer,
-        "还有 {pending} 个科目未映射，请先指定报表项目或选择稍后处理"
-    );
     Ok(pending)
 }

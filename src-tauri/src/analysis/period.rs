@@ -1,4 +1,11 @@
 use super::*;
+#[test]
+fn 原账170_中间无分录不否定整个区间() {
+    let p = Period::new(202601, 202603, &[202601, 202603].into(), true).unwrap();
+    assert!(p.ok);
+    assert_eq!(p.factor, 4.);
+    assert!(!Period::new(202601, 202603, &Set::new(), true).unwrap().ok);
+}
 pub fn serial(p: i64) -> i64 {
     p / 100 * 12 + p % 100 - 1
 }
@@ -13,9 +20,21 @@ pub struct Period {
     pub factor: f64,
     pub ok: bool,
     pub prior: Option<usize>,
+    #[serde(skip)]
+    pub point_prior: Option<usize>,
 }
 impl Period {
     pub fn new(from: i64, to: i64, months: &Set<i64>, annual: bool) -> Result<Self> {
+        Self::with_basis(from, to, months, annual, false, months)
+    }
+    fn with_basis(
+        from: i64,
+        to: i64,
+        months: &Set<i64>,
+        annual: bool,
+        cumulative: bool,
+        journal: &Set<i64>,
+    ) -> Result<Self> {
         ensure!(
             from >= 190001
                 && to <= 999912
@@ -31,7 +50,8 @@ impl Period {
             .filter(|p| !months.contains(p))
             .map(|p| p.to_string())
             .collect::<Vec<_>>();
-        let ok = gaps.is_empty();
+        // 原表累计只证明自身区间。逐笔分析按起止月份界定范围，中间没有分录不等于漏导。
+        let ok = cumulative || gaps.is_empty() || journal.contains(&from) && journal.contains(&to);
         let (year, first, last) = (from / 100, from % 100, to % 100);
         let mut label = if year != to / 100 {
             format!("{year}年{first}月–{}年{last}月", to / 100)
@@ -45,7 +65,7 @@ impl Period {
         let mut factor = 1.;
         if !ok {
             label += &format!(
-                " 主账覆盖{}/{}月 缺{}，不可年化",
+                " 主账有发生依据{}/{}月，{}未见分月依据，不可年化",
                 n - gaps.len() as i64,
                 n,
                 gaps.join("、")
@@ -55,6 +75,11 @@ impl Period {
         } else if annual && n < 12 {
             label += " 已年化";
             factor = 12. / n as f64
+        }
+        if cumulative && !gaps.is_empty() {
+            label.push_str(" 按原表累计");
+        } else if ok && !gaps.is_empty() {
+            label.push_str(" 按已导入分录");
         }
         if months
             .range(from..=if to % 100 == 12 { to + 87 } else { to })
@@ -69,10 +94,33 @@ impl Period {
             factor,
             ok,
             prior: None,
+            point_prior: None,
         })
     }
 }
-pub fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Period>> {
+#[derive(Default)]
+pub(super) struct Coverage {
+    pub flows: Set<i64>,
+    pub journal: Set<i64>,
+    pub ranges: Set<(i64, i64)>,
+}
+impl Coverage {
+    pub fn period(&self, from: i64, to: i64, annual: bool) -> Result<Period> {
+        Period::with_basis(
+            from,
+            to,
+            &self.flows,
+            annual,
+            self.ranges.contains(&(from, to)),
+            &self.journal,
+        )
+    }
+}
+pub fn periods_with_ranges(
+    a: &Value,
+    months: &Set<i64>,
+    coverage: &Coverage,
+) -> Result<Vec<Period>> {
     let mode = strv(&a["mode"]);
     let parallel = mode == "分月分季度" && a["same"] == true;
     let (f, t) = if matches!(mode, "自定义期间" | "多年度比较") {
@@ -136,7 +184,7 @@ pub fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Per
         && (a["batch"] == true || matches!(a["kind"].as_u64(), Some(3 | 5 | 9)));
     let mut out: Vec<Period> = vec![];
     for (f, t) in bounds {
-        let mut p = Period::new(f, t, flows, annual)?;
+        let mut p = coverage.period(f, t, annual)?;
         p.prior = if mode == "自定义期间" {
             out.len().checked_sub(1)
         } else if continuous {
@@ -148,12 +196,17 @@ pub fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Per
             out.iter()
                 .position(|q| q.from == f - 100 && q.to == t - 100)
         };
+        p.point_prior = if mode == "自定义期间" || continuous {
+            out.len().checked_sub(1)
+        } else {
+            out.iter().position(|q| q.to == t - 100)
+        };
         if let Some(i) = p.prior {
             if !out[i].ok || !p.ok {
                 p.prior = None
             }
         }
-        if p.prior.is_none() && !out.is_empty() {
+        if p.prior.is_none() && p.point_prior.is_none() && !out.is_empty() {
             p.label += " 比较期缺失或不可比"
         }
         out.push(p)

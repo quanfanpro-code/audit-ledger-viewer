@@ -310,7 +310,7 @@ fn 旧成品优先业务分户并保留其他维度() {
     );
 }
 #[test]
-fn 交接元信息有误时阻断() {
+fn 交接元信息有误时保留普通工作表并提示() {
     let mut w = rust_xlsxwriter::Workbook::new();
     for name in ["余额表", "账表说明"] {
         let s = w.add_worksheet();
@@ -321,7 +321,11 @@ fn 交接元信息有误时阻断() {
     }
     let p = path("xlsx");
     w.save(&p).unwrap();
-    assert!(read(&p).err().unwrap().to_string().contains("账表说明"));
+    let b = Batch::new(&fresh(), read(&p).unwrap()).unwrap();
+    assert!(b.cards[0].warning.contains("账表说明不匹配"));
+    assert!(b.sheets[0].handoff.is_none());
+    assert_eq!(b.sheets[0].rows[0][0], "错列");
+    assert!(b.sheets[1].optional);
 }
 
 #[test]
@@ -374,7 +378,27 @@ fn 仅缺主行的科目按已证实明细汇总() {
     assert_eq!(x[3], "12.0000");
     b.commit(&mut c, "更新").unwrap();
     assert_eq!(scalar(&c, "select count(*) from entries where k='H'"), 2);
-    let t = query(&c, &q("余额")).unwrap();
+    for request in [
+        serde_json::json!({"page":"余额"}),
+        serde_json::json!({"page":"余额","balanceMode":"原表"}),
+    ] {
+        let t = query(&c, &serde_json::from_value(request).unwrap()).unwrap();
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.rows[0][0], "1001");
+        assert_eq!(t.meta["fullTotals"]["dr"], "0.00");
+        assert_eq!(t.meta["filteredTotals"]["cr"], "12.00");
+        assert_eq!(t.meta["fullTotals"]["balanced"], false);
+    }
+    let t = query(
+        &c,
+        &Query {
+            balance_mode: "辅助汇总".into(),
+            ..q("余额")
+        },
+    )
+    .unwrap();
+    assert_eq!(t.rows.len(), 2);
+    assert!(t.rows[1][13].contains("辅助明细汇总"));
     assert_eq!(t.meta["fullTotals"]["balanced"], true);
 }
 #[test]
@@ -417,7 +441,11 @@ fn 空交接表不能绕过校验() {
         .set_hidden(true);
     let p = path("xlsx");
     w.save(&p).unwrap();
-    assert!(read(&p).is_err());
+    let b = Batch::new(&fresh(), read(&p).unwrap()).unwrap();
+    assert!(b.sheets[0].handoff.is_none());
+    assert_eq!(b.sheets[0].rows[0][0], "科目编码");
+    assert!(b.cards[0].warning.contains("账表说明不匹配"));
+    assert!(b.sheets[1].optional && b.sheets[1].rows.is_empty());
 }
 
 #[test]

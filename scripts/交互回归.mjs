@@ -63,7 +63,8 @@ before(async () => {
         window.link=null
         const tab=makeTab(name)
         const book={periods,years,start:Object.values(years)[0].from,end:Object.values(years).at(-1).to,revision:1}
-        window.refreshStage=(revision)=>root.render(<Pane key={tab.id} visible active tab={tab} book={{...book,revision}} updateTab={()=>{}} add={next=>window.link=next.view.q}/>)
+        window.refreshStage=(revision)=>root.render(<Pane key={tab.id} visible active tab={tab} book={{...book,revision}} updateTab={()=>{}} add={next=>window.link=next.view.q}
+          openOriginal={(id,line)=>window.originalLocation=[id,line]} importPreview={()=>window.previewOpened=true}/>)
         refreshStage(1)
       }
       window.ledger=(patch={})=>{
@@ -75,7 +76,7 @@ before(async () => {
         return new Promise(ready=>root.render(<Pane key={Math.random()} visible active tab={tab} book={{org:'示例单位',start:202501,end:202601,periods:['202501','202601'],years,revision:1}} updateTab={x=>{window.tabTitle=x.title;window.view=x.view;ready()}}/>))
       }
       import { ImportPanel, Templates } from './src/Import'
-      window.showImport = (card) => root.render(<ImportPanel initial={[card]} run={fn=>fn()} close={()=>{}}/>)
+      window.showImport = (card) => root.render(<ImportPanel key={card.file} initial={[card]} run={fn=>fn()} finish={async (...args)=>{window.imported=args}} close={()=>{}}/>)
       window.showTemplate = data => root.render(<Templates data={data} run={fn=>fn()} refresh={()=>{}}/>)
       import * as format from './src/format'
       window.accountFormat = format
@@ -1493,7 +1494,7 @@ test('二轮05 月间同文专栏与组合分开选择和联查', async () => {
   ])
 })
 
-test('资料齐全仍分别显示期初发生期末平衡状态', async () => {
+test('原账两行合计不显示平衡评价或悬浮差额', async () => {
   try {
     for (const ok of [false, true]) {
       await page.evaluate(async (ok) => {
@@ -1504,10 +1505,12 @@ test('资料齐全仍分别显示期初发生期末平衡状态', async () => {
         }
         await ledger({ page: '余额', from: 202601, to: 202601 })
       }, ok)
-      const state = ok ? '平衡' : '存在差额'
-      const text = `期初${state}，发生平衡，期末${state}`
-      await page.getByText('全账套合计', { exact: false }).first().waitFor()
-      assert.ok((await page.locator('body').innerText()).includes(text))
+      for (const name of ['全账套合计', '当前筛选合计']) {
+        const label = page.getByText(name, { exact: true }).first()
+        await label.waitFor()
+        assert.doesNotMatch(await label.evaluate(el=>el.closest('[title]')?.title ?? ''), /差额|平衡|核对/)
+      }
+      assert.doesNotMatch(await page.locator('body').innerText(), /期初平衡|发生平衡|存在差额/)
     }
   } finally {
     await page.evaluate(() => { window.balanceCheck = undefined })
@@ -2533,12 +2536,9 @@ test('升级 勾稽体检的明细、核对依据和核实窗口使用同一科�
   })
   try {
     const label = '2241.04 其他应付款 / 其他'
-    await page.getByText('去核实').click()
-    await page.getByText(label, { exact: true }).waitFor()
-    await page.getByText('核对依据', { exact: true }).click()
+    await page.locator('.audit-list').getByText(label, { exact: true }).waitFor()
+    await page.locator('.audit-proof').getByText(label, { exact: true }).waitFor()
     const dialog = page.locator('dialog[open]')
-    assert.ok((await dialog.innerText()).includes(label))
-    await page.keyboard.press('Escape')
     await page.getByText('标为已核实', { exact: true }).click()
     assert.ok((await dialog.innerText()).includes(label))
     await page.keyboard.press('Escape')
@@ -2929,6 +2929,10 @@ test('映射表大批量清单可滚动且无需滚屏就能确认', async (t) =
 })
 
 async function auditFixture(t) {
+  const css = await page.addStyleTag({
+    content: (await readFile('src/views/勾稽体检.css', 'utf8')).replace(/^\uFEFF/, ''),
+  })
+  t.after(() => css.evaluate((el) => el.remove()))
   await stageFixture(t, '体检', () => {
     const item = '科目余额变动'
     const acked = new Set()
@@ -2944,7 +2948,14 @@ async function auditFixture(t) {
           pending,
           acked: acked.size,
           groups: [
-            { item, status: '有差异', pending, acked: acked.size, count: keys.length, rowCount: 502 },
+            {
+              item,
+              status: '有差异',
+              pending,
+              acked: acked.size,
+              count: keys.length,
+              rowCount: 502,
+            },
           ],
         }
       }
@@ -2958,7 +2969,31 @@ async function auditFixture(t) {
           revision,
           hasMore: a.offset + a.limit < groups.length,
           rows: groups.slice(a.offset, a.offset + a.limit).map((groupKey, i) => ({
-            cells: ['202601', item, '有差异', groupKey === '组1' ? '乙' : '甲', '', '', '', '', ''],
+            cells: [
+              '202601',
+              item,
+              '发生额与期末不一致',
+              groupKey === '组1' ? '乙' : '甲',
+              '',
+              '',
+              '',
+              '',
+              '',
+            ],
+            status: '有差异',
+            bookAmount: '130.00',
+            refAmount: '100.00',
+            ackNote: acked.has(groupKey) ? writes[0].a.note : '',
+            history: writes
+              .filter(
+                ({ a }) =>
+                  a.items?.some((x) => x.groupKey === groupKey) || a.groupKeys?.includes(groupKey),
+              )
+              .map(({ op, a }) => ({
+                action: op === 'auditAck' ? '已核实' : '撤销核实',
+                at: '2026-12-30',
+                note: a.note,
+              })),
             groupKey,
             issueId: a.offset + i,
             rowCount: 1,
@@ -2977,8 +3012,7 @@ async function auditFixture(t) {
       return originalInvoke(cmd, { op, a })
     }
   })
-  await action('去核实').click()
-  await page.locator('.audit-detail tbody tr').first().waitFor()
+  await page.locator('.audit-proof').getByText('130.00', { exact: true }).first().waitFor()
 }
 
 async function confirmAudit(count) {
@@ -2992,12 +3026,20 @@ test('体检全部核实和全部撤销按当前筛选跨页去重', async (t) =
   await auditFixture(t)
   await action('全部').click()
   await action('全部标为已核实').click()
+  await page.getByLabel('统一备注（选填）').fill('统一核对过原件')
   await confirmAudit(501)
-  await action('已核实').click()
+  await action('已处理').click()
+  await page
+    .locator('.audit-proof')
+    .getByText(/统一核对过原件/)
+    .first()
+    .waitFor()
+  assert.ok((await page.locator('.audit-proof').innerText()).includes('130.00'))
   await action('全部撤销').click()
   await confirmAudit(501)
   const [add, undo] = await page.evaluate(() => writes)
   assert.equal(add.op, 'auditAck')
+  assert.equal(add.a.note, '统一核对过原件')
   assert.equal(undo.op, 'auditUnack')
   const keys = Array.from({ length: 501 }, (_, i) => '组' + i)
   assert.deepEqual(
@@ -3005,20 +3047,29 @@ test('体检全部核实和全部撤销按当前筛选跨页去重', async (t) =
     keys.map((groupKey) => ({ groupKey, fingerprint: '证据' + groupKey })),
   )
   assert.deepEqual(undo.a.groupKeys, keys)
+  await action('待复核').click()
+  await page
+    .locator('.audit-record')
+    .getByText(/2026-12-30.*撤销核实/)
+    .waitFor()
+  assert.match(await page.locator('.audit-proof').innerText(), /统一核对过原件/)
   assert.ok(
-    await page.evaluate(() => calls.some(({ a }) => a.offset === 500 && a.auditItem === '科目余额变动')),
+    await page.evaluate(() =>
+      calls.some(({ a }) => a.offset === 500 && a.auditItem === '科目余额变动'),
+    ),
   )
 })
 
 test('体检全选当前筛选全部页后批量核实和撤销遵守搜索范围', async (t) => {
   await auditFixture(t)
-  await page.getByPlaceholder('搜索检查结果').fill('甲')
+  await page.getByPlaceholder('搜科目、凭证号、事项').fill('甲')
   for (const undo of [false, true]) {
-    if (undo) await action('已核实').click()
+    if (undo) await action('已处理').click()
     await page.getByLabel('全选本页').check()
     await action('全选当前筛选全部页').click()
-    await page.locator('.band').filter({ hasText: '已选全部页共 500 项' }).waitFor()
+    await page.getByText('已选全部页共 500 项').waitFor()
     await action(undo ? '批量撤销' : '批量标为已核实').click()
+    assert.match(await page.locator('dialog[open]').innerText(), /全部页.*甲/s)
     await confirmAudit(500)
   }
   const submitted = await page.evaluate(() =>
@@ -3030,42 +3081,57 @@ test('体检全选当前筛选全部页后批量核实和撤销遵守搜索范�
   assert.ok(!submitted[0].includes('组1'))
 })
 
-test('体检全页选区在切页、切筛、搜索和刷新时清除', async (t) => {
+test('体检逐页勾选保留前页，整页勾选和取消只影响本页', async (t) => {
+  await auditFixture(t)
+  const boxes = page.locator('.audit-list input[type=checkbox]')
+  await boxes.first().check()
+  await action('下一页').click()
+  await page.getByLabel('全选本页').check()
+  await page.getByText('已选 101 项', { exact: true }).waitFor()
+  await page.getByLabel('全选本页').uncheck()
+  await boxes.nth(5).check()
+  await action('上一页').click()
+  assert.ok(await boxes.first().isChecked())
+  await action('批量标为已核实').click()
+  await confirmAudit(2)
+  assert.deepEqual(await page.evaluate(() => writes[0].a.items.map((x) => x.groupKey)), [
+    '组0',
+    '组105',
+  ])
+})
+
+test('体检全选保留跨页，切筛、搜索和刷新清除选区', async (t) => {
   await auditFixture(t)
   for (const change of [
-    () => action('下一页').click(),
     () => action('全部').click(),
-    () => page.getByPlaceholder('搜索检查结果').fill('甲'),
-    () => action('下一页').click(),
+    () => page.getByPlaceholder('搜科目、凭证号、事项').fill('甲'),
     () => action('刷新体检').click(),
   ]) {
     await page.getByLabel('全选本页').check()
     await action('全选当前筛选全部页').click()
-    await page.locator('.band').filter({ hasText: '已选全部页共' }).waitFor()
+    await action('下一页').click()
+    await page.getByText(/已选全部页共/).waitFor()
+    assert.ok(await page.getByLabel('全选本页').isChecked())
     await change()
-    await page.locator('.band').filter({ hasText: '已选全部页共' }).waitFor({ state: 'hidden' })
+    await page.getByText(/已选全部页共/).waitFor({ state: 'hidden' })
     assert.ok(await action('批量标为已核实').isDisabled())
   }
 })
 
-test('体检窄窗工具栏完整可见且只有明细表横向滚动', async (t) => {
+test('体检宽屏左选右查，窄窗工具栏不溢出', async (t) => {
   await auditFixture(t)
+  const list = await page.locator('.audit-list').boundingBox()
+  const detail = await page.locator('.audit-proof').boundingBox()
+  assert.ok(list.x + list.width <= detail.x)
   for (const width of [1100, 800, 640]) {
     await page.setViewportSize({ width, height: 680 })
-    const bar = page.locator('.audit-detail > .bar').first()
+    const bar = page.locator('.audit-view')
     assert.ok(await bar.evaluate((el) => el.scrollWidth <= el.clientWidth))
     for (const name of ['批量标为已核实', '全部标为已核实', '导出 XLSX']) {
       const box = await action(name).boundingBox()
       assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 680, name)
     }
   }
-  assert.ok(
-    await page
-      .locator('.audit-detail .sheet')
-      .evaluate(
-        (el) => el.scrollWidth > el.clientWidth && el.getBoundingClientRect().right <= innerWidth,
-      ),
-  )
 })
 
 test('体检切换筛选后迟到的全部页结果不能弹出旧确认框', async (t) => {
@@ -3081,13 +3147,357 @@ test('体检切换筛选后迟到的全部页结果不能弹出旧确认框', as
       return read(cmd, args)
     }
   })
-  await action('全部标为已核实').click()
-  await page.locator('.band').filter({ hasText: '正在读取全部页' }).waitFor()
-  await action('已核实').click()
+  await action('全部').click()
+  await page.waitForFunction(() => window.releasePage !== undefined)
+  await action('已处理').click()
   await page.evaluate(() => releasePage())
-  await page.getByText('当前筛选下没有事项。').waitFor()
+  await page.getByText('当前条件下没有事项').first().waitFor()
   assert.equal(await page.locator('dialog[open]').count(), 0)
   assert.equal(await page.evaluate(() => writes.length), 0)
+})
+
+test('体检连续核实定位下一项，导出保留全部原行，失败时禁用过时批次', async (t) => {
+  await auditFixture(t)
+  await action('标为已核实').click()
+  await page.getByLabel('核实备注（选填）').fill('已核对原表')
+  await confirmAudit(1)
+  await page.locator('.audit-proof h2').filter({ hasText: '乙' }).waitFor()
+  await action('查看记录或撤销').click()
+  await page
+    .locator('.audit-proof')
+    .getByText(/已核对原表/)
+    .first()
+    .waitFor()
+  await action('导出 XLSX').click()
+  const snapshot = await page.evaluate(() => window.saved.snapshot)
+  assert.equal(snapshot.rows.length, 2)
+  for (const row of snapshot.rows) {
+    assert.equal(row[snapshot.headers.indexOf('核实备注')], '已核对原表')
+    assert.ok(row.includes('130.00'))
+  }
+  await page.getByLabel('全选本页').check()
+  await action('批量撤销').click()
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__,
+      read = api.invoke
+    api.invoke = (cmd, args) => {
+      if (args.op === 'auditOverview') throw Error('本次体检读取失败')
+      return read(cmd, args)
+    }
+    refreshStage(3)
+  })
+  await page.locator('dialog[open]').waitFor({ state: 'hidden' })
+  await page.getByText(/本次体检读取失败/).waitFor()
+  assert.ok(await action('全部撤销').isDisabled())
+  assert.equal(await page.evaluate(() => writes.length), 1)
+})
+
+test('体检首次刷新失败保留上次结果和原表，只有手动刷新才重试', async (t) => {
+  await stageFixture(t, '体检', () => {
+    const item = '科目余额变动'
+    window.overviewArgs = []
+    window.originalLocation = null
+    window.__TAURI_INTERNALS__.invoke = async (cmd, { op, a }) => {
+      if (op === 'accountNames') return []
+      if (op === 'auditOverview') {
+        overviewArgs.push(a)
+        return {
+          revision: overviewArgs.length === 4 ? 2 : 1,
+          retryMessage: [null, '上次计算中断', '本次重试失败'][overviewArgs.length],
+          coverage: [],
+          groups: [{ item, status: '有差异', count: 1, pending: 1, acked: 0, rowCount: 1 }],
+          sources: [
+            {
+              id: 8,
+              file: '原件.xlsx',
+              sheet: '附表',
+              period: '2026',
+              dates: [],
+              states: [],
+              skipped: [18],
+              warning: '金额列未识别，原表已保留',
+            },
+          ],
+        }
+      }
+      if (op === 'auditPage')
+        return {
+          revision: a.revision,
+          hasMore: false,
+          rows: [
+            {
+              cells: ['202601', item, '期末有差额', '1201', '', '8', '18', '原件.xlsx', '附表'],
+              groupKey: '留存',
+              status: '有差异',
+              ackStatus: '待核实',
+              bookAmount: '150',
+              refAmount: '120',
+            },
+          ],
+        }
+      return originalInvoke(cmd, { op, a })
+    }
+  })
+  const detail = page.locator('.audit-proof')
+  await detail.getByText('150.00', { exact: true }).waitFor()
+  assert.match(await page.locator('.audit-message').innerText(), /上次.*结果[\s\S]*上次计算中断/)
+  assert.ok(await action('标为已核实').isDisabled())
+  assert.ok(await action('全部标为已核实').isDisabled())
+  await action('导出 XLSX').click()
+  await page.waitForFunction(() => window.saved?.snapshot?.headers?.[0] === '体检刷新状态')
+  assert.match(await page.evaluate(() => saved.snapshot.rows[0][0]), /上次.*结果.*上次计算中断/)
+  await action('资料说明').click()
+  await detail.getByText(/金额列未识别/).waitFor()
+  await action('查原表').click()
+  assert.deepEqual(await page.evaluate(() => originalLocation[0]), 8)
+  await action('刷新体检').click()
+  await page.getByText(/本次重试失败/).waitFor()
+  await action('待复核').click()
+  await detail.getByText('120.00', { exact: true }).waitFor()
+  await action('刷新体检').click()
+  await page.getByText(/本次重试失败/).waitFor({ state: 'hidden' })
+  await action('标为已核实').waitFor()
+  assert.ok(await action('标为已核实').isEnabled())
+  await page.evaluate(() => refreshStage(2))
+  await page.waitForFunction(() => overviewArgs.length === 4)
+  assert.deepEqual(await page.evaluate(() => overviewArgs), [
+    {},
+    { retry: true },
+    { retry: true },
+    {},
+  ])
+})
+
+test('体检账表和跨年可同时查看，资料说明列冲突行且不参与核实', async (t) => {
+  await stageFixture(t, '体检', () => {
+    const flow = '账表发生核对',
+      year = '跨年衔接'
+    const entries = [
+      {
+        cells: [
+          '202603',
+          flow,
+          '借差 1200.00',
+          '1003',
+          '',
+          '1',
+          '8',
+          '余额.xlsx',
+          '主表',
+          '86200',
+          '0',
+          '85000',
+          '0',
+          '1200',
+          '0',
+        ],
+        groupKey: '流',
+        status: '有差异',
+        refDr: '86200',
+        bookDr: '85000',
+        refCr: '0',
+        bookCr: '0',
+        bookSource: { src: 2, line: 59, label: '序时账' },
+        refSource: { src: 1, line: 8, label: '余额表' },
+      },
+      {
+        cells: ['202601', year, '金额变化 -500.00', '1122', '', '3', '16', '本年.xlsx', '主表'],
+        groupKey: '年',
+        from: 202512,
+        to: 202601,
+        status: '有差异',
+        prior: '旧名称',
+        current: '新名称',
+        bookAmount: '46500',
+        refAmount: '46000',
+        delta: '-500',
+      },
+      {
+        cells: ['202602', flow, '相符', '1002', '', '', '', '', ''],
+        groupKey: '合',
+        status: '已相符',
+      },
+      {
+        cells: [
+          '2026',
+          flow,
+          '区间不同',
+          '1403',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '400',
+          '0',
+          '370',
+          '0',
+          '30',
+          '0',
+        ],
+        groupKey: '范围',
+        status: '说明',
+        from: 202601,
+        to: 202612,
+        bookDr: '370',
+        refDr: '400',
+        bookCr: '0',
+        refCr: '0',
+      },
+    ]
+    window.originalLocation = null
+    window.previewOpened = false
+    window.__TAURI_INTERNALS__.invoke = async (cmd, { op, a }) => {
+      if (op === 'accountNames') return []
+      if (op === 'auditOverview')
+        return {
+          revision: 1,
+          coverage: [],
+          pending: 2,
+          acked: 0,
+          sources: [
+            {
+              id: 8,
+              file: '原件.xlsx',
+              sheet: '原表',
+              period: '2026',
+              dates: [31],
+              states: [41],
+              skipped: [45, 46],
+              warning: '',
+            },
+          ],
+          groups: entries.map(({ cells, status }) => ({
+            item: cells[1],
+            status,
+            count: 1,
+            pending: Number(status === '有差异'),
+            acked: 0,
+            rowCount: 1,
+          })),
+        }
+      if (op === 'auditPage')
+        return {
+          revision: 1,
+          hasMore: false,
+          rows: entries
+            .filter(
+              (r) =>
+                r.cells[1] === a.auditItem &&
+                (!a.auditStatus ||
+                  (a.auditStatus === '待处理' ? '有差异' : a.auditStatus) === r.status),
+            )
+            .map((r) => ({
+              ...r,
+              acked: false,
+              ackStatus: r.status === '有差异' ? '待核实' : '—',
+              fingerprint: r.groupKey,
+            })),
+        }
+      return originalInvoke(cmd, { op, a })
+    }
+  })
+  const detail = page.locator('.audit-proof')
+  await detail.getByText('1,200.00', { exact: true }).waitFor()
+  await action('序时账第 59 行').click()
+  assert.deepEqual(await page.evaluate(() => originalLocation), [2, 59])
+  await action('补充导入').click()
+  assert.equal(await page.evaluate(() => previewOpened), true)
+  await action('下一项').click()
+  assert.match(
+    await detail.innerText(),
+    /旧名称[\s\S]*46,500.00[\s\S]*新名称[\s\S]*46,000.00[\s\S]*-500.00/,
+  )
+  await action('资料说明').click()
+  await detail.getByText('400.00', { exact: true }).waitFor()
+  assert.doesNotMatch(await detail.innerText(), /30\.00|2026年12月/)
+  await action('下一项').click()
+  await detail
+    .getByText(/未解析.*2 行/)
+    .last()
+    .click()
+  await action('第 46 行').click()
+  assert.deepEqual(await page.evaluate(() => originalLocation), [8, 46])
+  assert.equal(await action('标为已核实').count(), 0)
+  await action('全部').click()
+  await action('全部标为已核实').click()
+  assert.match(await page.locator('dialog[open]').innerText(), /共 2 项/)
+  await action('取消').click()
+  assert.equal(await page.evaluate(() => writes.length), 0)
+})
+
+test('导入识别允许仅年度，试算失败可原样重试，未映射和体检结果不打断确认', async (t) => {
+  t.after(() =>
+    page.evaluate(() => {
+      window.__TAURI_INTERNALS__.invoke = window.originalInvoke
+    }),
+  )
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__
+    window.originalInvoke = api.invoke
+    window.imported = null
+    let times = 0
+    api.invoke = async (cmd, { op, a }) => {
+      if (op === 'splitOption') return false
+      if (op !== 'preview') return originalInvoke(cmd, { op, a })
+      if (!times++) return { cards: a.cards, error: '原始来源需核对' }
+      return {
+        cards: a.cards,
+        trial: {
+          org: '测试单位',
+          book: '账簿',
+          failed: 1,
+          checks: [['凭证借贷', '差额']],
+          pending: 1,
+          overlap: [],
+          cumulative: [],
+          excluded: [],
+          totals: [['B', '2026', '1', '30.00', '30.00']],
+          unmapped: 1,
+          mapping: [
+            {
+              year: 2026,
+              version: '企业会计准则',
+              items: ['应收账款'],
+              rows: [
+                {
+                  code: '1122',
+                  name: '应收账款',
+                  reason: '未指定',
+                  item: '',
+                  options: ['应收账款'],
+                },
+              ],
+            },
+          ],
+        },
+      }
+    }
+    showImport({
+      file: '年度.xlsx',
+      sheet: '年度余额',
+      kind: 'B',
+      header: 1,
+      depth: 1,
+      hidden: 0,
+      period: '2026',
+      fields: ['科目编码', '期初借'],
+      labels: ['科目编码', '期初借方'],
+      sample: ['1122', '30'],
+      known: true,
+    })
+  })
+  await action('重新试算').click()
+  await page.getByText('第 1 次重新试算未通过').waitFor()
+  await action('重新试算').click()
+  await page.getByText('第 2 次重新试算完成').waitFor()
+  await page.locator('.trial').getByText('2026年', { exact: true }).waitFor()
+  assert.doesNotMatch(
+    await page.locator('.recognition').innerText(),
+    /去映射|科目未映射|报表归属|报表科目|延期|体检提醒|勾稽体检/,
+  )
+  await action('确认导入').click()
+  assert.deepEqual(await page.evaluate(() => window.imported), ['更新', false, {}])
 })
 
 test('多行 导入提示与模板自定义维度', async () => {
@@ -3234,9 +3644,7 @@ test('多行 体检核对依据展开辅助余额的期初期末', async () => {
     stageView('体检', ['202601'], { 2026: { from: 202601, to: 202601 } })
   })
   try {
-    await page.getByText('去核实').click()
-    await page.getByText('核对依据', { exact: true }).click()
-    const dialog = page.locator('dialog[open]')
+    const dialog = page.locator('.audit-proof')
     await dialog.getByText(/涉及原表 2 行/).click()
     await dialog.getByText(/来源 7 第 402 行/).waitFor()
     assert.match(await dialog.innerText(), /期初 58.*期末 60/)

@@ -602,7 +602,6 @@ fn verified_idle(c: &Connection, from: i64, to: i64) -> Result<Vec<Vec<String>>>
     WHERE b.k='B' AND b.p=(SELECT p FROM control) AND b.firstp={year}+1 AND b.cover>=0
       AND b.included='[]' AND b.cover<=b.p AND (b.dr IS NOT NULL OR b.cr IS NOT NULL)
       AND a.d=ifnull(b.dr,0) AND a.t=ifnull(b.cr,0)
-      AND (SELECT count(DISTINCT p) FROM flows WHERE p BETWEEN {year}+1 AND (SELECT p FROM control))=(SELECT p FROM control)-{year}
       AND NOT EXISTS(SELECT 1 FROM flows WHERE p BETWEEN {stop}+1 AND {year}+99)
       AND NOT EXISTS(SELECT 1 FROM entries x WHERE x.k='B' AND x.p=b.p AND x.code>b.code AND x.code<b.code||char(1114111) AND is_child_code(b.code,x.code))"))
 }
@@ -791,9 +790,11 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     let mut trace = vec![];
     let mut opening_trace = vec![];
     let mut warnings = BTreeSet::new();
+    let mut balance_warnings = BTreeSet::new();
+    let mut income_warnings = BTreeSet::new();
     let coverage = crate::analysis::report_period(c, a)?;
     if !coverage.ok {
-        warnings.insert(format!(
+        income_warnings.insert(format!(
             "{}，缺少分月依据，累计数不能代替单月",
             coverage.label
         ));
@@ -810,7 +811,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     for r in tags {
         excluded.insert(r[0].clone(), (r[1].parse::<i64>()?, r[2].parse::<i64>()?));
     }
-    if c.query_row("SELECT EXISTS(SELECT 1 FROM closing z CROSS JOIN entries e ON e.id=z.id WHERE p BETWEEN ? AND ? AND why LIKE '%待核%')",[from,end],|r|r.get::<_,bool>(0))?{warnings.insert("部分结转待核，请到对方科目分析查看原行".into());}
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM closing z CROSS JOIN entries e ON e.id=z.id WHERE p BETWEEN ? AND ? AND why LIKE '%待核%')",[from,end],|r|r.get::<_,bool>(0))?{income_warnings.insert("部分结转待核，请到对方科目分析查看原行".into());}
     let mut direct = Totals::new();
     if nonprofit {
         for row in sets(c,&format!("SELECT name,z.why,sum(ifnull(cr,0)-ifnull(dr,0)+ifnull(z.amt,0)) FROM entries e LEFT JOIN closing z ON e.id=z.id WHERE k='J' AND p BETWEEN {from} AND {end} AND (name LIKE '%利润分配%' OR name LIKE '%未分配利润%' OR name LIKE '%本年利润%' OR name LIKE '%本年收益%' OR name LIKE '%收益分配%' OR name LIKE '%未分配收益%' OR name LIKE '%限定性净资产%' OR name LIKE '%以前年度净资产调整%') GROUP BY name,z.why"))?{
@@ -945,7 +946,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             warnings.insert(balance::NOTICE.to_owned());
         }
         if point == to {
-            check_children(&rows, &mut warnings)?;
+            check_children(&rows, &mut balance_warnings)?;
         }
         let mut t = Totals::new();
         let mut raw = Totals::new();
@@ -973,14 +974,19 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 continue;
             }
             names.insert(code.clone(), name.clone());
-            if point == to {
-                cfg.check_name(code, name);
+            let renamed_rule = cfg.map_names.get(code).filter(|old| *old != name);
+            if let Some(old) = renamed_rule.filter(|_| point == to) {
+                warnings.insert(format!("{code} 原归属适用于“{old}”，本次名称为“{name}”"));
+                pending.push(json!({"code":code,"name":name,"oldName":old,"reason":"名称变动","opening":r[5],"closing":r[9],"dr":r[6],"cr":r[7]}));
             }
             let (mut rule, inferred) = resolve(&cat, &cfg, v, code, name);
             let name_conflict = name.split('/').any(|part| part == balance::NAME_CONFLICT);
             let open_bal = signed(r, 4)?;
             let balance = if open { open_bal } else { signed(r, 8)? };
-            if !cfg.maps.contains_key(code) && !name_conflict && v.starts_with("一般企业") {
+            if (!cfg.maps.contains_key(code) || renamed_rule.is_some())
+                && !name_conflict
+                && v.starts_with("一般企业")
+            {
                 match root(name) {
                     "内部往来" if balance.is_some() => {
                         let target = if balance.unwrap() < 0 {
@@ -1067,7 +1073,18 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 } else {
                     "未映射"
                 };
-                warnings.insert(format!("{code} {name} {reason}"));
+                if balance != Some(0) {
+                    balance_warnings.insert(format!("{code} {name} {reason}"));
+                }
+                if point == to
+                    && balance_class(&cat, code, name, v).is_none()
+                    && (val(&r[6])? != 0 || val(&r[7])? != 0)
+                {
+                    income_warnings.insert(format!(
+                        "{code} {name} {reason}，借方 {}，贷方 {}",
+                        r[6], r[7]
+                    ));
+                }
                 if balance != Some(0) {
                     let class = balance_class(&cat, code, name, v);
                     match (class, balance) {
@@ -1078,7 +1095,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                                 n.checked_neg().context("待分配金额超限")?
                             };
                             put(&mut t, &format!("待分配{k}"), amount)?;
-                            warnings.insert(format!(
+                            balance_warnings.insert(format!(
                                 "{point} {code} {name} 待分配{k} {} 元",
                                 money(amount)
                             ));
@@ -1158,7 +1175,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 }
             }
             if balance.is_none() {
-                warnings.insert(format!("{point} {code} 余额待核 · {}", r[13]));
+                balance_warnings.insert(format!("{point} {code} 余额待核 · {}", r[13]));
                 missing = true;
                 if rule.profit() {
                     unavailable.insert("其中：未结转本期损益".to_owned());
@@ -1239,7 +1256,8 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                     invalid_income.insert(format!("科目:{code}"));
                     unavailable.insert(item.to_owned());
                 }
-                warnings.insert(format!("{code} 同码异名，分月用途或发生额缺依据，损益待核"));
+                income_warnings
+                    .insert(format!("{code} 同码异名，分月用途或发生额缺依据，损益待核"));
                 pending.push(
                     json!({"code":code,"name":name,"dr":r[6],"cr":r[7],"reason":"分月用途待核"}),
                 );
@@ -1376,7 +1394,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                         }
                         if flow_missing || closing_missing {
                             uncertain = true;
-                            warnings.insert(format!("{code} 损益发生额与凭证不符或区间发生额缺失，结转待核，相关利润表项目暂不出数"));
+                            income_warnings.insert(format!("{code} 损益发生额与凭证不符或区间发生额缺失，结转待核，相关利润表项目暂不出数"));
                             for k in [item, profit] {
                                 invalid_income.insert(k.into());
                             }
@@ -1513,7 +1531,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                 &raw,
                 &mut t,
                 v,
-                &mut warnings,
+                &mut balance_warnings,
                 &mut unavailable,
             )?);
             category_totals(&mut t, &cat)?;
@@ -1569,8 +1587,22 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
                     && (unavailable.contains(retained)
                         || unavailable.contains("其中：未结转本期损益"))
             {
-                unavailable.insert(total);
+                unavailable.insert(total.clone());
                 unavailable.insert("平衡差额".into());
+            }
+            if unavailable.contains(&total) || t.contains_key(&format!("待分配{class}")) {
+                let mut assigned = t
+                    .iter()
+                    .filter(|(item, _)| {
+                        !unavailable.contains(*item)
+                            && cat.get(*item).is_some_and(|rule| rule.kind == class)
+                    })
+                    .map(|(_, n)| i128::from(*n))
+                    .peekable();
+                if assigned.peek().is_some() {
+                    let n = i64::try_from(assigned.sum::<i128>()).context("已归属金额超限")?;
+                    t.insert(format!("已归属{class}小计"), n);
+                }
             }
         }
         for key in &unavailable {
@@ -1578,7 +1610,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         }
         invalid.insert(point, unavailable);
         if let Some(&n) = t.get("平衡差额").filter(|&&n| n != 0) {
-            warnings.insert(format!("{point} 资产负债表不平，差额 {} 元", money(n)));
+            balance_warnings.insert(format!("{point} 资产负债表不平，差额 {} 元", money(n)));
         }
         totals.insert(point, t);
     }
@@ -1597,7 +1629,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             "0.00",
             "0.00",
             "",
-            "分月凭证齐全，累计借贷均核平，本期无发生",
+            "已导入分录与原表累计借贷核平，本期无分录",
             src,
             line
         ]));
@@ -1627,7 +1659,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         let known =
             initial.contains_key(key) && closing.contains_key(key) && !uncertain && !bad_direct;
         if known && actual != calc {
-            warnings.insert(format!(
+            balance_warnings.insert(format!(
                 "{key} 勾稽差额 {} 元，请核对损益结转及直接变动",
                 money(actual.checked_sub(calc).context("勾稽差额超限")?)
             ));
@@ -1781,6 +1813,11 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             invalid_income.insert(format!("{key}·期末"));
         }
     }
+    if invalid_income.contains(profit) {
+        if let Some(&amount) = income.get(profit) {
+            income.insert("已归属损益小计".into(), amount);
+        }
+    }
     for k in &invalid_income {
         income.remove(k);
     }
@@ -1803,7 +1840,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         )
     }
     let (custom, notices) = formula::checked(&cfg.forms, &env)?;
-    warnings.extend(notices);
+    income_warnings.extend(notices);
     let inputs = env
         .iter()
         .filter(|(k, _)| cfg.forms.values().any(|s| s.contains(k.as_str())))
@@ -1815,7 +1852,7 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         anyhow::bail!("不允许转入合计、其中项、公式项或不适用项目")
     }
     if missing {
-        warnings.insert("资料不完整，仅列已知部分，不据此认定平衡".into());
+        balance_warnings.insert("资料不完整，仅列已知部分，不据此认定平衡".into());
     }
     if names.is_empty() {
         warnings.insert("区间没有可用账簿".into());
@@ -1831,7 +1868,9 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         cfg.map_names.retain(|code, _| cfg.maps.contains_key(code));
         for (code, name) in &names {
             if cfg.maps.contains_key(code) {
-                cfg.map_names.insert(code.clone(), name.clone());
+                cfg.map_names
+                    .entry(code.clone())
+                    .or_insert_with(|| name.clone());
             }
         }
         db::put(c, &format!("表样:{v}:{y}"), &serde_json::to_string(&cfg)?)?;
@@ -1893,10 +1932,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         let group = match name {
             "流动资产合计" => 1,
             "非流动资产合计" => 3,
-            "待分配资产" | "资产合计" => 4,
+            "已归属资产小计" | "待分配资产" | "资产合计" => 4,
             "流动负债合计" => 6,
             "非流动负债合计" => 8,
-            "待分配负债" | "负债合计" => 9,
+            "已归属负债小计" | "待分配负债" | "负债合计" => 9,
             "其中：未结转本期损益" => 11,
             "权益合计" => 12,
             "平衡差额" => 13,
@@ -1965,7 +2004,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
             }
         }
     });
-    let result = json!({"version":v,"versions":&*VERSIONS,"title":VERSIONS[v][3],"settings":cfg,"catalog":cat,"names":names,"accounts":accounts,"points":points,"balance":bs,"income":pl,"checks":checks,"trace":trace,"openingTrace":opening_trace,"detail":detail,"warnings":warnings,"incomePending":uncertain});
+    balance_warnings.extend(warnings.iter().cloned());
+    income_warnings.extend(warnings);
+    let warnings = balance_warnings.union(&income_warnings).collect::<Vec<_>>();
+    let result = json!({"version":v,"versions":&*VERSIONS,"title":VERSIONS[v][3],"settings":cfg,"catalog":cat,"names":names,"accounts":accounts,"points":points,"balance":bs,"income":pl,"checks":checks,"trace":trace,"openingTrace":opening_trace,"detail":detail,"warnings":warnings,"balanceWarnings":balance_warnings,"incomeWarnings":income_warnings,"incomePending":uncertain});
     let mut result = result;
     result["inactiveItems"] = json!(inactive.difference(&active).collect::<Vec<_>>());
     result["reliability"] = reliability;

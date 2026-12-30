@@ -3,12 +3,9 @@ import { invoke } from '@tauri-apps/api/core'
 import {
   accountDisplay,
   buildAccountHierarchy,
-  amount,
   auditAmount,
-  checkText,
   countText,
   periodText,
-  voucherText,
 } from './format'
 export async function call<T>(op: string, a: object = {}) {
   const value = await invoke<T>('ledger', { op, a })
@@ -58,12 +55,6 @@ export interface Card {
 export function allowedItems(items: string[], options: string[][]) {
   return items.filter((k) => options.every((list) => list.includes(k)))
 }
-export type MappingChoice = {
-  year: number
-  version: string
-  code: string
-  item: string
-}
 type Mode = '更新' | '补新'
 export interface Trial {
   accountNames?: [string, string][]
@@ -79,19 +70,11 @@ export interface Trial {
       }
     >
   >
-  mapping?: {
-    year: number
-    version: string
-    items: string[]
-    rows: {
-      code: string
-      name: string
-      reason: string
-      item: string
-      options: string[]
-    }[]
-  }[]
-  unmapped?: number
+  protected?: string[][]
+  voidUpdates?: string[][]
+  duplicates?: string[][]
+  blankAmounts?: number
+  missingNumbers?: number
   dimensions?: Record<
     string,
     {
@@ -139,7 +122,6 @@ function Totals({ rows }: { rows: string[][] }) {
             '行数',
             '借方金额',
             '贷方金额',
-            '借贷差额',
             '覆盖与调整期',
           ].map((h) => (
             <th key={h}>{h}</th>
@@ -149,32 +131,30 @@ function Totals({ rows }: { rows: string[][] }) {
       <tbody>
         {rows.map(
           ([kind, period, n, dr, cr, , , first, cover, included], i) => {
-            // 试算金额固定四位，先按万分之一元作差。
-            const diff =
-              BigInt(dr.replace('.', '')) - BigInt(cr.replace('.', ''))
-            const delta = amount(diff + 'e-4', {
-              小数位: diff % 100n ? '4' : '2',
-              零值: '数字',
-            }).text
             const includedPeriods: string[] = JSON.parse(included || '[]')
             const extra = includedPeriods.length
               ? '已含 ' + includedPeriods.join('、')
-              : period.includes('-') || +period % 100 > 12
-                ? '调整期'
-                : +cover < 0
-                  ? '覆盖待核实'
-                  : '常规期间'
+              : period.length === 4 || (!+period && !period.includes('-'))
+                ? '按原表'
+                : period.includes('-') || +period % 100 > 12
+                  ? '调整期'
+                  : +cover < 0
+                    ? '原表未注明'
+                    : '常规期间'
             return (
               <tr key={i}>
                 <td>{names[kind]}</td>
                 <td>
                   {first && +first < +period ? periodText(first) + '至' : ''}
-                  {periodText(period)}
+                  {period.startsWith('无期间:')
+                    ? '未注明'
+                    : period.length === 4
+                      ? period + '年'
+                      : periodText(period) || '未注明'}
                 </td>
                 <td>{countText(+n)}</td>
                 <td>{auditAmount(dr)}</td>
                 <td>{auditAmount(cr)}</td>
-                <td className={diff ? 'warn' : ''}>{delta}</td>
                 <td>{extra}</td>
               </tr>
             )
@@ -185,46 +165,36 @@ function Totals({ rows }: { rows: string[][] }) {
   )
 }
 export function Report({ t }: { t: Trial }) {
-  const groups = t.modes?.[t.mode ?? '更新']?.breakdown ?? []
   return (
     <div className="trial">
       <b>
-        {t.org || '单位待确认'}　{t.book || '账簿待确认'} ·{' '}
-        {t.saved && '导入前'}
-        {t.failed
-          ? '试算待处理 ' + countText(t.failed) + ' 项'
-          : '试算无待处理事项'}
+        {t.org || '单位待确认'}　{t.book || '账簿待确认'}
       </b>
-      {!!t.failed && (
-        <div className="trial-hint">
-          {!t.saved && (
-            <div>
-              以下为导入前体检提醒，不是导入报错，不影响正常导入。可直接点“确认导入”，导完在左侧“勾稽体检”中逐项核实或一键标为已核实。
-            </div>
-          )}
-          <strong>
-            {groups
-              .map(
-                ([item, n]) =>
-                  item +
-                  ' ' +
-                  countText(+n) +
-                  (item === '疑似重复' ? ' 组' : ' 项'),
-              )
-              .join(' · ')}
-          </strong>
+      {!!t.voidUpdates?.length && (
+        <div className="warn">
+          原凭证状态已变更。选择“更新”后，下列原凭证不再计入统计。选择“补新”保留已有分录。
+          {t.voidUpdates
+            .map(([k, p, v, n]) => format([k, p, v, n + ' 行']))
+            .join('、')}
         </div>
       )}
-      {!!t.uncertain && (
-        <p>有 {countText(t.uncertain)} 行的日期或金额不完整，请复核。</p>
-      )}
-      {!!t.unmapped && (
-        <p className="warn">
-          还有 {t.unmapped} 个科目未映射，报表和分析可能不完整。请到“财务报表 →
-          科目映射”处理。
+      {!!t.protected?.length && (
+        <p>
+          保留原有记录，不覆盖以下期间　{t.protected.map(format).join('、')}
         </p>
       )}
-      {!!t.pending && <p>{t.pending} 条旧勾选已挂起，请到体检页核对。</p>}
+      {!!t.duplicates?.length && (
+        <p>
+          多份来源分别保存，按下列范围统计　
+          {t.duplicates.map(format).join('、')}
+        </p>
+      )}
+      {!!t.blankAmounts && (
+        <p>借贷均空 {countText(t.blankAmounts)} 行，保留原文，不计入金额。</p>
+      )}
+      {!!t.missingNumbers && (
+        <p>无凭证号 {countText(t.missingNumbers)} 行，不拼成同一张凭证。</p>
+      )}
       {t.saved && (
         <p>
           已写入（类别、原始期间、行数）　
@@ -269,35 +239,9 @@ export function Report({ t }: { t: Trial }) {
           累计表有交叉，不能只补部分月份。{t.cumulative.map(format).join('，')}
         </p>
       )}
-      <p>
-        按整张凭证排除{'　'}
-        {t.excluded
-          .map(([reason, n]) => reason + ' ' + countText(+n))
-          .join('、') || '无'}
-      </p>
-      {groups.some(([item]) => item === '疑似重复') && (
-        <p>
-          疑似重复表示同一张凭证里有多行科目、金额、摘要与辅助完全相同的分录。软件已全部保留原记录，绝不擅自删除，导入后可双击查看原凭证核实。
-        </p>
+      {!!t.excluded?.length && (
+        <p>未计入统计的原始记录　{t.excluded.map(format).join('、')}</p>
       )}
-      <div className="checks">
-        {t.checks.map((r, i) => (
-          <span
-            className={['有差异', '待核实'].includes(r[7]) ? 'warn' : ''}
-            key={i}
-          >
-            {r[7]} ·{' '}
-            {[
-              r[1],
-              r[4] ? voucherText(r[4]) : periodText(r[0]),
-              r[3],
-              checkText(r[2]),
-            ]
-              .filter(Boolean)
-              .join('　')}
-          </span>
-        ))}
-      </div>
     </div>
   )
 }
@@ -309,17 +253,8 @@ export const review = (cards: Card[]) =>
 
 function issue(x: Card) {
   if (!x.kind) return ''
-  if (x.error || x.warning) return x.error || x.warning
+  if (x.error) return x.error
   if (!x.fields.includes('科目编码')) return '请指定科目编码列'
-  if (
-    x.period.trim() &&
-    (x.period.trim().length <= 4 ||
-      (/^[0-9]+$/.test(x.period.trim()) && x.period.trim().length !== 6)) &&
-    !x.fields.includes('期间')
-  )
-    return '请填写完整的 6 位年月'
-  if (!x.period.trim() && !x.fields.some((f) => f === '期间' || f === '日期'))
-    return '缺少期间，请填写 6 位年月或重新试算'
   return ''
 }
 
@@ -345,8 +280,6 @@ export function ImportPanel({
     mode: string,
     auto?: boolean,
     rules?: Record<string, string>,
-    mapping?: MappingChoice[],
-    defer?: boolean,
   ) => Promise<void>
   close: () => void
 }) {
@@ -360,7 +293,7 @@ export function ImportPanel({
     preview && result
       ? { ...preview, mode, failed: result.failed, checks: result.checks }
       : preview
-  const [edited, setEdited] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   const c = cards[index]
   const detail = useRef<HTMLDivElement>(null)
   const tree = useRef<HTMLDivElement>(null)
@@ -395,9 +328,7 @@ export function ImportPanel({
   useEffect(locate, [index, error])
   async function retry() {
     const next = await review(cards)
-    setEdited(false)
-    setSelection({})
-    setDefer(false)
+    setAttempt((n) => n + 1)
     set(next.cards)
     chooseMode('更新')
     show(next.trial)
@@ -408,8 +339,6 @@ export function ImportPanel({
   }
   const [auto, setAuto] = useState<boolean>()
   const [rules, setRules] = useState<Record<string, string>>({})
-  const [selection, setSelection] = useState<Record<string, string>>({})
-  const [defer, setDefer] = useState(false)
   const account = useMemo(
     () =>
       accountDisplay(
@@ -419,18 +348,6 @@ export function ImportPanel({
       ),
     [t],
   )
-  const reviews = t?.mapping ?? []
-  const mappingRef = useRef<HTMLDetailsElement>(null)
-  const choices: MappingChoice[] = []
-  let remaining = 0
-  for (const { year, version, rows } of reviews) {
-    for (const { code, item } of rows) {
-      const pick = selection[year + '/' + code] ?? item
-      if (!pick) remaining++
-      else if (pick !== item) choices.push({ year, version, code, item: pick })
-    }
-  }
-  const blocked = remaining > 0 && !defer
   const dimensions = Object.entries(t?.dimensions ?? {}).sort(
     ([, a], [, b]) => Number(b.attention) - Number(a.attention),
   )
@@ -446,14 +363,14 @@ export function ImportPanel({
           : []
       }),
     )
-    run(() => finish(mode, auto, changes, choices, defer))
+    run(() => finish(mode, auto, changes))
   }
   useEffect(() => {
     void call<boolean>('splitOption').then(setAuto)
   }, [])
   function edit(p: Partial<Card>) {
     show(undefined)
-    setEdited(true)
+    setAttempt(0)
     fail(undefined)
     const manual =
       'period' in p || 'cumulative' in p || 'kind' in p || 'cover' in p
@@ -501,16 +418,13 @@ export function ImportPanel({
         <div className="spacer" />
         {t && (
           <button
-            className={t.failed ? 'warn' : ''}
             onClick={() =>
               detail.current
                 ?.querySelector('.trial')
                 ?.scrollIntoView({ block: 'start' })
             }
           >
-            {t.failed
-              ? '试算待处理 ' + countText(t.failed) + ' 项'
-              : '查看试算结果'}
+            查看试算结果
           </button>
         )}
         <button onClick={close}>取消</button>
@@ -532,39 +446,33 @@ export function ImportPanel({
                 </option>
               </select>
             )}
-            <button
-              className="primary"
-              disabled={blocked}
-              onClick={() => submit(mode)}
-            >
+            <button className="primary" onClick={() => submit(mode)}>
               {overlap
                 ? mode === '更新'
                   ? '更新重叠月份并补新'
                   : '只补新月份'
-                : '确认导入'}
+                : pending.length
+                  ? '导入可统计行并保留原表'
+                  : result?.saved.length === 0
+                    ? '仅保存原表'
+                    : '确认导入'}
             </button>
           </>
         )}
       </div>
       <div className="import-summary">
-        共选择 {groups.size} 个文件，识别出 {cards.length} 张可见工作表（已就绪{' '}
+        共选择 {groups.size} 个文件，识别出 {cards.length} 张可见工作表（已识别{' '}
         {cards.length - pending.length - skipped} 张，需补充确认{' '}
         {pending.length} 张{skipped > 0 && '，已跳过 ' + skipped + ' 张'}）
-        {!!reviews.length && (
-          <button
-            className={remaining ? 'warn' : ''}
-            onClick={() => {
-              if (mappingRef.current) {
-                mappingRef.current.open = true
-                mappingRef.current.scrollIntoView({ block: 'start' })
-              }
-            }}
-          >
-            {remaining
-              ? '报表科目待映射 ' + remaining + ' 项'
-              : '查看报表科目核对'}
-          </button>
+        {attempt > 0 && (
+          <small role="status">
+            第 {attempt} 次重新试算{t ? '完成' : '未通过'}
+          </small>
         )}
+        {t && pending.length > 0 && (
+          <small>有 {pending.length} 张表仅保存原文</small>
+        )}
+        {error && !pending.length && <small>批次未通过，见下方详情</small>}
         {hidden > 0 && <small>已自动忽略 {hidden} 张隐藏工作表</small>}
       </div>
       <div className="import-body">
@@ -605,7 +513,9 @@ export function ImportPanel({
                             ? '多行汇总'
                             : x.known && x.dimension_note
                               ? '模板已补齐'
-                              : '已就绪'}
+                              : t
+                                ? '已就绪'
+                                : '已识别'}
                     </b>
                   </button>
                 )
@@ -616,99 +526,11 @@ export function ImportPanel({
         <div className="scroll sheet-detail" ref={detail}>
           {(problem || (error && !cards.some((x) => x.error))) && (
             <div role="alert" className="import-alert">
-              <b>
-                {c.file} / {c.sheet}
-              </b>
+              <b>{problem ? c.file + ' / ' + c.sheet : '本批文件'}</b>
               {problem || error}
-              {needsPeriod && <button onClick={locate}>去填写</button>}
             </div>
           )}
-          {!!reviews.length && (
-            <details className="dimensions" ref={mappingRef} open>
-              <summary>
-                报表科目核对 ·{' '}
-                {remaining ? '还需指定 ' + remaining + ' 项' : '请核对默认项目'}
-              </summary>
-              {reviews.map(({ year, version, rows, items }) => (
-                <section key={year}>
-                  <p>
-                    <b>
-                      {year} 年 · {version}
-                    </b>
-                    {!rows.length &&
-                      '　该年度不适用此制度，请在财务报表中核实。'}
-                  </p>
-                  {!!rows.length && (
-                    <div style={{ maxHeight: '25vh', overflow: 'auto' }}>
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>科目编码及名称</th>
-                            <th>报表项目</th>
-                            <th>判断依据</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {rows.map(({ code, name, reason, item, options }) => {
-                            const key = year + '/' + code
-                            const value = selection[key] ?? item
-                            return (
-                              <tr key={code}>
-                                <td>{account.label(code, name)}</td>
-                                <td>
-                                  <select
-                                    aria-label={
-                                      year + ' 年 ' + code + ' 报表项目'
-                                    }
-                                    value={value}
-                                    className={!value ? 'warn' : ''}
-                                    onChange={(e) =>
-                                      setSelection({
-                                        ...selection,
-                                        [key]: e.target.value,
-                                      })
-                                    }
-                                  >
-                                    {!item && (
-                                      <option value="">请选择报表项目</option>
-                                    )}
-                                    {allowedItems(
-                                      items,
-                                      options.length ? [options] : [],
-                                    ).map((k) => (
-                                      <option key={k} value={k}>
-                                        {k}
-                                        {k === item ? '（默认）' : ''}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </td>
-                                <td>{reason}</td>
-                              </tr>
-                            )
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </section>
-              ))}
-              <p>手工指定随本次导入保存，可在“财务报表 → 科目映射”修改。</p>
-              {remaining > 0 && (
-                <p className="warn">
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={defer}
-                      onChange={(e) => setDefer(e.target.checked)}
-                    />
-                    稍后处理剩余 {remaining}{' '}
-                    项，先导入查账。未映射时，报表和分析可能不完整。
-                  </label>
-                </p>
-              )}
-            </details>
-          )}
+          {c.warning && <small>{c.warning}</small>}
           <div className="tools sheet-title">
             <strong>{c.sheet}</strong>表类型
             <select
@@ -736,53 +558,32 @@ export function ImportPanel({
               </p>
             ))}
           {c.kind && (
-            <div className={'period-box' + (needsPeriod ? ' missing' : '')}>
+            <p className="period-box">
+              {c.matched ||
+                (['J', 'A'].includes(c.kind)
+                  ? '按原始日期和会计期间'
+                  : c.period || (c.year ? c.year + '年' : '按原表查阅'))}
+              {c.cumulative && !c.matched?.includes('年度累计') && '　年度累计'}
+            </p>
+          )}
+          <details
+            key={index}
+            className="advanced"
+            open={advanced || needsPeriod || !c.kind}
+          >
+            <summary>高级识别设置（表头 / 单位账簿 / 期间）</summary>
+            {c.kind && (
               <label>
-                {' '}
-                {needsPeriod ? <b>这里需要填写 · 截止年月</b> : '截止年月'}{' '}
+                指定期间（选填）
                 <input
-                  aria-label="截止年月"
+                  aria-label="指定期间"
                   aria-invalid={needsPeriod}
-                  placeholder="202612 或 2026-AA"
+                  placeholder="保留原表"
                   value={c.period}
                   onChange={(e) => edit({ period: e.target.value })}
                 />
               </label>
-              {needsPeriod &&
-                c.year &&
-                ['12', '06', '03'].map((m) => (
-                  <button key={m} onClick={() => edit({ period: c.year + m })}>
-                    填入 {c.year + m}
-                  </button>
-                ))}
-              {c.matched && !edited ? (
-                <b className="badge">{c.matched}</b>
-              ) : (
-                !needsPeriod && (
-                  <small>
-                    {c.matched
-                      ? '自动匹配结果待复核'
-                      : c.fields.some((f) => f === '期间' || f === '日期')
-                        ? '优先按原表期间或日期，缺少时才填。'
-                        : c.cumulative
-                          ? '年度累计'
-                          : '单月发生额'}
-                    {!t && '　修改后请重新试算。'}
-                  </small>
-                )
-              )}
-              {needsPeriod && (
-                <div>
-                  填 6 位年月，如 202512 表示 2025 年 12 月，202603 表示 2026 年
-                  3 月。调整期写 2025-13 或 2025-AA。
-                  {['B', 'H'].includes(c.kind) &&
-                    '累计表请在高级设置里勾选“年度累计”。'}
-                </div>
-              )}
-            </div>
-          )}
-          <details key={index} className="advanced" open={advanced || !c.kind}>
-            <summary>高级识别设置（表头 / 单位账簿 / 调整期覆盖）</summary>
+            )}
             <div className="tools">
               <label>
                 表头第{' '}
@@ -992,13 +793,14 @@ export function ImportPanel({
                       result.saved.reduce((n, r) => n + Number(r[3]), 0),
                     ) +
                     ' 行 · '}
-                {t.failed
-                  ? '有体检提醒，可在导入后核实'
+                {pending.length
+                  ? '以下工作表仅保存原文，不计入统计　' +
+                    pending
+                      .map((i) => cards[i].file + ' / ' + cards[i].sheet)
+                      .join('、')
                   : overlap
-                    ? '期间重叠，需手动确认导入方式'
-                    : t.direct
-                      ? '满足自动导入条件'
-                      : '需确认模板、单位、账簿、映射或资料完整性'}
+                    ? '请确认更新范围'
+                    : '可确认导入'}
               </p>
               <Report t={t} />
             </>

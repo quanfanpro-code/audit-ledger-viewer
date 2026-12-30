@@ -41,6 +41,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
             from: p,
             to: p,
             page: "月间".into(),
+            running_balance: a["runningBalance"].as_bool(),
             aux: aux.into(),
             exact_aux: a["exactAux"] == true,
             level: usize::MAX,

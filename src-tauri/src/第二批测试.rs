@@ -629,7 +629,11 @@ fn 年度比较按实际覆盖并保留中间缺月() {
         let a = &s.options["annual"][0];
         assert_eq!(a["months"].as_array().unwrap().len(), 10);
         assert_eq!(a["ranges"], json!([[202601, 202610]]));
-        assert_eq!(a["coverage"]["ok"], gap == 0);
+        assert_eq!(a["coverage"]["ok"], true);
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM entries WHERE p=202604 AND k='J'") > 0,
+            gap == 0
+        );
         assert!(s.periods[0].label.starts_with("2026年1—10月"));
     }
 }

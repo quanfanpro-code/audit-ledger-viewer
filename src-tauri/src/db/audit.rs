@@ -1,5 +1,5 @@
 use crate::importer::dims;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -703,6 +703,39 @@ pub fn link(c: &Connection, periods: &BTreeSet<i64>, upgrading: bool) -> Result<
     Ok(())
 }
 
+const RETRY: &str = "体检待刷新";
+pub fn refresh_optional(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
+    c.execute_batch("SAVEPOINT audit_refresh")?;
+    if let Err(e) = refresh(c, periods) {
+        c.execute_batch("ROLLBACK TO audit_refresh")?;
+        super::put(c, RETRY, &e.to_string())?;
+    }
+    c.execute_batch("RELEASE audit_refresh")?;
+    Ok(())
+}
+pub fn try_again(c: &Connection) -> Result<()> {
+    if let Err(e) = retry(c) {
+        super::put(c, RETRY, &format!("{e:#}"))?;
+    }
+    Ok(())
+}
+pub fn retry(c: &Connection) -> Result<()> {
+    if super::setting(c, RETRY)?.is_empty() {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction()?;
+    let periods = sets(
+        &tx,
+        "SELECT DISTINCT p FROM entries UNION SELECT DISTINCT p FROM issues WHERE p IS NOT NULL",
+    )?
+    .into_iter()
+    .map(|r| r[0].parse())
+    .collect::<Result<_, _>>()?;
+    refresh(&tx, &periods).context("体检刷新未完成，请稍后重试")?;
+    super::put(&tx, RETRY, "")?;
+    tx.commit()?;
+    Ok(())
+}
 pub fn refresh(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
     let mut affected = periods.clone();
     for p in periods {
@@ -1115,14 +1148,26 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
                 item.adj.insert(raw);
             }
         }
-        let complete = months.len() as i64 == p - first + 1;
-        if !complete && first < p {
+        let dated:bool=c.query_row("SELECT NOT EXISTS(SELECT 1 FROM entries WHERE k='B' AND p=?1 AND firstp=?2 AND (length(rawp)=4 OR p=0))",params![p,first],|r|r.get(0))?;
+        if !dated {
             record(
                 c,
                 p,
                 "累计覆盖",
-                "待核实",
-                "缺少分月资料，累计额不能作本月发生额",
+                "说明",
+                "余额表未注明截止月，仅列资料范围",
+                "",
+                json!({"months":months,"rawSource":p/100}),
+            )?;
+            continue;
+        }
+        if first < p && !months.is_empty() && months.len() as i64 != p - first + 1 {
+            record(
+                c,
+                p,
+                "累计覆盖",
+                "说明",
+                "按已导入分录合计，未列分录的月份不推定发生额",
                 "",
                 json!({"from":first,"months":months}),
             )?;
@@ -1159,7 +1204,7 @@ fn compare(c: &Connection, p: i64) -> Result<()> {
             let join =
                 |s: &BTreeSet<String>| s.iter().map(String::as_str).collect::<Vec<_>>().join(",");
             let mut ev = json!({"from":first,"kind":"B","cover":cover,"included":included,"adj":join(&j.adj),"bookAmount":jd,"bookDr":jd,"bookCr":jc,"refAmount":bd,"refDr":bd,"refCr":bc,"bookSrc":j.src,"bookLine":j.line,"bookIds":join(&j.sources),"refSrc":src[1],"refLine":src[2],"reference":src,"rows":j.count+usize::from(b.is_some()),"memberCount":j.count});
-            let reliable = complete && !unknown && cover >= 0;
+            let reliable = !unknown && cover >= 0;
             let mut status = "待核实";
             let mut result = "未匹配".to_string();
             if let (Some(d), Some(t), Some(x), Some(y)) = (bd, bc, jd, jc) {
@@ -1495,13 +1540,6 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                 FROM entries h WHERE k=?1 AND (p=?2 OR p BETWEEN ?3 AND ?3+11) {leaves} ORDER BY p,firstp"))?;
             let mut rows = stmt.query(params![kind, dec, jan])?;
             let mut cards = BTreeMap::new();
-            let mut months = BTreeSet::new();
-            for r in sets(
-                c,
-                &format!("SELECT DISTINCT p FROM flows WHERE p BETWEEN {jan} AND {jan}+11"),
-            )? {
-                months.insert(r[0].parse::<i64>()?);
-            }
             while let Some(r) = rows.next()? {
                 let (p, first, code, dims): (i64, i64, String, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?);
@@ -1546,8 +1584,8 @@ fn reconcile(c: &Connection, periods: &BTreeSet<i64>) -> Result<()> {
                         let proven = card.as_ref().is_some_and(|m| {
                             m.labels.iter().any(|x| x.contains("本年累计"))
                                 || m.year_start
+                                || m.cumulative
                                 || m.matched.contains("年度累计")
-                                    && (jan..=p).all(|x| months.contains(&x))
                         });
                         if !checked || !proven {
                             if start.n.is_some() {
@@ -1867,6 +1905,7 @@ const ACKS: &str = "体检已核实";
 pub(super) struct Reviews {
     fingerprints: BTreeMap<String, String>,
     saved: BTreeMap<String, Value>,
+    history: BTreeMap<String, Vec<Value>>,
 }
 impl Reviews {
     pub(super) fn before_level_refresh(c: &Connection) -> Result<Option<Self>> {
@@ -1886,6 +1925,7 @@ impl Reviews {
         Ok((!saved.is_empty()).then_some(Self {
             fingerprints,
             saved,
+            history: Default::default(),
         }))
     }
 
@@ -2045,6 +2085,7 @@ impl Reviews {
         Ok(Self {
             fingerprints,
             saved,
+            history: serde_json::from_str(&super::setting(c, "体检处理记录")?).unwrap_or_default(),
         })
     }
 
@@ -2066,6 +2107,8 @@ impl Reviews {
             .filter(|_| actionable)
             .cloned()
             .unwrap_or_else(|| json!([key, data["status"], data["rowCount"]]).to_string());
+        let history = json!(self.history.get(key));
+        data["history"] = history;
         data["fingerprint"] = json!(fingerprint);
         data["acked"] = json!(ack.is_some());
         data["ackStatus"] = json!(if ack.is_some() {
@@ -2094,7 +2137,12 @@ pub fn acknowledge(c: &mut Connection, a: &Value, undo: bool) -> Result<usize> {
             .as_str()
             .unwrap_or("");
         if undo {
-            reviews.saved.remove(key);
+            let Some(old) = reviews.saved.remove(key) else {
+                continue;
+            };
+            reviews.history.entry(key.into()).or_insert_with(|| {
+                vec![json!({"action":"已核实","at":old["at"],"note":old["note"]})]
+            });
         } else {
             ensure!(
                 reviews
@@ -2108,7 +2156,17 @@ pub fn acknowledge(c: &mut Connection, a: &Value, undo: bool) -> Result<usize> {
                 json!({"fingerprint":row["fingerprint"],"note":note,"at":at}),
             );
         }
+        reviews
+            .history
+            .entry(key.into())
+            .or_default()
+            .push(json!({"at":at,"note":note,"action":if undo {"撤销核实"} else {"已核实"}}));
     }
+    super::put(
+        &tx,
+        "体检处理记录",
+        &serde_json::to_string(&reviews.history)?,
+    )?;
     super::put(&tx, ACKS, &serde_json::to_string(&reviews.saved)?)?;
     tx.commit()?;
     Ok(reviews.fingerprints.len() - reviews.saved.len())
@@ -2141,7 +2199,20 @@ pub fn overview(c: &Connection) -> Result<Value> {
         groups.push(json!({"item":r[0],"status":r[1],"count":count,"pending":todo,"acked":acked,"rowCount":r[3].parse::<i64>()?}));
     }
     let coverage=sets(c,"SELECT DISTINCT p/100,CASE WHEN p%100>12 THEN '调整期' WHEN k='J' THEN '序时账' WHEN k='A' THEN '辅助明细' WHEN k='H' THEN '辅助余额' WHEN firstp=p THEN '月表' ELSE '累计表' END,rawp,firstp,cover,included FROM entries ORDER BY 1,2,3,4")?;
-    Ok(json!({"coverage":coverage,"groups":groups,"pending":pending,"acked":reviews.saved.len()}))
+    let mut sources = Vec::new();
+    for r in sets(c, "SELECT id,file,sheet,card FROM sources ORDER BY id DESC")? {
+        let card: Value = serde_json::from_str(&r[3]).unwrap_or_default();
+        let lines = |name: &str| card[name].as_array().cloned().unwrap_or_default();
+        let period = card["period"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .or_else(|| card["year"].as_str())
+            .unwrap_or_default();
+        sources.push(json!({"id":r[0].parse::<i64>()?,"file":r[1],"sheet":r[2],"period":period,"dates":lines("date_conflicts"),"states":lines("status_conflicts"),"skipped":lines("skipped"),"warning":([card["error"].as_str(),card["warning"].as_str()].into_iter().flatten().filter(|s|!s.is_empty()).collect::<Vec<_>>().join("，"))}));
+    }
+    Ok(
+        json!({"retryMessage":super::setting(c,RETRY)?,"sources":sources,"coverage":coverage,"groups":groups,"pending":pending,"acked":reviews.saved.len()}),
+    )
 }
 pub fn refresh_where(c: &Connection, predicate: &str) -> Result<()> {
     let ps = sets(
@@ -2151,7 +2222,7 @@ pub fn refresh_where(c: &Connection, predicate: &str) -> Result<()> {
     .into_iter()
     .map(|r| r[0].parse())
     .collect::<Result<_, _>>()?;
-    refresh(c, &ps)
+    refresh_optional(c, &ps)
 }
 
 #[cfg(test)]
@@ -2399,6 +2470,35 @@ mod 六轮调整 {
         c.execute_batch("UPDATE entries SET src=2 WHERE p=202513 AND line=1")
             .unwrap();
         assert_eq!(衔接(&c, "H"), ("已相符".into(), 1400000, 0));
+    }
+
+    #[test]
+    fn 原账170_筛选批量核实撤销仍留记录() {
+        let mut c = 样本("H", 120);
+        c.execute_batch("WITH RECURSIVE nums(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM nums WHERE x<360)
+            INSERT INTO issues(p,item,result,code,v,status,group_key,evidence)
+            SELECT 202601,'批次测试','同额',printf('%04d',x),'','待核实','测试组'||x,'{}' FROM nums").unwrap();
+        let all = Reviews::read(&c, "批次测试").unwrap();
+        assert_eq!(all.fingerprints.len(), 360);
+        let batch = all
+            .fingerprints
+            .iter()
+            .take(320)
+            .map(|(k, v)| json!({"groupKey":k,"fingerprint":v}))
+            .collect::<Vec<_>>();
+        acknowledge(&mut c, &json!({"items":batch,"note":"已对原表"}), false).unwrap();
+        assert_eq!(Reviews::read(&c, "批次测试").unwrap().saved.len(), 320);
+        let keys = batch
+            .iter()
+            .map(|x| x["groupKey"].clone())
+            .collect::<Vec<_>>();
+        acknowledge(&mut c, &json!({"groupKeys":keys}), true).unwrap();
+        let check = Reviews::read(&c, "批次测试").unwrap();
+        assert!(check.saved.is_empty());
+        let mut row = json!({"groupKey":keys[0],"status":"待核实"});
+        check.annotate(&mut row);
+        assert_eq!(row["history"][0]["note"], "已对原表");
+        assert_eq!(row["history"][1]["action"], "撤销核实");
     }
 
     #[test]

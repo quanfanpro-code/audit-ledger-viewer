@@ -18,8 +18,6 @@ export function Sidebar({
   fold,
   current,
   open,
-  checks,
-  pending,
   ready,
   importBook,
   settings,
@@ -29,8 +27,6 @@ export function Sidebar({
   fold: () => void
   current: string
   open: (name: string, newTab?: boolean) => void
-  checks: number
-  pending: number
   ready: boolean
   importBook?: () => void
   settings: () => void
@@ -44,7 +40,6 @@ export function Sidebar({
     path: string,
     action?: () => void,
     expanded?: boolean,
-    count = 0,
   ) {
     const title = pages[name] ?? name
     return (
@@ -86,7 +81,6 @@ export function Sidebar({
         ) : null}
         {!small && title}
         {expanded !== undefined && !small && <b>{expanded ? '−' : '＋'}</b>}
-        {count > 0 && <i>{count.toLocaleString('zh-CN')}</i>}
       </button>
     )
   }
@@ -126,22 +120,10 @@ export function Sidebar({
           '对方科目分析',
           'M2 2H8V8H2Z M12 12H18V18H12Z M5 8V15H12M8 5H15V12',
         )}
-        {entry(
-          '体检',
-          'M1 10H6L9 3L12 17L15 10H19',
-          undefined,
-          undefined,
-          checks,
-        )}
+        {entry('体检', 'M1 10H6L9 3L12 17L15 10H19')}
         {entry('分录清单', 'M17 10V17H3V3H13 M6 9L10 13L18 4')}
         <div className="group">映射与规则中心</div>
-        {entry(
-          '科目映射',
-          'M2 4H8V10H2Z M12 10H18V16H12Z M8 7H15V10',
-          undefined,
-          undefined,
-          pending,
-        )}
+        {entry('科目映射', 'M2 4H8V10H2Z M12 10H18V16H12Z M8 7H15V10')}
         {entry('显示偏好', 'M2 6H18M2 14H18M6 3V9M14 11V17', settings)}
         <button
           className="fold"

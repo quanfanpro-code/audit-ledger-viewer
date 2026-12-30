@@ -808,12 +808,11 @@ fn 映射核对_导入选择与原账一起提交且跨年同码改名不误套(
         b.commit_with_rules(c, "更新", &Default::default(), edits, false)
     };
     for bad in [
-        vec![],
         vec![choice("9999", "存货")],
         vec![choice("9050", "管理费用")],
         vec![choice("9051", "应付账款")],
         vec![choice("9051", "其他应收款"), choice("9051", "应收账款")],
-        vec![choice("9050", "其他非流动资产")],
+        vec![choice("9050", "无此报表项目")],
     ] {
         assert!(write(&mut c, &bad).is_err());
         assert_eq!(scalar(&c, "select count(*) from entries"), 0);
@@ -838,7 +837,7 @@ fn 映射核对_导入选择与原账一起提交且跨年同码改名不误套(
     assert_eq!(next["accounts"]["9050"]["item"], "应收票据");
 }
 #[test]
-fn 映射核对_已知模板新增未知科目须提示且允许显式延期() {
+fn 映射核对_已知模板新增未知科目直接导入无需延期() {
     let mut c = fresh();
     save(&mut c, vec![journal(202501, 10), bal(202501, 10)]);
     let mut sheets = vec![journal(202502, 20), bal(202502, 20)];
@@ -851,13 +850,10 @@ fn 映射核对_已知模板新增未知科目须提示且允许显式延期() {
     }
     let mut b = Batch::new(&c, sheets).unwrap();
     let t = b.preview(&mut c).unwrap();
-    assert_eq!(t["direct"], false);
+    assert_eq!(t["direct"], true);
     assert_eq!(t["mapping"][0]["rows"][0]["name"], "新设待核项目");
-    assert!(b
-        .commit_with_rules(&mut c, "更新", &Default::default(), &[], false)
-        .is_err());
     assert_eq!(
-        b.commit_with_rules(&mut c, "更新", &Default::default(), &[], true)
+        b.commit_with_rules(&mut c, "更新", &Default::default(), &[], false)
             .unwrap()["unmapped"],
         1
     );

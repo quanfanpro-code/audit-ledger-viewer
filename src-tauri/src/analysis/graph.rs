@@ -69,7 +69,10 @@ impl Graph {
         point: Option<i64>,
     ) -> Id {
         if x == "0.00" && arr(&r["inactiveItems"]).iter().any(|v| v == k) {
-            return self.blank(label, State::无业务, "本期无发生额和余额");
+            let id = self.input(label, x);
+            self.0[id].state = State::无业务;
+            self.0[id].reason = "原表发生额和余额均为零".into();
+            return id;
         }
         if !x.is_empty() {
             return self.input(label, x);

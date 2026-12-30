@@ -7,6 +7,7 @@ pub mod resources;
 use anyhow::{ensure, Result as Checked};
 use rusqlite::OptionalExtension;
 
+const ORIGINAL_VIEW: &str = "原账查阅版本";
 const CLOSING_REFRESH: &str = "按序时账补齐零余额明细结转";
 const DIM_RECHECK: &str = "核对原文辅助标记";
 const DIM_REFRESH: &str = "辅助维度转义迁移";
@@ -68,7 +69,8 @@ pub fn open(path: &Path) -> Result<Connection, String> {
         upgrade = version.unwrap() < 7;
     }
     let mut db = Connection::open(path).map_err(|e| e.to_string())?;
-    if upgrade {
+    // 1.6.8 同样使用第七版表结构。首次按新口径刷新前也留一份校验通过的账套。
+    if upgrade || (existing && setting(&db, ORIGINAL_VIEW).map_err(|e| e.to_string())? != "1") {
         backup(&db, path).map_err(|e| format!("升级前备份失败，已停止升级。{e}"))?;
     }
     resources::tune(&db, 1).map_err(|e| e.to_string())?;
@@ -128,7 +130,9 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
                 |r| r.get::<_, bool>(0),
             )?)
     };
-    if setting(db, DIM_REFRESH)? == "1"
+    let first_view = setting(db, ORIGINAL_VIEW)? != "1";
+    if !first_view
+        && setting(db, DIM_REFRESH)? == "1"
         && setting(db, DIM_RECHECK)? == "1"
         && setting(db, QTY_REFRESH)? == "1"
         && !pending(db)?
@@ -162,7 +166,7 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
             put(&tx, key, "1")?;
         }
     }
-    if rules || first_audit {
+    if rules || first_audit || first_view {
         audit::refresh_where(&tx, "k IN ('B','H','J')")?;
         if let Some(prior) = prior {
             prior.restore_adjustments(&tx)?;
@@ -181,9 +185,10 @@ fn refresh_book(db: &mut Connection) -> Checked<()> {
         .map(|r| r[0].parse())
         .collect::<Result<std::collections::BTreeSet<i64>, _>>()?;
         if !periods.is_empty() {
-            audit::refresh(&tx, &periods)?;
+            audit::refresh_optional(&tx, &periods)?;
         }
     }
+    put(&tx, ORIGINAL_VIEW, "1")?;
     put(&tx, ZERO_REFRESH, "1")?;
     put(&tx, RULE_REFRESH, "1")?;
     tx.commit()?;
@@ -273,6 +278,7 @@ fn migrate(db: &mut Connection, upgrade: bool) -> Checked<()> {
     put(&tx, CHILD_REFRESH, "1")?;
     put(&tx, AUDIT_REFRESH, "1")?;
     put(&tx, AUX_REFRESH, "1")?;
+    put(&tx, ORIGINAL_VIEW, "1")?;
     put(&tx, ZERO_REFRESH, "1")?;
     put(&tx, RULE_REFRESH, "1")?;
     put(&tx, DIM_REFRESH, "1")?;
@@ -398,7 +404,7 @@ fn migrate_dims(c: &Connection, legacy: bool) -> Checked<()> {
             .into_iter().map(|r|r[0].parse()).collect::<Result<_,_>>()?;
         audit::link(c, &linked, false)?;
         audit::supplement_marks(c, &marks)?;
-        audit::refresh(c, &periods)?;
+        audit::refresh_optional(c, &periods)?;
         if let Some(reviews) = reviews {
             reviews.restore_migrated(c)?;
         }
@@ -478,7 +484,7 @@ fn upgrade_data(c: &Connection) -> Checked<()> {
             "勾选签名未通过"
         );
     }
-    audit::refresh(c, &periods)?;
+    audit::refresh_optional(c, &periods)?;
     let fields="id,k,p,firstp,cover,day,word,no,v,code,name,memo,dr,cr,opening,closing,qty,unit,price,fx,enabled,src,line,ref,rawp,included";
     for (old, new) in [
         (
@@ -518,6 +524,39 @@ fn upgrade_data(c: &Connection) -> Checked<()> {
     Ok(())
 }
 
+#[test]
+fn 原账170_旧版同结构账套升级仅备份一次() {
+    let file = std::env::temp_dir().join(format!(
+        "旧账-{}-{}.auditbook",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let c = open(&file).unwrap();
+    c.execute("DELETE FROM config WHERE key='原账查阅版本'", [])
+        .unwrap();
+    put(&c, "单位", "测试旧账").unwrap();
+    drop(c);
+    let count = || {
+        std::fs::read_dir(std::env::temp_dir().join("超级小账套升级备份"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with(file.file_stem().unwrap().to_str().unwrap())
+            })
+            .count()
+    };
+    for _ in 0..2 {
+        let c = open(&file).unwrap();
+        assert_eq!(setting(&c, "单位").unwrap(), "测试旧账");
+        assert_eq!(count(), 1);
+    }
+}
 #[test]
 fn reopen_and_rollback() {
     let file = std::path::PathBuf::from(format!(

@@ -149,6 +149,9 @@ impl Session {
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
             );
+            if p == 0 {
+                continue;
+            }
             let end = p.min(p / 100 * 100 + 12);
             let start = first.min(end);
             let y = years.entry(p / 100).or_insert_with(|| Year {
@@ -178,9 +181,14 @@ impl Session {
         }
         let start = years.values().next().map_or(0, |y| y.from);
         let end = years.values().next_back().map_or(0, |y| y.to);
+        // 打开账套和刷新体检时只取菜单名称，不生成财务报表。
+        let saved = db::setting(c, &format!("制度:{}", end / 100))?;
+        let profit_title = crate::reports::VERSIONS[saved.as_str()][3]
+            .as_str()
+            .unwrap_or("利润表");
         Ok(
-            json!({"revision":self.revision,"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,
-                "estimate":db::balance::enabled(c)?, "journalOnly":audit::journal_only(c)?,
+            json!({"revision":self.revision,"profitTitle":profit_title,"path":self.path,"org":db::setting(c,"单位")?,"book":db::setting(c,"账簿")?,"start":start,"end":end,
+                "hasSources":c.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE raw IS NOT NULL)",[],|r|r.get::<_,bool>(0))?, "estimate":db::balance::enabled(c)?, "journalOnly":audit::journal_only(c)?,
                 "periods":periods,"years":years}),
         )
     }
@@ -371,12 +379,13 @@ impl Session {
             "auxDirectory" => self.aux_cache.page(c, &a, self.revision),
             "accountNames" => query::account_names(c, false),
             "multiDimAccounts" => db::balance::multi_dim_accounts(c),
-            "balanceAuxChildren" => db::balance::aux_children(
+            "balanceAuxChildren" => db::balance::aux_children_for(
                 c,
                 a["code"].as_str().unwrap_or_default(),
                 a["from"].as_i64().unwrap_or(0),
                 a["to"].as_i64().unwrap_or(0),
                 a["dimBy"].as_str().unwrap_or(""),
+                a["rangeKey"].as_str().unwrap_or(""),
             ),
             "partyCrossSummary" => db::balance::party_cross_summary(c, &a),
             "voucherCatalog" => query::voucher_catalog(c, &a),
@@ -394,7 +403,12 @@ impl Session {
                 let pending = audit::acknowledge(c, &a, op == "auditUnack")?;
                 Ok(json!({"revision":self.revision + 1,"pending":pending}))
             }
-            "auditOverview" | "auditMembers" | "auditPage" => audit_read(c, op, &a, self.revision),
+            "auditOverview" | "auditMembers" | "auditPage" => {
+                if op == "auditOverview" && a["retry"] == true {
+                    audit::try_again(c)?;
+                }
+                audit_read(c, op, &a, self.revision)
+            }
             "tags" => {
                 let tx = c.transaction()?;
                 let result = crate::closing::edit(&tx, &a)?;
@@ -497,9 +511,13 @@ impl Session {
                         card.depth,
                         false,
                     )?;
-                    current.period = card.period;
-                    current.matched = card.matched;
-                    if !card.year.is_empty() {
+                    // 重新试算仍保留手工指定。旧版自动匹配的月份不能覆盖当前原表证据。
+                    if (card.matched.is_empty() || card.matched.starts_with("年度 "))
+                        && !card.period.is_empty()
+                    {
+                        current.period = card.period;
+                        current.start_period = card.start_period;
+                        current.matched = card.matched;
                         current.year = card.year;
                     }
                     current.cover = card.cover;
@@ -577,6 +595,51 @@ impl Session {
                 }
                 tx.commit()?;
                 Ok(Value::Null)
+            }
+            "originalList" => Ok(json!(audit::sets(
+                c,
+                "SELECT id,file,sheet,created FROM sources WHERE raw IS NOT NULL ORDER BY id DESC"
+            )?)),
+            "originalRows" | "exportOriginal" => {
+                let (s, _) = importer::raw(c, id)?;
+                if op == "exportOriginal" {
+                    let Some(path) = rfd::FileDialog::new()
+                        .add_filter("工作簿", &["xlsx"])
+                        .set_file_name("原表.xlsx")
+                        .save_file()
+                    else {
+                        return Ok(Value::Null);
+                    };
+                    ensure!(!path.exists(), "请另选新文件名，以免覆盖原件");
+                    let mut book = rust_xlsxwriter::Workbook::new();
+                    let sheet = book.add_worksheet();
+                    for (i, row) in s.rows.iter().enumerate() {
+                        for (j, cell) in row.iter().enumerate() {
+                            if !cell.is_empty() {
+                                sheet.write_string(i.try_into()?, j.try_into()?, cell)?;
+                            }
+                        }
+                    }
+                    let bytes = book.save_to_buffer()?;
+                    let mut f = std::fs::File::create_new(&path)?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()?;
+                    return Ok(json!(path));
+                }
+                let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+                let search = a["search"].as_str().unwrap_or("").trim();
+                let mut count = 0;
+                let mut rows = Vec::new();
+                for (i, row) in s.rows.iter().enumerate() {
+                    if !search.is_empty() && !row.iter().any(|cell| cell.contains(search)) {
+                        continue;
+                    }
+                    if count >= offset && rows.len() < 100 {
+                        rows.push((i + 1, row));
+                    }
+                    count += 1;
+                }
+                Ok(json!({"count":count,"rows":rows,"total":s.rows.len()}))
             }
             "source" => {
                 let (s, card) = importer::raw(c, id)?;
@@ -682,6 +745,9 @@ impl AuxCache {
             q.from,
             q.to,
             q.raw_period,
+            q.balance_mode,
+            q.balance_range_key,
+            q.aux_source,
             q.adjustments_raw,
             q.code,
             q.exact_code,
@@ -773,16 +839,32 @@ impl AuxCache {
                     .join(",")
             ));
         }
-        let mut kinds = aux_flows(c)?;
+        let direct = match (q.page.as_str(), q.aux_source.as_str()) {
+            ("辅助余额", _) if q.balance_mode == "原表" => {
+                terms.push(format!(
+                    "(firstp||':'||rawp)={}",
+                    query::quote(&q.balance_range_key)
+                ));
+                Some("k='H'")
+            }
+            ("辅助明细", "主账") => Some("k='J'"),
+            ("辅助明细", "辅助账") => Some("k='A'"),
+            _ => None,
+        };
+        let (kinds, dims) = if let Some(kind) = direct {
+            (kind.to_string(), "coalesce(dims,'')".to_string())
+        } else {
+            let mut kinds = aux_flows(c)?;
+            if q.page != "辅助明细" {
+                kinds = format!("({kinds} OR (k='H' AND cover>=0 AND dims!=''))");
+            }
+            (kinds, audit::effective("entries").to_string())
+        };
         if q.page == "辅助明细" && q.business_only {
             terms.push(db::balance::BUSINESS_ONLY.into());
         }
-        if q.page != "辅助明细" {
-            kinds = format!("({kinds} OR (k='H' AND cover>=0 AND dims!=''))")
-        }
         let mut stmt = c.prepare(&format!(
-            "SELECT {},p FROM entries WHERE {kinds} AND {}",
-            audit::effective("entries"),
+            "SELECT {dims},p FROM entries WHERE {kinds} AND {}",
             terms.join(" AND ")
         ))?;
         let mut rows = stmt.query([])?;
@@ -862,6 +944,9 @@ pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Valu
                     .map_err(|_| anyhow::anyhow!("账套会话异常"))?;
                 let revision = session.revision;
                 ensure!(session.db.is_some(), "请先打开账套");
+                if op == "auditOverview" && a["retry"] == true {
+                    audit::try_again(session.db.as_ref().unwrap())?;
+                }
                 let c = Connection::open_with_flags(
                     &session.path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -439,16 +439,20 @@ fn 复核_科目余额超过四位整数上限不能翻转方向() {
 }
 
 #[test]
-fn 复核_正常十二期被替换不得沿用覆盖不明的月末余额() {
+fn 复核_正常十二期被替换保留原表与实际差额() {
     let mut c = fresh();
     save(&mut c, vec![journal(202612, 100), bal(202612, 100)]);
     assert_eq!(query(&c, &q("余额")).unwrap().rows[0][9], "100.00");
     save(&mut c, vec![journal(202612, 80)]);
     assert_eq!(
-        scalar(&c, "SELECT count(*) FROM entries WHERE k='B' AND cover=-1"),
+        scalar(&c, "SELECT count(*) FROM entries WHERE k='B' AND cover=0"),
         4
     );
-    assert_eq!(query(&c, &q("余额")).unwrap().rows[0][9], "");
+    assert_eq!(query(&c, &q("余额")).unwrap().rows[0][9], "100.00");
+    assert_eq!(
+        scalar(&c, "SELECT sum(dr) FROM entries WHERE k='J'"),
+        800000
+    );
 }
 
 #[test]
@@ -524,12 +528,19 @@ fn 复核_跨年衔接不能忽略已含调整期的覆盖范围() {
     );
     save(&mut c, vec![journal(202613, 8)]);
     assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='B' AND included='[\"202613\"]'"
+        ),
+        4
+    );
+    assert_eq!(
         sets(
             &c,
             "SELECT result FROM issues WHERE item='跨年衔接' AND code='001'"
         )
         .unwrap()[0][0],
-        "待核"
+        "相符"
     );
 }
 
@@ -607,11 +618,16 @@ fn 复核_未作废仍须检查过账状态() {
     j.rows[1][12] = "未作废，未过账".into();
     let result = save(&mut c, vec![j]);
     assert_eq!(result["excluded"], json!([["未过账", "1"]]));
-    assert_eq!(query(&c, &q("序时账")).unwrap().len(), 0);
+    assert_eq!(query(&c, &q("序时账")).unwrap().len(), 1);
+    assert_eq!(scalar(&c, "SELECT cr FROM entries WHERE k='J'"), 100000);
     let mut j = journal(202602, 10);
     j.rows[1][12] = "未作废，已过账".into();
     save(&mut c, vec![j]);
-    assert_eq!(query(&c, &q("序时账")).unwrap().len(), 2);
+    assert_eq!(query(&c, &q("序时账")).unwrap().len(), 3);
+    assert_eq!(
+        scalar(&c, "SELECT count(*) FROM entries WHERE k='J' AND p=202602"),
+        2
+    );
 }
 
 #[test]
@@ -1747,7 +1763,8 @@ fn 二轮12_多年度比较沿用主口径起点() {
     .unwrap();
     let p = &s.periods[0];
     assert_eq!((p.from, p.to), (202501, 202509));
-    assert!(!p.ok && s.periods[1].prior.is_none());
+    assert!(p.ok && s.periods[1].prior.is_none());
+    assert_eq!((s.periods[1].from, s.periods[1].to), (202601, 202601));
     assert_eq!(s.graph.0[s.sheets[0].rows[0][0]].value, Some(300.));
 }
 
@@ -2608,8 +2625,7 @@ fn 多行_长期待摊费用三行两户核平() {
 }
 
 #[test]
-fn 多行_主科目跨表跨文件空维度及冲突继续阻断() {
-    let mut c = fresh();
+fn 多行_主科目跨表跨文件空维度及冲突保留来源不重复计入() {
     let body = "期间,科目编码,客户,期末余额\n202601,1122,甲,10";
     let mut other = sheet("余额", body);
     other.sheet = "表二".into();
@@ -2621,8 +2637,22 @@ fn 多行_主科目跨表跨文件空维度及冲突继续阻断() {
         vec![sheet("辅助余额","期间,科目编码,辅助,期末余额\n202601,1122,甲,10\n202601,1122,甲,20")],
         vec![sheet("辅助余额","期间,科目编码,客户,辅助,期末余额\n202601,1122,甲,客户:乙,10\n202601,1122,甲,客户:乙,20")],
     ] {
-        let mut b=Batch::new(&c,input).unwrap();
-        assert!(b.preview(&mut c).unwrap_err().to_string().contains("重复"));
+        let mut c = fresh();
+        let count=input.len() as i64;
+        let old=scalar(&c,"SELECT count(*) FROM sources");
+        let b=preview(&mut c,input);
+        let duplicate=&b.summary["duplicates"][0];
+        assert_eq!(duplicate[2].as_str().unwrap().split_whitespace().next(),Some("1122"));
+        b.commit(&mut c,"更新").unwrap();
+        assert_eq!(scalar(&c,"SELECT count(*) FROM sources"),old+count);
+        if count==2 {
+            assert_eq!(duplicate[4],"相同版本仅计一次");
+            assert_eq!(scalar(&c,"SELECT count(*) FROM entries WHERE k='H' AND closing=100000"),1);
+            assert_eq!(scalar(&c,"SELECT count(*) FROM entries WHERE k='B' AND memo='按原表辅助明细汇总' AND closing=100000"),1);
+        } else {
+            assert_eq!(duplicate[4],"版本冲突，暂不计入");
+            assert_eq!(scalar(&c,"SELECT count(*) FROM entries"),0);
+        }
     }
 }
 

@@ -1,0 +1,50 @@
+.dialog.original-sheet {
+  display: flex;
+  flex-direction: column;
+  width: 96vw;
+  height: 92vh;
+  max-width: 96vw;
+  gap: 12px;
+  padding: 18px;
+}
+.original-sheet header,
+.original-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.original-sheet header select {
+  flex: 1;
+  min-width: 160px;
+}
+.original-grid {
+  flex: 1;
+  overflow: auto;
+  user-select: text;
+}
+.original-grid table {
+  width: max-content;
+  border-spacing: 0;
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.original-grid td,
+.original-grid th {
+  white-space: pre-wrap;
+  max-width: 550px;
+  overflow-wrap: anywhere;
+  padding: 6px 10px;
+  border: 1px solid #8193ae42;
+}
+.original-grid th {
+  position: sticky;
+  left: 0;
+  background: #294368;
+  color: white;
+  text-align: right;
+}
+.original-grid tr:hover,
+.original-grid .at-line {
+  background: #569dff21;
+}

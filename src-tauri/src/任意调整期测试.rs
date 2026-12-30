@@ -117,7 +117,7 @@ fn balance(c: &mut Connection, n: i64, cover: &str) {
     b.commit(c, "更新").unwrap();
 }
 #[test]
-fn 任意调整期_跳号追加覆盖清单与旧余额失效() {
+fn 任意调整期_跳号追加保留原余额及已含调整清单() {
     let mut c = fresh();
     let check = |c: &Connection, n: &str| {
         let r = &query(c, &q("余额")).unwrap().rows[0];
@@ -141,7 +141,7 @@ fn 任意调整期_跳号追加覆盖清单与旧余额失效() {
     save(&mut c, vec![voucher("TZ", 5)]);
     check(&c, "129.00");
     save(&mut c, vec![voucher("AA", 4)]);
-    check(&c, "");
+    check(&c, "129.00");
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn 任意调整期_已含部分的账表核对与跨年衔接() {
     )
     .unwrap();
     assert_eq!(issues, vec![vec!["相符".to_owned()]; 2]);
-    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='账表发生核对' AND p=202612 AND status='待核实'"),2);
+    assert_eq!(scalar(&c,"SELECT count(*) FROM issues WHERE item='账表发生核对' AND p=202612 AND status='待核实'"),0);
     save(
         &mut c,
         vec![sheet(

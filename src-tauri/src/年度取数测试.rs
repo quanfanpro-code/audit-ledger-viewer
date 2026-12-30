@@ -1,6 +1,171 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn 原账查阅_年度只取原表区间且不依赖体检() {
+    let mut c = fresh();
+    save(&mut c, vec![
+        sheet("余额","期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202611,1002,银行存款,100,60,0,160\n202611,4001,实收资本,-100,0,60,-160"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方\n20260101,1,1002,银行存款,8,0\n20261201,2,1002,存款新名,9,0")
+    ]);
+    let read = |to| {
+        query(
+            &c,
+            &serde_json::from_value(json!({
+                "page":"余额","from":202601,"to":to,"balanceMode":"原表"
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    for to in [202611, 202612] {
+        let t = read(to);
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(
+            &t.rows[0][4..10],
+            ["借", "100.00", "60.00", "0.00", "借", "160.00"]
+        );
+        assert_eq!(
+            &t.rows[1][4..10],
+            ["贷", "100.00", "0.00", "60.00", "贷", "160.00"]
+        );
+        assert_eq!(t.rows[0][1], "银行存款");
+        assert_eq!(t.meta["balanceRange"]["to"], 202611);
+        assert_eq!(t.meta["fullTotals"]["dr"], "60.00");
+        assert!(t.rows[0][13].contains("202611"));
+        assert_eq!(t.rows[0][15], "2");
+    }
+    let verify_selection = |t, source: &str| {
+        let sel = exporter::Selection::new(&c, Arc::new(t), &[[0, 0, 0, 13]], "选区").unwrap();
+        let text = sel.copy(&c, 0).unwrap();
+        assert_eq!(text.trim().split('\t').nth(13), Some(source));
+        let bytes = sel.render(&c, false, |_| Ok(())).unwrap();
+        let p = path("xlsx");
+        fs::write(&p, bytes).unwrap();
+        let sheets = super::read(&p).unwrap();
+        assert!(sheets[0]
+            .rows
+            .iter()
+            .any(|row| row.iter().any(|v| v == source)));
+    };
+    let rows = read(202612).rows;
+    c.execute_batch("DELETE FROM issues").unwrap();
+    db::put(&c, db::balance::OPTION, "1").unwrap();
+    assert_eq!(read(202612).rows, rows);
+    verify_selection(read(202612), "2026年1至11月（202611）原表");
+    c.execute_batch("UPDATE entries SET rawp='2026',p=202612,dr=NULL WHERE k='B'")
+        .unwrap();
+    let t = read(202612);
+    assert_eq!(t.meta["balanceRange"]["rawPeriod"], "2026");
+    assert!(t.meta["balanceRange"]["to"].is_null());
+    assert!(!t.rows[0][13].contains("12月"));
+    assert_eq!(&t.rows[0][5..10], ["100.00", "", "0.00", "借", "160.00"]);
+    assert!(t.meta["fullTotals"]["dr"].is_null());
+    assert_eq!(t.meta["fullTotals"]["cr"], "60.00");
+    verify_selection(t, "2026年度原表");
+}
+
+#[test]
+fn 原账查阅_辅助展开只取所选区间() {
+    let mut c = fresh();
+    save(&mut c,vec![
+        sheet("余额","期间,科目编码,科目级次,客户,年初余额,累计借方,累计贷方,期末余额\n202611,1122,1,,0,1,0,1\n202611,1122,,甲,0,1,0,1"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方,客户\n20261101,1,1122,应收账款,2,0,丙\n20261201,1,1122,应收账款,5,0,乙")]);
+    let value =
+        db::balance::aux_children_for(&c, "1122", 202601, 202612, "客户", "202601:202611").unwrap();
+    assert_eq!(value["rows"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["rows"][0]["name"], "甲");
+    assert_eq!(value["rows"][0]["dr"], "1.00");
+    assert_eq!(value["diff"]["dr"], "0.00");
+    c.execute_batch("UPDATE entries SET firstp=202611 WHERE k='H'")
+        .unwrap();
+    let value =
+        db::balance::aux_children_for(&c, "1122", 202601, 202612, "客户", "202601:202611").unwrap();
+    assert_eq!(value["rows"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["rows"][0]["name"], "丙");
+    assert_eq!(value["rows"][0]["dr"], "2.00");
+    assert!(value["rows"][0]["closing"].is_null());
+    assert_eq!(value["diff"]["dr"], "-1.00");
+    assert!(value["missingBalanceReason"]
+        .as_str()
+        .unwrap()
+        .contains("仅列分录发生额"));
+}
+
+#[test]
+fn 原账查阅_明细可选滚算且无分录月不打断() {
+    let mut c = fresh();
+    save(&mut c,vec![
+        sheet("余额","期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202611,1002,银行存款,100,60,0,160"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方\n20260101,1,1002,银行存款,8,0\n20260301,2,1002,银行存款,9,0")
+    ]);
+    let read = |running, from| {
+        query(
+            &c,
+            &serde_json::from_value(json!({
+                "page":"明细","from":from,"to":202603,"code":"1002","runningBalance":running
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .ids
+        .into_iter()
+        .map(|x| x.1)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(read(true, 202601), [Some(1080000), Some(1170000)]);
+    assert_eq!(read(true, 202603), [Some(1170000)]);
+    assert_eq!(read(false, 202601), [None, None]);
+    let march = |running| {
+        monthly::read(
+            &c,
+            &json!({
+                "from":202603,"to":202603,"code":"1002","runningBalance":running
+            }),
+        )
+        .unwrap()[0]
+            .clone()
+    };
+    assert_eq!(march(false)[6], "9.00");
+    assert_eq!(march(false)[10], "");
+    assert_eq!(march(true)[10], "117.00");
+}
+
+#[test]
+fn 原账查阅_仅年度表可查全年不能当十二月发生额() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202612,1002,银行存款,100,60,0,160\n202612,6001,主营业务收入,0,0,60,-60")]);
+    c.execute_batch("UPDATE entries SET rawp='2026' WHERE k='B'")
+        .unwrap();
+    let r = reports::run(&mut c, &json!({"from":202601,"to":202612,"readOnly":true})).unwrap();
+    assert_eq!(r["coverage"]["ok"], true);
+    assert!(
+        r["income"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v[0] == "营业收入" && v[1] == "60.00"),
+        "{}",
+        r["trace"]
+    );
+    assert!(!r["trace"].to_string().contains("202612 余额表"));
+    let p = analysis::report_period(&c, &json!({"from":202612,"to":202612})).unwrap();
+    assert!(!p.ok);
+    let p = analysis::report_period(&c, &json!({"from":202601,"to":202612})).unwrap();
+    assert!(p.ok);
+    assert!(!p.label.contains("12月"));
+    let month = monthly::read(
+        &c,
+        &json!({"from":202612,"to":202612,"runningBalance":false}),
+    )
+    .unwrap();
+    assert!(month
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r[6] == "" && r[7] == "" && r[10] == ""));
+}
+
 fn 年账() -> Connection {
     let mut c = fresh();
     let mut j = String::from("日期,凭证号,科目编码,科目名称,借方,贷方,客户");
@@ -39,6 +204,100 @@ fn 年账() -> Connection {
         1
     );
     c
+}
+
+#[test]
+fn 原账查阅_原级次优先且期间独立切换() {
+    let c = fresh();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,code,name,extra,dims,opening,dr,cr,closing,src,line,cover) VALUES
+        ('B',0,'无期间',0,'9999','未注明','','',0,0,0,0,1,1,0),
+        ('B',202611,'202611',202601,'1002','银行存款','1','',80000,20000,0,100000,2,2,0),
+        ('B',202611,'202611',202601,'10021','甲户','2','',80000,NULL,NULL,100000,2,3,0),
+        ('B',202611,'202611',202601,'100201','乙户','1','',0,0,0,0,2,4,0),
+        ('B',202611,'202611',202611,'1002','银行存款','1','',90000,10000,0,100000,2,2,0),
+        ('B',202612,'2026',202601,'1002','银行存款','1','',80000,30000,0,110000,3,2,0)").unwrap();
+    assert_eq!(
+        db::balance::bounds(&c, &q("余额")).unwrap(),
+        (202601, 202612)
+    );
+    let read =
+        |key, level| {
+            query(&c,&serde_json::from_value(json!({
+        "page":"余额","balanceMode":"原表","balanceRangeKey":key,"level":level,"full":true
+    })).unwrap()).unwrap()
+        };
+    let annual = read("", 1);
+    assert_eq!(annual.meta["balanceRanges"].as_array().unwrap().len(), 3);
+    assert_eq!(annual.meta["balanceRange"]["label"], "2026年度");
+    assert_eq!(annual.rows[0][9], "11.00");
+    let ytd = read("202601:202611", 1);
+    assert_eq!(ytd.rows.len(), 2);
+    assert_eq!(ytd.meta["fullTotals"]["dr"], "2.00");
+    assert_eq!(ytd.meta["fullTotals"]["closingDr"], "10.00");
+    let detail = read("202601:202611", 2);
+    assert_eq!(detail.rows[2][1], "银行存款/甲户");
+    assert_eq!(detail.rows[2][6], "");
+    assert_eq!(read("202611:202611", 1).rows[0][5], "9.00");
+}
+
+#[test]
+fn 原账查阅_两套辅助明细独查且原表分项不抵销() {
+    let c = fresh();
+    c.execute_batch("INSERT INTO entries(k,p,rawp,firstp,code,name,dims,opening,dr,cr,closing,src,line,cover,day,link) VALUES
+        ('J',202601,'202601',202601,'1122','应收账款','客户:甲',NULL,10000,0,NULL,1,2,0,'2026-01-01',NULL),
+        ('A',202601,'202601',202601,'1122','应收账款','客户:甲；项目:一',NULL,10000,0,NULL,2,2,0,'2026-01-01',1),
+        ('H',202601,'202601',202601,'1122','应收账款','客户:甲',0,10000,0,10000,3,2,0,'',NULL),
+        ('H',202601,'202601',202601,'1122','应收账款','客户:甲；项目:一',0,10000,0,10000,3,3,0,'',NULL)").unwrap();
+    for (source, id) in [("主账", 1), ("辅助账", 2)] {
+        let t = query(
+            &c,
+            &serde_json::from_value(json!({
+                "page":"辅助明细","auxSource":source,"runningBalance":false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t.ids, [(id, None)]);
+    }
+    let t = query(
+        &c,
+        &serde_json::from_value(json!({
+            "page":"辅助余额","balanceMode":"原表"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(t.rows.len(), 2);
+    assert_ne!(t.row_ids[0], t.row_ids[1]);
+}
+
+#[test]
+fn 原账查阅_未归属保留小计且两表各列取数说明() {
+    let mut c = fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202609,1002,银行存款,100,90,0,190\n202609,6001,主营业务收入,0,0,90,-90\n202609,9999,待查,-100,0,0,-100")]);
+    let a = json!({"from":202601,"to":202609,"readOnly":true});
+    let r = reports::run(&mut c, &a).unwrap();
+    assert_eq!(r["coverage"]["ok"], true);
+    let amount = |kind: &str, name: &str| {
+        r[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x[0] == name)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(amount("balance", "资产合计"), "");
+    assert_eq!(amount("balance", "已归属资产小计"), "190.00");
+    assert_eq!(amount("income", "营业收入"), "90.00");
+    c.execute_batch("UPDATE entries SET closing=-900000 WHERE code='9999'; UPDATE entries SET code='4001',name='实收资本' WHERE code='9999'").unwrap();
+    let r = reports::run(&mut c, &a).unwrap();
+    assert!(r["balanceWarnings"].to_string().contains("资产负债表不平"));
+    assert!(!r["incomeWarnings"].to_string().contains("资产负债表不平"));
 }
 
 #[test]

@@ -20,6 +20,7 @@ export function PeriodPicker({
   periods,
   years,
   rawPeriod,
+  originalLabel,
   adjustments,
   change,
 }: {
@@ -30,6 +31,7 @@ export function PeriodPicker({
   periods: string[]
   years: YearRanges
   rawPeriod?: string
+  originalLabel?: string
   adjustments?: string[]
   change: (v: {
     from: number
@@ -71,14 +73,9 @@ export function PeriodPicker({
   const unlocked = !rawPeriod && adjustments === undefined
   const shortcuts = list.map((y) => {
     const r = years[y]
-    const title = [
-      month(r.from) + ' 至 ' + month(r.to),
-      ...r.cumulative.map(([a, b]) => (a % 100) + '–' + (b % 100) + '月累计'),
-      ...r.adjustments,
-      r.missing.length ? '缺' + r.missing.join('、') + '月' : '',
-    ]
-      .filter(Boolean)
-      .join(' · ')
+    const title = periods.includes(String(y))
+      ? y + '年度'
+      : month(r.from) + ' 至 ' + month(r.to)
     return (
       <button
         key={y}
@@ -112,12 +109,12 @@ export function PeriodPicker({
           show(true)
         }}
       >
-        {from || to
-          ? month(from || start) + ' 至 ' + month(to || end)
-          : rawPeriod || '全部期间'}
-        {!!current?.missing.length &&
-          ' · 缺' + current.missing.join('、') + '月'}
-        {!!current?.adjustments.length &&
+        {originalLabel ||
+          (from || to
+            ? month(from || start) + ' 至 ' + month(to || end)
+            : rawPeriod || '全部期间')}
+        {!originalLabel &&
+          !!current?.adjustments.length &&
           ' · ' + current.adjustments.join('、')}{' '}
         ▾
       </button>

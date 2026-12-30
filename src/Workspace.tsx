@@ -23,12 +23,7 @@ import {
   monthlyRows,
   type Account,
 } from './views/序时账与明细'
-import {
-  AuxTools,
-  crossSummary,
-  auxWidths,
-  auxLink,
-} from './views/辅助账'
+import { AuxTools, crossSummary, auxWidths, auxLink } from './views/辅助账'
 
 import { Display, type useSettings, amountText } from './偏好'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -46,14 +41,13 @@ import {
   call,
   ImportPanel,
   review,
-  Report,
   Templates,
   type Card,
   type History,
   type Trial,
-  type MappingChoice,
 } from './Import'
 import './workspace.css'
+import { OriginalSheet } from './views/原表查阅'
 import { exportSheet } from './components/报表归属'
 import { Finance } from './Finance'
 import { Stage } from './Stage'
@@ -62,6 +56,7 @@ import { TabBar, type Action, type Tab } from './layout/TabBar'
 import { types } from './Finance'
 import { useDisplay } from './偏好'
 type Book = {
+  profitTitle?: string
   revision: number
   org: string
   book: string
@@ -72,6 +67,7 @@ type Book = {
   years: YearRanges
   estimate: boolean
   journalOnly: boolean
+  hasSources: boolean
 }
 const estimateLabel = '无余额表时按期初为0推算'
 const estimateHelp =
@@ -92,6 +88,8 @@ import {
   decimal4,
 } from './views/科目余额表'
 export type Info = {
+  balanceRange?: { label: string; key: string }
+  balanceRanges?: { label: string; key: string }[]
   sourceQuery?: object
   nav?: Nav
   tag?: string
@@ -113,6 +111,10 @@ export type Info = {
   count: number
 }
 export type Filter = {
+  balanceMode?: '原表' | '推算' | '辅助汇总'
+  balanceRangeKey?: string
+  runningBalance?: boolean
+  auxSource?: string
   rawPeriod?: string
   adjustments?: string[]
   amountMode?: string
@@ -200,7 +202,7 @@ const fresh = (q: Filter): View => ({
 })
 const help = {
   导入前强制预览:
-    '第一次导账会自动弹出识别确认卡，不必点这里。同格式的表再导入时，软件会记住列规则，没发现异常就直接导入。想每次都先看一眼确认卡，就从这里选文件。',
+    '第一次导账会自动弹出识别确认卡，不必点这里。同格式的表再导入时，软件会记住列规则，没有需要选择的覆盖范围等事项时就直接导入。想每次都先看一眼确认卡，就从这里选文件。',
   导入结构映射:
     '第一次导账用不到。导完才发现把本年累计当成了本月发生，或借贷列选反了？在这里改好列规则，重导账套里保存的原表，不用删账套。',
   单位与辅助维度:
@@ -460,7 +462,7 @@ export function Workspace({
     [closed, remember] = useState<Sheet>()
   const [focus, toggle] = useState(false),
     [other, pair] = useState('')
-  const [badges, count] = useState({ checks: 0, pending: 0, profit: '利润表' })
+  const [original, setOriginal] = useState<{ id?: number; line?: number }>()
   const current = tabs.find((t) => t.id === active)
   const [settings, configure] = useState(false)
   const [busy, setBusy] = useState(''),
@@ -469,7 +471,6 @@ export function Workspace({
   const [cards, showCards] = useState<Card[]>(),
     [importError, setImportError] = useState<string>(),
     [trial, setTrial] = useState<Trial>(),
-    [report, result] = useState<Trial>(),
     [history, templates] = useState<History>()
   function run(fn: () => Promise<void>, title = '正在处理…') {
     err('')
@@ -554,9 +555,8 @@ export function Workspace({
     if (!book) return
     const refreshBook = (event: Event) => {
       if (event instanceof CustomEvent && event.detail?.pending != null) {
-        const { revision, pending } = event.detail
+        const { revision } = event.detail
         if (revision > book.revision) {
-          count((x) => ({ ...x, checks: pending }))
           setBook({ ...book, revision })
         }
         return
@@ -570,38 +570,11 @@ export function Workspace({
     window.addEventListener('ledger-revision', refreshBook)
     return () => window.removeEventListener('ledger-revision', refreshBook)
   }, [book])
-  useEffect(() => {
-    if (!book?.periods.length) return
-    let alive = true
-    const from = Math.max(book.start, Math.floor(book.end / 100) * 100 + 1)
-    void call<{ pending?: unknown[]; title: string }>('reports', {
-      from,
-      to: book.end,
-      readOnly: true,
-    })
-      .then((r) => {
-        if (alive)
-          count((x) => ({
-            ...x,
-            pending: r.pending?.length ?? 0,
-            profit: r.title || '利润表',
-          }))
-      })
-      .catch(() => {})
-    void call<{ pending: number }>('auditOverview')
-      .then(({ pending }) => {
-        if (alive) count((x) => ({ ...x, checks: pending }))
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [book])
   async function manage(op: string, args?: object) {
     const b = await call<Book | null>(op, args)
     if (!b && op !== 'close') return
     if (op === 'open' && book && b?.revision === book.revision) return
-    const tab = makeTab('余额')
+    const tab = makeTab(b?.journalOnly ? '序时账' : '余额')
     setTabs(b?.periods.length ? [tab] : [])
     activate(tab.id)
     remember(undefined)
@@ -609,7 +582,7 @@ export function Workspace({
     toggle(false)
     setBook(b ?? undefined)
     msg('')
-    count({ checks: 0, pending: 0, profit: '利润表' })
+    setOriginal(b?.hasSources && !b.periods.length ? {} : undefined)
     if (op === 'new') {
       setCreating(false)
       collapse(false)
@@ -622,16 +595,13 @@ export function Workspace({
     key: string,
     auto?: boolean,
     rules?: Record<string, string>,
-    mapping?: MappingChoice[],
-    defer?: boolean,
   ) {
-    const t = await call<Trial>('commit', { key, auto, rules, mapping, defer })
+    await call('commit', { key, auto, rules })
     showCards(undefined)
     setTrial(undefined)
     templates(undefined)
 
     await manage('info')
-    result(t)
   }
   async function pick(force = false, ids?: number[]) {
     const list = await call<Card[] | null>(ids ? 'reload' : 'pick', { ids })
@@ -652,350 +622,341 @@ export function Workspace({
   return (
     <Display.Provider value={prefs}>
       <BookAccounts book={book}>
-      <div
-        className="shell real"
-        data-theme={prefs.主题}
-        style={{ fontFamily: prefs.字体, fontSize: +prefs.字号 }}
-      >
-        {dialog}
-        <TabBar
-          name={
-            book?.org ||
-            book?.book ||
-            book?.path.split('\\').at(-1) ||
-            '超级小账套'
-          }
-          items={tabs}
-          active={active}
-          act={act}
-          compare={!!other}
-          focus={focus}
-          toggle={() => toggle(!focus)}
-          theme={themeButton}
-          restore={!!closed}
-          split={() =>
-            pair(other ? '' : (tabs.find((t) => t.id !== active)?.id ?? ''))
-          }
+        <div
+          className="shell real"
+          data-theme={prefs.主题}
+          style={{ fontFamily: prefs.字体, fontSize: +prefs.字号 }}
         >
-          {book && (
-            <>
-              <strong title={book.path}>
-                {book.org} {book.book}
-              </strong>
-              <button onClick={() => setGuide(true)}>导入账簿</button>
-              <HelpButton
-                label="导入前强制预览"
-                onClick={() => run(() => pick(true))}
-              />
-              <HelpButton
-                label="导入结构映射"
-                onClick={() => run(getTemplates)}
-              />
-              <HelpButton
-                label="单位与辅助维度"
-                onClick={() => configure(true)}
-              />
-            </>
-          )}
-          <button onClick={() => setCreating(true)}>新建账套</button>
-          {button(book ? '切换账套' : '打开账套', 'open')}
-          {book && (
-            <>
-              <button
-                onClick={() =>
-                  run(async () => {
-                    const path = await call<string>('pack')
-                    if (path) msg('已另存至 ' + path)
-                  })
-                }
-              >
-                另存完整账套
-              </button>
-              {button('关闭账套', 'close')}
-            </>
-          )}
-          <button
-            onClick={() =>
-              run(async () => {
-                await manage('close')
-                demo()
-              })
+          {dialog}
+          <TabBar
+            name={
+              book?.org ||
+              book?.book ||
+              book?.path.split('\\').at(-1) ||
+              '超级小账套'
+            }
+            items={tabs}
+            active={active}
+            act={act}
+            compare={!!other}
+            focus={focus}
+            toggle={() => toggle(!focus)}
+            theme={themeButton}
+            restore={!!closed}
+            split={() =>
+              pair(other ? '' : (tabs.find((t) => t.id !== active)?.id ?? ''))
             }
           >
-            性能演示
-          </button>
-          <button onClick={() => show(true)}>显示偏好</button>
-        </TabBar>
-        <div className="desk">
-          {!focus && (
-            <Sidebar
-              small={
-                small ||
-                !!(current?.view.q.page === '明细' && current.view.q.tree)
+            {book && (
+              <>
+                <strong title={book.path}>
+                  {book.org} {book.book}
+                </strong>
+                <button onClick={() => setGuide(true)}>导入账簿</button>
+                {book.hasSources && (
+                  <button onClick={() => setOriginal({})}>原表查阅</button>
+                )}
+                <HelpButton
+                  label="导入前强制预览"
+                  onClick={() => run(() => pick(true))}
+                />
+                <HelpButton
+                  label="导入结构映射"
+                  onClick={() => run(getTemplates)}
+                />
+                <HelpButton
+                  label="单位与辅助维度"
+                  onClick={() => configure(true)}
+                />
+              </>
+            )}
+            <button onClick={() => setCreating(true)}>新建账套</button>
+            {button(book ? '切换账套' : '打开账套', 'open')}
+            {book && (
+              <>
+                <button
+                  onClick={() =>
+                    run(async () => {
+                      const path = await call<string>('pack')
+                      if (path) msg('已另存至 ' + path)
+                    })
+                  }
+                >
+                  另存完整账套
+                </button>
+                {button('关闭账套', 'close')}
+              </>
+            )}
+            <button
+              onClick={() =>
+                run(async () => {
+                  await manage('close')
+                  demo()
+                })
               }
-              fold={() => collapse(!small)}
-              current={
-                current?.stage ? current.initial : (current?.view.q.page ?? '')
-              }
-              open={navigate}
-              ready={!!book?.periods.length}
-              {...badges}
-              settings={() => show(true)}
-              importBook={
-                book && !book.periods.length ? () => setGuide(true) : undefined
-              }
+            >
+              性能演示
+            </button>
+            <button onClick={() => show(true)}>显示偏好</button>
+          </TabBar>
+          <div className="desk">
+            {!focus && (
+              <Sidebar
+                small={
+                  small ||
+                  !!(current?.view.q.page === '明细' && current.view.q.tree)
+                }
+                fold={() => collapse(!small)}
+                current={
+                  current?.stage
+                    ? current.initial
+                    : (current?.view.q.page ?? '')
+                }
+                open={navigate}
+                ready={!!book?.periods.length}
+                profit={book?.profitTitle || '利润表'}
+                settings={() => show(true)}
+                importBook={
+                  book && !book.periods.length
+                    ? () => setGuide(true)
+                    : undefined
+                }
+              />
+            )}
+            {!book ? (
+              <div className="welcome">
+                <div className="eyebrow">单体账套　/　离线复核</div>
+                <h1>打开账套，开始查账</h1>
+                <p>
+                  第一步：点击“新建账套”，先选定空账套的存储目录并起名。
+                  <br />
+                  第二步：建好账套后，点“导入账簿”，选择客户的科目余额表和序时账。辅助账可稍后补导。
+                  <br />
+                  已有 .auditbook
+                  账套文件可直接点击“打开账套”，接续上次的勾选记录。
+                </p>
+                <button className="primary" onClick={() => setCreating(true)}>
+                  新建账套
+                </button>
+                {button('打开账套', 'open')}
+              </div>
+            ) : !book.periods.length ? (
+              <div className="welcome empty-book">
+                <h1>
+                  {book.hasSources ? '已保存原始工作表' : '当前账套还是空的'}
+                </h1>
+                {book.hasSources && (
+                  <button onClick={() => setOriginal({})}>原表查阅</button>
+                )}
+                <p>
+                  下一步请导入客户的科目余额表和序时账。辅助账可以一起导入，也可以稍后补导。
+                </p>
+                <button className="primary" onClick={() => setGuide(true)}>
+                  导入账簿
+                </button>
+                {message && <p role="status">{message}</p>}
+              </div>
+            ) : (
+              tabs.map((tab) => {
+                const visible = active === tab.id || other === tab.id
+                return (
+                  <main
+                    key={tab.id}
+                    hidden={!visible}
+                    className={tab.id === active ? 'front' : ''}
+                    onPointerDownCapture={() => {
+                      if (tab.id !== active) select(tab.id)
+                    }}
+                  >
+                    <Pane
+                      templates={() => run(getTemplates)}
+                      importPreview={() => run(() => pick(true))}
+                      openOriginal={(id, line) => setOriginal({ id, line })}
+                      focusMode={focus}
+                      compare={!!other && visible}
+                      tab={tab}
+                      active={tab.id === active}
+                      visible={visible}
+                      book={book}
+                      setBook={setBook}
+                      close={() => act(tab.id, '关闭')}
+                      add={add}
+                      updateTab={(patch) =>
+                        setTabs((old) =>
+                          old.map((t) =>
+                            t.id === tab.id ? { ...t, ...patch } : t,
+                          ),
+                        )
+                      }
+                      backTo={(id) =>
+                        tabs.some((t) => t.id === id) && select(id)
+                      }
+                    />
+                  </main>
+                )
+              })
+            )}
+          </div>
+          {!!book?.periods.length && message ? (
+            <div className="busy">
+              {message}
+              <button onClick={() => msg('')}>知道了</button>
+            </div>
+          ) : null}
+          {creating && (
+            <NewBook
+              create={(dir, name) => manage('new', { dir, name })}
+              cancel={() => setCreating(false)}
             />
           )}
-          {!book ? (
-            <div className="welcome">
-              <div className="eyebrow">单体账套　/　离线复核</div>
-              <h1>打开账套，开始查账</h1>
-              <p>
-                第一步：点击“新建账套”，先选定空账套的存储目录并起名。
-                <br />
-                第二步：建好账套后，点“导入账簿”，选择客户的科目余额表和序时账。辅助账可稍后补导。
-                <br />
-                已有 .auditbook
-                账套文件可直接点击“打开账套”，接续上次的勾选记录。
-              </p>
-              <button className="primary" onClick={() => setCreating(true)}>
-                新建账套
-              </button>
-              {button('打开账套', 'open')}
-            </div>
-          ) : !book.periods.length ? (
-            <div className="welcome empty-book">
-              <h1>当前账套还是空的</h1>
-              <p>
-                下一步请导入客户的科目余额表和序时账。辅助账可以一起导入，也可以稍后补导。
-              </p>
-              <button className="primary" onClick={() => setGuide(true)}>
-                导入账簿
-              </button>
-              {message && <p role="status">{message}</p>}
-            </div>
-          ) : (
-            tabs.map((tab) => {
-              const visible = active === tab.id || other === tab.id
-              return (
-                <main
-                  key={tab.id}
-                  hidden={!visible}
-                  className={tab.id === active ? 'front' : ''}
-                  onPointerDownCapture={() => {
-                    if (tab.id !== active) select(tab.id)
-                  }}
-                >
-                  <Pane
-                    templates={() => run(getTemplates)}
-                    focusMode={focus}
-                    compare={!!other && visible}
-                    tab={tab}
-                    active={tab.id === active}
-                    visible={visible}
-                    book={book}
-                    setBook={setBook}
-                    close={() => act(tab.id, '关闭')}
-                    add={add}
-                    updateTab={(patch) =>
-                      setTabs((old) =>
-                        old.map((t) =>
-                          t.id === tab.id ? { ...t, ...patch } : t,
-                        ),
-                      )
-                    }
-                    backTo={(id) => tabs.some((t) => t.id === id) && select(id)}
-                  />
-                </main>
-              )
-            })
-          )}
-        </div>
-        {!!book?.periods.length && message ? (
-          <div className="busy">
-            {message}
-            <button onClick={() => msg('')}>知道了</button>
-          </div>
-        ) : null}
-        {creating && (
-          <NewBook
-            create={(dir, name) => manage('new', { dir, name })}
-            cancel={() => setCreating(false)}
-          />
-        )}
-        {guide && (
-          <dialog
-            ref={(el) => el?.showModal()}
-            className="pop new-book"
-            aria-labelledby="guide-title"
-            onCancel={() => setGuide(false)}
-          >
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                setGuide(false)
-                run(() => pick(), '读取账表并核对…')
-              }}
+          {guide && (
+            <dialog
+              ref={(el) => el?.showModal()}
+              className="pop new-book"
+              aria-labelledby="guide-title"
+              onCancel={() => setGuide(false)}
             >
-              <strong id="guide-title">导入账簿</strong>
-              <p>
-                请选择<b>同一家公司、同一本账</b>
-                的表格。隐藏的工作表会自动忽略。
-              </p>
-              <p>
-                按住 Ctrl 可同时选中<b>科目余额表</b>和<b>序时账</b>。
-                如果客户还给了辅助余额表或辅助明细账，也可以一起选。没给就先导前两张，以后随时可以补导。
-              </p>
-              <small>
-                余额表缺期间时，一起选上同年序时账，软件会核对发生额并自动填写能确定的月份。支持
-                Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
-              </small>
-              <div>
-                <button type="button" onClick={() => setGuide(false)}>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  setGuide(false)
+                  run(() => pick(), '正在读取账表…')
+                }}
+              >
+                <strong id="guide-title">导入账簿</strong>
+                <p>
+                  请选择<b>同一家公司、同一本账</b>
+                  的表格。请按原表选择要导入的工作表。
+                </p>
+                <p>
+                  按住 Ctrl 可同时选中<b>科目余额表</b>和<b>序时账</b>。
+                  如果客户还给了辅助余额表或辅助明细账，也可以一起选。没给就先导前两张，以后随时可以补导。
+                </p>
+                <small>
+                  序时账按日期查阅，余额表可只列年度或保留原表，无需补填截止月。支持
+                  Excel（.xlsx / .xlsm / .xlsb / .xls）和 .csv 文件。
+                </small>
+                <div>
+                  <button type="button" onClick={() => setGuide(false)}>
+                    取消
+                  </button>
+                  <button className="primary" autoFocus>
+                    选择账簿文件
+                  </button>
+                </div>
+              </form>
+            </dialog>
+          )}
+          {cards && (
+            <div className="veil">
+              <ImportPanel
+                key={trial ? 'ready' : 'draft'}
+                initial={cards}
+                initialError={importError}
+                trial={trial}
+                run={run}
+                finish={finish}
+                close={() =>
+                  run(async () => {
+                    await call('discard')
+                    showCards(undefined)
+                    setTrial(undefined)
+                    err('')
+                  })
+                }
+              />
+            </div>
+          )}
+          {history && (
+            <div className="veil">
+              <Templates
+                data={history}
+                run={run}
+                refresh={getTemplates}
+                reload={(ids) => pick(true, ids)}
+                close={() => templates(undefined)}
+              />
+            </div>
+          )}
+          {original && book && (
+            <OriginalSheet
+              initial={original}
+              close={() => setOriginal(undefined)}
+            />
+          )}
+          {settings && (
+            <div className="veil">
+              <form
+                className="pop account-settings"
+                onInvalid={(e) => {
+                  const field = e.target as HTMLInputElement
+                  field.setCustomValidity('这里需要填写' + field.name)
+                }}
+                onInput={(e) =>
+                  (e.target as HTMLInputElement).setCustomValidity('')
+                }
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const form = new FormData(e.currentTarget)
+                  const data = {
+                    ...Object.fromEntries(form),
+                    estimate: form.has('estimate'),
+                  }
+                  run(async () => {
+                    setBook(await call<Book>('config', data))
+                    configure(false)
+                  })
+                }}
+              >
+                <h3>账套归属与辅助主维度</h3>
+                <p className="pair">
+                  <label>
+                    单位（必填）
+                    <input
+                      required
+                      name="单位"
+                      placeholder="单位"
+                      defaultValue={book?.org}
+                    />
+                  </label>
+                  <label>
+                    账簿（必填）
+                    <input
+                      required
+                      name="账簿"
+                      placeholder="账簿"
+                      defaultValue={book?.book}
+                    />
+                  </label>
+                </p>
+                <label className="estimate-switch" title={estimateHelp}>
+                  <input
+                    type="checkbox"
+                    name="estimate"
+                    defaultChecked={book?.estimate}
+                  />
+                  {estimateLabel}
+                </label>
+                <p>{estimateHelp}</p>
+                <Dimensions inline />
+                <button className="primary">保存</button>{' '}
+                <button type="button" onClick={() => configure(false)}>
                   取消
                 </button>
-                <button className="primary" autoFocus>
-                  选择账簿文件
-                </button>
-              </div>
-            </form>
-          </dialog>
-        )}
-        {cards && (
-          <div className="veil">
-            <ImportPanel
-              key={trial ? 'ready' : 'draft'}
-              initial={cards}
-              initialError={importError}
-              trial={trial}
-              run={run}
-              finish={finish}
-              close={() =>
-                run(async () => {
-                  await call('discard')
-                  showCards(undefined)
-                  setTrial(undefined)
-                  err('')
-                })
-              }
-            />
-          </div>
-        )}
-        {history && (
-          <div className="veil">
-            <Templates
-              data={history}
-              run={run}
-              refresh={getTemplates}
-              reload={(ids) => pick(true, ids)}
-              close={() => templates(undefined)}
-            />
-          </div>
-        )}
-        {report && (
-          <div className="veil">
-            <div className="dialog" role="dialog" aria-label="导入完成">
-              <div className="tools">
-                <strong>导入完成</strong>
-                <div className="spacer" />
-                <button
-                  className="primary"
-                  autoFocus
-                  onClick={() => {
-                    result(undefined)
-                    navigate('体检')
-                  }}
-                >
-                  查看勾稽体检
-                </button>
-                <button aria-label="开始查账" onClick={() => result(undefined)}>
-                  直接开始查账
-                </button>
-              </div>
-              <div className="scroll">
-                <p>
-                  {report.failed
-                    ? '数据已保存。建议先查看勾稽体检，核对差异和缺项。'
-                    : '数据已保存。可直接查账，也可先查看勾稽体检。'}
-                </p>
-                <Report t={report} />
-              </div>
+              </form>
             </div>
-          </div>
-        )}
-        {settings && (
-          <div className="veil">
-            <form
-              className="pop account-settings"
-              onInvalid={(e) => {
-                const field = e.target as HTMLInputElement
-                field.setCustomValidity('这里需要填写' + field.name)
-              }}
-              onInput={(e) =>
-                (e.target as HTMLInputElement).setCustomValidity('')
-              }
-              onSubmit={(e) => {
-                e.preventDefault()
-                const form = new FormData(e.currentTarget)
-                const data = {
-                  ...Object.fromEntries(form),
-                  estimate: form.has('estimate'),
-                }
-                run(async () => {
-                  setBook(await call<Book>('config', data))
-                  configure(false)
-                })
-              }}
-            >
-              <h3>账套归属与辅助主维度</h3>
-              <p className="pair">
-                <label>
-                  单位（必填）
-                  <input
-                    required
-                    name="单位"
-                    placeholder="单位"
-                    defaultValue={book?.org}
-                  />
-                </label>
-                <label>
-                  账簿（必填）
-                  <input
-                    required
-                    name="账簿"
-                    placeholder="账簿"
-                    defaultValue={book?.book}
-                  />
-                </label>
-              </p>
-              <label className="estimate-switch" title={estimateHelp}>
-                <input
-                  type="checkbox"
-                  name="estimate"
-                  defaultChecked={book?.estimate}
-                />
-                {estimateLabel}
-              </label>
-              <p>{estimateHelp}</p>
-              <Dimensions inline />
-              <button className="primary">保存</button>{' '}
-              <button type="button" onClick={() => configure(false)}>
-                取消
-              </button>
-            </form>
-          </div>
-        )}
-        {busy && (
-          <div className="busy" role="status">
-            {busy}
-          </div>
-        )}
-        {error && (
-          <div className="error" role="alert">
-            {error} <button onClick={() => err('')}>知道了</button>
-          </div>
-        )}
-      </div>
+          )}
+          {busy && (
+            <div className="busy" role="status">
+              {busy}
+            </div>
+          )}
+          {error && (
+            <div className="error" role="alert">
+              {error} <button onClick={() => err('')}>知道了</button>
+            </div>
+          )}
+        </div>
       </BookAccounts>
     </Display.Provider>
   )
@@ -1080,6 +1041,8 @@ function BookAccounts({
 }
 function Pane({
   templates,
+  importPreview,
+  openOriginal,
   focusMode,
   compare,
   tab,
@@ -1093,6 +1056,8 @@ function Pane({
   backTo,
 }: {
   templates: () => void
+  importPreview: () => void
+  openOriginal: (id?: number, line?: number) => void
   focusMode: boolean
   compare: boolean
   tab: Sheet
@@ -1210,7 +1175,20 @@ function Pane({
       ?.filter((k) => k.startsWith('dim:'))
       .map((k) => k.slice(4))
     const isCross = query.page === '跨科目汇总'
-    const sourceQuery = { ...query, include, excludes, dimKeys }
+    const sourceQuery = {
+      ...query,
+      include,
+      excludes,
+      dimKeys,
+      balanceMode:
+        query.balanceMode === '辅助汇总' &&
+        ['余额', '辅助余额'].includes(query.page)
+          ? '辅助汇总'
+          : book.estimate && query.balanceMode === '推算'
+            ? '推算'
+            : '原表',
+      runningBalance: !!query.runningBalance,
+    }
     const data = isCross
       ? await crossSummary(query, n)
       : await call<Info>('query', {
@@ -1239,7 +1217,7 @@ function Pane({
     }
 
     if (query.page === '明细' && query.unassigned) {
-      data.note = '仅列未挂该维度的主账分录，逐笔余额沿用原账，待核差额不作分录'
+      data.note = '仅列未挂该维度的主账分录，按凭证日期查阅'
     } else if (query.page === '明细' && query.monthly)
       data.rows = monthlyRows(
         await readAll(tabId, data),
@@ -1251,7 +1229,11 @@ function Pane({
     if (next.q.page === '余额')
       Object.assign(
         data,
-        await balanceRows(next.q, data.colKeys!, await readAll(tabId, data)),
+        await balanceRows(
+          { ...next.q, balanceRangeKey: data.balanceRange?.key },
+          data.colKeys!,
+          await readAll(tabId, data),
+        ),
       )
     if (n !== ticket.current) return
     data.nav = next.nav
@@ -1282,14 +1264,18 @@ function Pane({
       })
   }
   function update(patch: Partial<Filter>, delay = false) {
+    if (patch.from !== undefined || patch.to !== undefined)
+      patch.balanceRangeKey = undefined
     if (patch.code !== undefined && patch.code !== q.code)
       patch.unassigned = undefined
     if (patch.sort?.length && q.monthly) patch.monthly = false
     if (patch.aux !== undefined && patch.exactAux === undefined)
       patch.exactAux = false
     if (patch.aux !== undefined && !patch.auxKeys) patch.auxKeys = []
-    if (patch.aux !== undefined && !patch.auxPeriodKeys) patch.auxPeriodKeys = []
-    if (patch.aux !== undefined && !patch.businessOnly) patch.businessOnly = false
+    if (patch.aux !== undefined && !patch.auxPeriodKeys)
+      patch.auxPeriodKeys = []
+    if (patch.aux !== undefined && !patch.businessOnly)
+      patch.businessOnly = false
     if (patch.optional || patch.splitAccount !== undefined) patch.sort = []
     const next = fresh({ ...q, ...patch })
     next.subject =
@@ -1656,7 +1642,7 @@ function Pane({
       return
     }
     if (isBalance) {
-      const source = row.rowKind === 'aux' ? row : row.raw ?? row
+      const source = row.rowKind === 'aux' ? row : (row.raw ?? row)
       const periods = source.auxPeriodKeys
       const detail = !!periods?.length || !!row.auxiliary || page === '辅助余额'
       const members = periods?.length
@@ -1896,7 +1882,9 @@ function Pane({
         {info?.filteredTotals || info?.lines ? '筛选 ' : ''}
         {info?.count.toLocaleString() ?? 0} 行 · {prefs.金额单位}
       </b>
-      {page.includes('明细') && <span>期初 {fmt(info?.open)}</span>}
+      {page.includes('明细') && q.runningBalance && (
+        <span>期初 {fmt(info?.open)}</span>
+      )}
       {job ? (
         <>
           {job}
@@ -1940,7 +1928,7 @@ function Pane({
   const totals: Total[] = cross
     ? [{ label: <>{info?.note}</>, values: info?.cross ?? {} }]
     : page === '余额' && info?.fullTotals
-      ? balanceTotals(info, q, prefs, stat)
+      ? balanceTotals(info, q)
       : [{ label: status, values }]
   const extra = [
     q.aux,
@@ -1961,13 +1949,16 @@ function Pane({
     <div className="pane" ref={root}>
       {stage ? (
         <>
-          {book.estimate && stage !== '对方科目分析' && (
-            <div className="estimate-notice" title={estimateHelp}>
-              已开启按期初为0推算
-            </div>
-          )}
+          {book.estimate &&
+            ['资产负债表', '利润表', '财务分析'].includes(stage) && (
+              <div className="estimate-notice" title={estimateHelp}>
+                已开启按期初为0推算
+              </div>
+            )}
           <Panel
             templates={templates}
+            importPreview={importPreview}
+            openOriginal={openOriginal}
             visible={visible}
             revision={book.revision}
             tabId={tabId}
@@ -2055,14 +2046,39 @@ function Pane({
             {isBalance && book.journalOnly && !book.estimate && (
               <small title={hint}>尚无余额表</small>
             )}
-            {book.estimate && (isBalance || page.includes('明细')) && (
-              <strong className="estimate-switch" title={estimateHelp}>
-                期初为0推算
-              </strong>
+            {isBalance && (
+              <select
+                aria-label="余额来源"
+                value={q.balanceMode ?? '原表'}
+                onChange={(e) =>
+                  update({
+                    balanceMode: e.target.value as Filter['balanceMode'],
+                    balanceRangeKey: undefined,
+                  })
+                }
+              >
+                <option>原表</option>
+                <option>辅助汇总</option>
+                {book.estimate && <option>推算</option>}
+              </select>
+            )}
+            {page.includes('明细') && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!q.runningBalance}
+                  onChange={(e) => update({ runningBalance: e.target.checked })}
+                />
+                逐笔滚算
+              </label>
             )}
             {auxiliary && (
               <AuxTools
-                q={q}
+                q={{
+                  ...q,
+                  balanceMode: q.balanceMode ?? '原表',
+                  balanceRangeKey: info?.balanceRange?.key ?? q.balanceRangeKey,
+                }}
                 update={update}
                 accounts={accounts}
                 revision={book.revision}
@@ -2098,8 +2114,41 @@ function Pane({
                   adjustments={q.adjustments}
                   periods={book.periods.flat()}
                   years={book.years}
-                  change={update}
+                  change={(patch) =>
+                    update({ ...patch, balanceRangeKey: undefined })
+                  }
+                  originalLabel={
+                    isBalance ? info?.balanceRange?.label : undefined
+                  }
                 />
+                {isBalance &&
+                  info?.balanceRange &&
+                  (info.balanceRanges && info.balanceRanges.length > 1 ? (
+                    <select
+                      aria-label="余额表来源期间"
+                      value={info.balanceRange.key}
+                      onChange={(e) =>
+                        update({ balanceRangeKey: e.target.value })
+                      }
+                    >
+                      {info.balanceRanges.map((r) => (
+                        <option key={r.key} value={r.key}>
+                          {r.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null)}
+                {page === '辅助明细' && (
+                  <select
+                    aria-label="辅助明细来源"
+                    value={q.auxSource ?? ''}
+                    onChange={(e) => update({ auxSource: e.target.value })}
+                  >
+                    <option value="">合并查看</option>
+                    <option>主账</option>
+                    <option>辅助账</option>
+                  </select>
+                )}
                 {journal ? (
                   <JournalTools
                     q={q}
@@ -2285,6 +2334,10 @@ function Pane({
                                   setBook(
                                     await call<Book>('config', { estimate }),
                                   )
+                                  update({
+                                    balanceMode: estimate ? '推算' : '原表',
+                                    balanceRangeKey: undefined,
+                                  })
                                 })
                               }}
                             />

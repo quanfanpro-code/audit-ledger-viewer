@@ -18,6 +18,14 @@ pub struct Card {
     #[serde(default)]
     pub matched: String,
     #[serde(default)]
+    pub start_period: String,
+    #[serde(default)]
+    pub skipped: Vec<usize>,
+    #[serde(default)]
+    pub date_conflicts: Vec<usize>,
+    #[serde(default)]
+    pub status_conflicts: Vec<usize>,
+    #[serde(default)]
     pub error: String,
     pub file: String,
     pub sheet: String,
@@ -357,13 +365,6 @@ pub fn skip(s: &Sheet, card: &Card, i: usize) -> bool {
             .map_or("", |x| x.trim())
     };
     let code = field("科目编码");
-    // 有实际凭证和科目的行即使摘要恰好为“小计”也不能丢失。
-    if !code.is_empty()
-        && code.as_bytes()[0].is_ascii_digit()
-        && field("凭证号").bytes().any(|x| x.is_ascii_digit())
-    {
-        return false;
-    }
     let start = card.header - 1;
     if s.rows[start..start + card.depth].iter().any(|h| {
         let same = |a: &String, b: &String| a.trim() == b.trim();
@@ -398,7 +399,8 @@ pub fn skip(s: &Sheet, card: &Card, i: usize) -> bool {
                 | "期末余额"
         )
     };
-    if !field("凭证号").is_empty() && !label(field("凭证号")) && !label(code) {
+    if !code.is_empty() && !label(code) || !field("凭证号").is_empty() && !label(field("凭证号"))
+    {
         return false;
     }
     label(code)
@@ -573,30 +575,7 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         .collect::<Vec<_>>()
         .join(" ");
     let title = format!("{}｜{}｜{pre}", s.file, s.sheet);
-    let years = Regex::new(r"[0-9]+")?
-        .find_iter(&title)
-        .map(|m| m.as_str())
-        .filter(|v| v.len() == 4 && matches!(v.parse::<u32>(), Ok(1900..=2199)))
-        .collect::<HashSet<_>>();
-    if years.len() == 1 {
-        card.year = years.into_iter().next().unwrap().to_owned();
-    }
-    let period = Regex::new(r"((?:19|20|21)\d\d)[年./\- ]?(\d{1,2})(?:月|期|\D|$)")?;
-    if let Some(m) = period.captures_iter(&title).last() {
-        card.period = format!("{}{:0>2}", &m[1], &m[2])
-    }
-    // 普通英文文件名不能覆盖记账日。仅接受明确的调整标识或带“期”的专用编号。
-    if let Some(m) = Regex::new(r"((?:19|20|21)\d\d)[年\- ]?(年末调整|调整期|(?i:ADJ)|[A-Za-z][A-Za-z0-9]*期|\d{3,}期)(?:期|[^\da-zA-Z]|$)")?.captures_iter(&title).last() {
-        card.period = format!("{}-{}", &m[1], &m[2]);
-    } else if let Some(m)=Regex::new(r"(?:^|[｜ -])(年末调整|调整期)(?:[.｜ -]|$)")?.captures(&title) {
-        card.period=if card.year.is_empty(){m[1].to_owned()}else{format!("{}-{}",card.year,&m[1])};
-    }
-    let range = Regex::new(r"((?:19|20)\d\d)年?\s*0?1[月期]?\s*(?:至|到|~|—|-)\s*(\d{1,2})[月期]")?
-        .captures(&title);
-    card.year_start = range.is_some();
-    if let Some(m) = &range {
-        card.period = format!("{}{:0>2}", &m[1], &m[2])
-    }
+    super::matching::identify(s, &title, &mut card);
     for cap in Regex::new(
         r"(核算组织|核算单位|单位名称|公司名称|公司|账簿名称|账簿|账套)[：: ]+\s*([^ ,，;\n]+)",
     )?
@@ -611,7 +590,22 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         *dst = cap[2].to_string()
     }
     let has = |x: &str| card.fields.iter().any(|v| v == x);
-    let detail = has("凭证号");
+    let dated = card
+        .fields
+        .iter()
+        .position(|v| v == "日期")
+        .is_some_and(|j| {
+            s.rows
+                .iter()
+                .skip(head + n)
+                .any(|row| row.get(j).is_some_and(|v| !v.trim().is_empty()))
+        });
+    let detail = has("凭证号")
+        || (dated || title.contains("序时账") || title.contains("明细账"))
+            && !card
+                .fields
+                .iter()
+                .any(|f| f.starts_with("期初") || f.starts_with("期末"));
     let aux = [
         "辅助明细",
         "辅助核算明细",
@@ -634,7 +628,7 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         && (has("累计借") && !has("借")
             || pre.contains("累计")
             || pre.contains("1至")
-            || range.is_some());
+            || card.year_start);
     card.cover = if title.contains("不含调整") || title.contains("不含13期") {
         "12".into()
     } else if let Some(m) = Regex::new(
@@ -651,7 +645,9 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
     card.sig = serde_json::to_string(&(if aux { "辅" } else { "主" }, sorted))?;
     if let Some(cap) = Regex::new(r"^\d{4}年_(.+)_(?:科目余额表|序时账)\.xlsx$")?.captures(&s.file)
     {
-        super::parse::single(&mut card.org, &cap[1])?;
+        if !cap[1].bytes().all(|b| b.is_ascii_digit()) {
+            super::parse::single(&mut card.org, &cap[1])?;
+        }
     }
     if let Some(h) = &s.handoff {
         ensure!(head == 0 && n == 1, "账表说明的表头位置不符");
@@ -665,12 +661,22 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
         if card.year.contains('-') {
             card.year.clear();
         }
-        card.period = String::new();
+        card.period.clear();
+        card.matched.clear();
         card.cover.clear();
         card.cumulative = card.fields.iter().any(|s| s == "累计借");
         card.year_start = card.cumulative;
         if card.kind == "B" {
             card.period = h.meta["截止期间"].clone();
+            card.start_period = h.meta["起始期间"].clone();
+            if card.period.is_empty() {
+                super::matching::identify(s, &title, &mut card);
+                if card.period.is_empty() {
+                    card.period = h.meta["年度"].clone();
+                }
+            } else {
+                card.matched = format!("账表说明 {} 至 {}", card.start_period, card.period);
+            }
             if card.cumulative && card.period.get(4..).is_some_and(|m| m > "12") {
                 card.period.replace_range(4.., "12");
             }
@@ -759,6 +765,13 @@ pub fn identify(c: &Connection, s: &Sheet, start: usize, depth: usize, auto: boo
                 }
             }
         }
+    }
+    if !s.notice.is_empty() {
+        card.warning.push_str(&s.notice);
+    }
+    if s.optional && !auto && start == 0 {
+        card.kind.clear();
+        card.known = false;
     }
     Ok(card)
 }

@@ -95,10 +95,10 @@ export async function readReports(periods: Years, reclass?: boolean) {
   }
   return { columns, balance: union('balance'), income: union('income') }
 }
+const notes = (c: Column, bs: boolean) =>
+  (bs ? c.balanceWarnings : c.incomeWarnings) ?? c.warnings
 const period = (c: Column, bs: boolean) =>
-  bs
-    ? c.year + '年' + (c.coverage.to % 100) + '月末' + (c.coverage.ok ? '' : ' · 缺月')
-    : c.coverage.label
+  bs ? c.year + '年' + (c.coverage.to % 100) + '月末' : c.coverage.label
 function reason(a: Column, b: Column, bs: boolean) {
   if (a.version !== b.version) return '跨制度不可比'
   if (
@@ -107,7 +107,7 @@ function reason(a: Column, b: Column, bs: boolean) {
     (!bs && a.coverage.from % 100 !== b.coverage.from % 100)
   )
     return '期间不可比'
-  return a.coverage.ok && b.coverage.ok ? '' : '缺月不可比'
+  return bs || (a.coverage.ok && b.coverage.ok) ? '' : '缺少期间资料'
 }
 function sheet(d: Data, bs: boolean) {
   const title = bs ? '资产负债表' : (d.columns.at(-1)?.title ?? '利润表')
@@ -132,7 +132,7 @@ function sheet(d: Data, bs: boolean) {
       missingBalance: c.missingBalance,
       missingIncome: c.missingIncome,
       inactiveItems: c.inactiveItems,
-      warnings: c.warnings,
+      warnings: notes(c, bs),
     })
     rows.forEach((r, j) => r.push(d[bs ? 'balance' : 'income'][j][i + 1] ?? ''))
     if (i) {
@@ -161,7 +161,7 @@ function sheet(d: Data, bs: boolean) {
     note:
       '单位元 · ' +
       d.columns
-        .map((c) => c.coverage.label + ' ' + c.warnings.join('、'))
+        .map((c) => c.coverage.label + ' ' + notes(c, bs).join('、'))
         .join(' / '),
   }
 }
@@ -262,18 +262,6 @@ export const Statements = withPeriods((p) => {
     bs &&
     cols.every((c) => !/银行|证券|保险|民非|农村/.test(c.version))
   const div = split ? assetEnd : rows.length
-  const balances = cols.map((c) =>
-    c.balance.find((r) => r[0] === '平衡差额')?.at(-1),
-  )
-  const status = balances.some((v) => v && +v !== 0)
-    ? '存在差额'
-    : balances.some((v) => !v) ||
-        cols.some(
-          (c) =>
-            !c.coverage.ok || c.warnings.some((w) => w.includes('资料不完整')),
-        )
-      ? '资料不完整'
-      : '已平衡'
   const c = cols.find((x) => x.year === drawer?.year) ?? last,
     n = drawer?.item ?? ''
   const formula = c.settings.forms[n],
@@ -363,7 +351,7 @@ export const Statements = withPeriods((p) => {
                     x.version,
                     x.coverage.label,
                     x.settings.enabled ? '重分类' : '原账',
-                    ...x.warnings,
+                    ...notes(x, bs),
                   ].join('\n')}
                 >
                   {period(x, bs)}
@@ -383,7 +371,7 @@ export const Statements = withPeriods((p) => {
                           bs
                             ? '余额、映射或重分类依据不完整'
                             : '发生额或结转依据不完整',
-                          ...x.warnings,
+                          ...notes(x, bs),
                         ].join('\n')
                       : bs
                         ? '期初 ' +
@@ -520,35 +508,26 @@ export const Statements = withPeriods((p) => {
           {cols.some((x) => x.settings.enabled !== last.settings.enabled) &&
             '（分年）'}
         </label>
-        <b
-          className={status === '已平衡' ? 'ok' : 'bad'}
-          title="资产 = 负债 + 权益"
-        >
-          ● {status}
-        </b>
-        <button
-          onClick={() => {
-            list(true)
-            show({ year: last.year, item: '' })
-          }}
-        >
-          待映射 {cols.reduce((a, x) => a + x.pending.length, 0)} 项
-        </button>
+        {cols.some((x) => x.pending.length > 0) && (
+          <button
+            onClick={() => {
+              list(true)
+              show({ year: last.year, item: '' })
+            }}
+          >
+            未归属明细
+          </button>
+        )}
         <button onClick={() => p.openPage('科目映射')}>映射与规则</button>
         {actions.button}
         {cols.some((c) =>
-          c.warnings.some((w) => w.includes('无余额表按期初为0推算')),
-        ) && (
-          <span title={cols.flatMap((x) => x.warnings).join('\n')}>
-            含推算余额 · {last.settings.enabled ? '已' : '未'}重分类
+          notes(c, bs).some((w) => w.includes('无余额表按期初为0推算')),
+        ) && <span>含推算余额</span>}
+        {cols.some((x) => notes(x, bs).length > 0) && (
+          <span title={cols.flatMap((x) => notes(x, bs)).join('\n')}>
+            取数说明
           </span>
         )}
-        <span title={cols.flatMap((x) => x.warnings).join('\n')}>
-          {cols.some((x) => x.coverage.label.includes('调整期'))
-            ? '含调整期 · '
-            : ''}
-          取数提示 {cols.flatMap((x) => x.warnings).length} 条
-        </span>
         {message}
       </div>
       {error && <div className="fault">{error}</div>}
@@ -715,9 +694,6 @@ export const Statements = withPeriods((p) => {
               ) : (
                 <div className="pair">
                   构成合计 <Money v={sum} />
-                  {total && Math.abs(sum - +total) < 0.00005
-                    ? '核对相符'
-                    : '请核对取数与调整'}
                 </div>
               )}
             </>

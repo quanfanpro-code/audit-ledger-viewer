@@ -1,14 +1,14 @@
 use super::*;
-#[path = "账表衔接测试.rs"]
-mod 衔接;
-#[path = "年度取数测试.rs"]
-mod 年度取数;
 #[path = "任意调整期测试.rs"]
 mod adjustments;
 #[path = "business_tests.rs"]
 mod business;
 #[path = "余额推算测试.rs"]
 mod rolling;
+#[path = "年度取数测试.rs"]
+mod 年度取数;
+#[path = "账表衔接测试.rs"]
+mod 衔接;
 use db::{
     audit::{mark, sets},
     query::{query, Query},
@@ -258,7 +258,8 @@ fn 导入01至03_模板直导试算与包内重导() {
         row.swap(9, 10)
     }
     let dual = preview(&mut c, vec![journal(202602, 20), bal(202602, 20)]);
-    assert_eq!(dual.summary["direct"], false);
+    assert_eq!(dual.summary["direct"], true);
+    assert!(dual.summary["failed"].as_i64().unwrap() > 0);
     assert_eq!(scalar(&c, "SELECT count(*) FROM stage WHERE k='B'"), 4);
     let valid = || {
         let mut valid = bal(202602, 20);
@@ -269,7 +270,8 @@ fn 导入01至03_模板直导试算与包内重导() {
     let b = preview(&mut c, vec![next, valid()]);
     assert_eq!(b.summary["direct"], true, "{}", b.summary);
     let bad = preview(&mut c, vec![journal(202602, 20), bal(202602, 21)]);
-    assert_eq!(bad.summary["direct"], false);
+    assert_eq!(bad.summary["direct"], true);
+    assert!(bad.summary["failed"].as_i64().unwrap() > 0);
     let mut unbalanced = journal(202602, 20);
     unbalanced.rows[2][5] = "0002".into();
     let d = preview(&mut c, vec![unbalanced, valid()]);
@@ -417,9 +419,18 @@ fn 导入06_真实工作簿多级表头状态调汇() {
     let mut c = fresh();
     let v = save(&mut c, s);
     assert_eq!(v["excluded"].as_array().unwrap().len(), 3);
-    assert_eq!(v["failed"], 0, "{v}");
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM issues WHERE item='凭证借贷' AND status='有差异'"
+        ),
+        3
+    );
+    let (raw, card) = importer::raw(&c, 2).unwrap();
+    assert_eq!(card.status_conflicts, vec![4, 5, 6, 7, 8, 9]);
+    assert_eq!(raw.rows.len(), 9);
     let t = query(&c, &q("序时账")).unwrap();
-    assert_eq!((t.len(), t.dr), (2, 100000));
+    assert_eq!((t.len(), t.dr, t.cr), (5, 100000, 400000));
     assert!(t.read(&c, 0, 1).unwrap()[0][16].contains("原币借:0"));
     assert_eq!(query(&c, &q("余额")).unwrap().len(), 1);
 }
@@ -452,7 +463,14 @@ fn 导入07及08_调整期与事务回滚() {
     b.commit(&mut c, "更新").unwrap();
     assert_eq!(balance(&c), "1080000.00");
     save(&mut c, vec![journal(202613, 90000)]);
-    assert_eq!(balance(&c), "");
+    assert_eq!(balance(&c), "1080000.00");
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM entries WHERE k='B' AND included='[\"202613\"]'"
+        ),
+        4
+    );
 }
 #[test]
 fn 导入09_同口径辅助余额() {
@@ -898,9 +916,11 @@ fn 首批_期间综合结转与拆分共用核实结果() {
         }
         let sum = count * 471698i64;
         if count == 500 {
-            j.push_str("
+            j.push_str(
+                "
 20260331,713,6001,营业收入,0,123,未结转,002 乙
-20260331,713,1002,银行存款,123,0,收款,");
+20260331,713,1002,银行存款,123,0,收款,",
+            );
         }
         j.push_str(&format!(
             "
@@ -1118,10 +1138,13 @@ fn 首批_旧账规则升级失败回滚再打开幂等() {
         INSERT INTO allocation SELECT v,id,id,dr-cr,0,'旧拆分',0 FROM entries;
         CREATE TRIGGER fail_refresh BEFORE INSERT ON issues BEGIN SELECT RAISE(ABORT,'体检失败'); END;").unwrap();
     drop(c);
-    assert!(db::open(&file).is_err());
-    let c = Connection::open(&file).unwrap();
-    assert_eq!(scalar(&c, "SELECT count(*) FROM closing WHERE amt<>0"), 0);
+    let c = db::open(&file).unwrap();
+    assert_eq!(scalar(&c, "SELECT count(*) FROM closing WHERE amt<>0"), 2);
+    assert!(!db::setting(&c, "体检待刷新").unwrap().is_empty());
+    assert!(db::audit::retry(&c).is_err());
     c.execute_batch("DROP TRIGGER fail_refresh").unwrap();
+    db::audit::retry(&c).unwrap();
+    assert!(db::setting(&c, "体检待刷新").unwrap().is_empty());
     drop(c);
     let c = db::open(&file).unwrap();
     assert_eq!(scalar(&c, "SELECT count(*) FROM closing WHERE amt<>0"), 2);
@@ -1199,7 +1222,7 @@ fn 七版_静止及红冲六项证据与反例() {
         let ok=scalar(&c,"SELECT count(*) FROM issues WHERE item='红冲归零' AND code='660201' AND json_extract(evidence,'$.balanceZero')=1");
         assert_eq!(
             ok,
-            i64::from(matches!(case, "正常" | "缺上级" | "结转不明")),
+            i64::from(matches!(case, "正常" | "缺上级" | "缺月" | "结转不明")),
             "{case}"
         );
         if ok == 0 {
@@ -1291,9 +1314,18 @@ fn 七版_部分调整不猜测() {
     let input = |n| {
         vec![sheet("2026年余额",&format!("科目编码,科目名称,累计借方,累计贷方\n001,应收账款,33,0\n002,收入,0,33")),journal(202601,10),journal(202612,20),journal(202613,3),sheet("序时账",&format!("{J}\n甲,主,2026-AA,2026-12-31,记,1,001,应收账款,调整,{n},,,,\n甲,主,2026-AA,2026-12-31,记,1,002,收入,调整,,{n},,,"))]
     };
-    let b = preview(&mut c, input(6));
-    assert_eq!(b.cards[0].cover, "13");
-    assert!(Batch::new(&c, input(3)).unwrap().preview(&mut c).is_err());
+    for n in [6, 3] {
+        let b = preview(&mut c, input(n));
+        assert!(b.cards[0].cover.is_empty());
+        assert_eq!(b.cards[0].period, "2026");
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM stage WHERE k='B' AND cover=0 AND included='[]'"
+            ),
+            2
+        );
+    }
 }
 
 fn legacy_six() -> PathBuf {
@@ -1482,11 +1514,19 @@ fn 七版_贷方年初与各累计表互核() {
     assert_eq!(
         scalar(
             &c,
-            "SELECT count(*) FROM issues WHERE item='年初依据' AND p=202606"
+            "SELECT count(*) FROM issues WHERE item='年初冲突' AND p=202606"
         ),
         1
     );
-    assert_eq!(open(&c), "8.00");
+    assert_eq!(
+        scalar(&c, "SELECT opening FROM entries WHERE k='B' AND p=202601"),
+        -80000
+    );
+    assert_eq!(
+        scalar(&c, "SELECT opening FROM entries WHERE k='B' AND p=202606"),
+        -70000
+    );
+    assert_eq!(open(&c), "");
     save(&mut c, vec![make(202606, -7, "本年累计")]);
     assert_eq!(
         scalar(&c, "SELECT count(*) FROM issues WHERE item='年初冲突'"),

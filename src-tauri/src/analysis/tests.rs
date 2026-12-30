@@ -1,4 +1,15 @@
 use super::*;
+fn periods(a: &Value, months: &Set<i64>, flows: &Set<i64>) -> Result<Vec<Period>> {
+    periods_with_ranges(
+        a,
+        months,
+        &Coverage {
+            flows: flows.clone(),
+            journal: flows.clone(),
+            ..Default::default()
+        },
+    )
+}
 #[test]
 fn 年化与缺口() {
     let months = (202501..=202509).collect();
@@ -13,8 +24,54 @@ fn 年化与缺口() {
         )
         .unwrap()
         .factor,
-        1.
+        12. / 9.
     );
+}
+
+#[test]
+fn 原账170_按需年化且无发生依据不折算() {
+    let months = [202601, 202603].into();
+    let args = json!({"kind":3,"from":202601,"to":202603});
+    let normal = periods(&args, &months, &months).unwrap();
+    assert!(normal[0].ok);
+    assert_eq!(normal[0].factor, 1.);
+    assert!(!normal[0].label.contains("已年化"));
+    let args = json!({"kind":3,"from":202601,"to":202603,"annual":true});
+    let annual = periods(&args, &months, &months).unwrap();
+    assert_eq!(annual[0].factor, 4.);
+    assert!(annual[0].label.contains("已年化"));
+    let empty = periods(&args, &months, &Set::new()).unwrap();
+    assert!(!empty[0].ok);
+    assert_eq!(empty[0].factor, 1.);
+    assert!(empty[0].label.contains("不可年化"));
+}
+
+#[test]
+fn 原账170_余额独立比较且明确零值保留状态() {
+    let mut g = Graph::default();
+    g.blank("", State::不适用, "");
+    let zero = g.report_input(
+        &json!({"inactiveItems":["固定资产"]}),
+        "固定资产",
+        "固定资产",
+        "0.00",
+        Some(202601),
+    );
+    assert_eq!(g.0[zero].state, State::无业务);
+    assert_eq!(g.0[zero].value, Some(0.));
+    let months = [202501, 202601].into();
+    let a = json!({"from":202601,"to":202601,"alerts":true,"rules":[{"on":true,"groups":[{"items":[{"key":"本期金额","value":100}]}]}]});
+    let p = periods(&a, &months, &Set::new()).unwrap();
+    let fs = ["90", "150"].map(|v| {
+        let mut f = Frame::default();
+        f.order.push("固定资产".into());
+        f.points.insert("固定资产".into());
+        f.ids.insert("固定资产".into(), g.input("固定资产", v));
+        f
+    });
+    let t = sheets::project(&mut g, &fs, &p, 8, &a).unwrap();
+    assert_eq!(g.0[t.rows[0][2]].value, Some(60.));
+    assert_eq!(t.hits.len(), 1);
 }
 #[test]
 fn 比较负数及复合() {
@@ -43,7 +100,10 @@ fn 分析02至04_十年期间() {
     let mut gaps = months.clone();
     gaps.remove(&202307);
     let p = periods(&a, &gaps, &gaps).unwrap();
-    assert!(!p[7].ok && p[8].prior.is_none() && p[9].prior == Some(8));
+    assert!(p[7].ok && p[8].prior == Some(7) && p[9].prior == Some(8));
+    gaps.remove(&202309);
+    let p = periods(&a, &gaps, &gaps).unwrap();
+    assert!(!p[7].ok && p[8].prior.is_none() && p[8].point_prior == Some(7));
     let mut a = json!({"from":201601,"to":202512,"mode":"环比分析"});
     let p = periods(&a, &months, &months).unwrap();
     assert_eq!(p.len(), 120);

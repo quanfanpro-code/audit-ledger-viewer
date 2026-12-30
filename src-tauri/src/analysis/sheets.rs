@@ -23,14 +23,14 @@ pub struct Suite {
     pub sheets: Vec<Sheet>,
     pub options: Value,
 }
-pub(super) fn coverage(c: &Connection) -> Result<(Set<i64>, Set<i64>)> {
+pub(super) fn coverage(c: &Connection) -> Result<(Set<i64>, Coverage)> {
     let mut months = Set::new();
-    let mut flows = Set::new();
+    let mut coverage = Coverage::default();
     // 用主账和辅助表的起止期间确定资料范围，不把累计数算作逐月凭证。
     for r in sets(
         c,
         &format!(
-            "SELECT DISTINCT start,p FROM ({})",
+            "SELECT DISTINCT start,p FROM ({}) WHERE p>0",
             db::balance::BALANCE_PERIODS
         ),
     )? {
@@ -38,14 +38,18 @@ pub(super) fn coverage(c: &Connection) -> Result<(Set<i64>, Set<i64>)> {
         months.insert(r[1].parse()?);
     }
     // 累计表只证明截至该期有数据，不能替缺失月份补出分月发生额。
-    for r in sets(c, "SELECT p,1 FROM flows UNION SELECT p,firstp=p AND (dr IS NOT NULL OR cr IS NOT NULL) FROM entries WHERE k='B' AND cover>=0 UNION SELECT p+1,1 FROM entries WHERE k='B' AND p%100=12 AND cover>=0 AND (cover>p OR included!='[]')")? {
+    for r in sets(c, "SELECT p,length(rawp)<>4 AND coalesce(dr,cr) IS NOT NULL,1 FROM flows WHERE p>0 UNION SELECT p,firstp=p AND (dr IS NOT NULL OR cr IS NOT NULL),0 FROM entries WHERE k='B' AND cover>=0 AND p>0 UNION SELECT p+1,1,0 FROM entries WHERE k='B' AND p%100=12 AND cover>=0 AND (cover>p OR included!='[]')")? {
         let p = r[0].parse()?;
         months.insert(p);
         if r[1] == "1" {
-            flows.insert(p);
+            coverage.flows.insert(p);
+            if r[2]=="1" {coverage.journal.insert(p);}
         }
  }
-    Ok((months, flows))
+    for r in sets(c,"SELECT DISTINCT firstp,p FROM entries WHERE k='B' AND firstp>0 AND firstp<p AND p%100<=12 AND cover>=0 AND coalesce(dr,cr) IS NOT NULL")?{
+        coverage.ranges.insert((r[0].parse()?,r[1].parse()?));
+    }
+    Ok((months, coverage))
 }
 // 总览补充指标仅返回节点和数值，保留原分析表的行序及导出公式。
 pub(super) fn chart_metric(g: &mut Graph, fs: &[Frame], ps: &[Period], kind: usize) -> Value {
@@ -109,8 +113,8 @@ impl Suite {
                 ));
             }
         }
-        let (months, flows) = coverage(c)?;
-        let mut ps = periods(a, &months, &flows)?;
+        let (months, coverage) = coverage(c)?;
+        let mut ps = periods_with_ranges(a, &months, &coverage)?;
         let mut g = Graph::default();
         g.blank("不适用", State::不适用, "该制度或比较期间不适用");
         let mut frames = vec![];
@@ -281,7 +285,7 @@ impl Suite {
                     let mut row = if months.contains(&period)
                         || m == 12 && months.range(period + 1..=period + 87).next().is_some()
                     {
-                        let mut p = Period::new(period, period, &flows, false)?;
+                        let mut p = coverage.period(period, period, false)?;
                         let f = frame(
                             &mut labels,
                             c,
@@ -824,10 +828,18 @@ pub(super) fn project(
                     .enumerate()
                     .filter_map(|(j, &id)| {
                         let p = &ps[j];
-                        (p.ok
+                        let point = fs[j].points.contains(k);
+                        ((p.ok || point)
                             && g.0[id].value.is_some()
-                            && serial(p.to) - serial(p.from) == serial(last.to) - serial(last.from)
-                            && (kind != 6 || p.from % 100 == last.from % 100)
+                            && (point && p.to % 100 == last.to % 100
+                                || serial(p.to) - serial(p.from)
+                                    == serial(last.to) - serial(last.from))
+                            && (kind != 6
+                                || if point {
+                                    p.to % 100 == last.to % 100
+                                } else {
+                                    p.from % 100 == last.from % 100
+                                })
                             && fs[j].meaning.get(k) == fs.last().unwrap().meaning.get(k)
                             && seen.insert((p.from, p.to)))
                         .then_some(id)
@@ -840,14 +852,7 @@ pub(super) fn project(
     };
     let stats = histories.iter().any(|h| h.len() >= 3);
     let years = (last.to - ps[0].to) / 100;
-    let cagr = kind == 6
-        && stats
-        && years > 0
-        && last.ok
-        && ps[0].ok
-        && last.from % 100 == ps[0].from % 100
-        && last.to % 100 == ps[0].to % 100
-        && serial(last.to) - serial(last.from) == serial(ps[0].to) - serial(ps[0].from);
+    let cagr = kind == 6 && stats && years > 0 && last.to % 100 == ps[0].to % 100;
     for (j, p) in ps.iter().enumerate() {
         let label = if matches!(kind, 3 | 5 | 9) {
             p.label.clone()
@@ -996,18 +1001,21 @@ pub(super) fn project(
         }
         for (j, p) in ps.iter().enumerate() {
             let x = ids[i][j];
-            let comparable = p
-                .prior
-                .filter(|&n| fs[n].meaning.get(k) == fs[j].meaning.get(k));
+            let prior = |p: &Period| {
+                if fs[j].points.contains(k) || kind == 7 && rank == 0 {
+                    p.point_prior
+                } else {
+                    p.prior
+                }
+            };
+            let comparable = prior(p).filter(|&n| fs[n].meaning.get(k) == fs[j].meaning.get(k));
             let y = comparable.map_or(0, |n| ids[i][n]);
-            let z = p.prior.and_then(|n| ps[n].prior).map_or(0, |n| ids[i][n]);
+            let z = comparable
+                .and_then(|n| prior(&ps[n]))
+                .filter(|&n| fs[n].meaning.get(k) == fs[j].meaning.get(k))
+                .map_or(0, |n| ids[i][n]);
             if kind == 8 {
-                let reason = rules::alerts(
-                    a,
-                    if p.ok { g.0[x].value } else { None },
-                    g.0[y].value,
-                    g.0[z].value,
-                );
+                let reason = rules::alerts(a, g.0[x].value, g.0[y].value, g.0[z].value);
                 if !reason.is_empty() {
                     table.hits.insert(format!("{i}:{j}"), reason);
                 }
@@ -1048,9 +1056,7 @@ pub(super) fn project(
                 row.push(id);
                 now.push(id);
                 if j > 0 {
-                    let old = p
-                        .prior
-                        .map_or(0, |n| ratios.get(n).map_or(0, |r: &Vec<Id>| r[b]));
+                    let old = comparable.map_or(0, |n| ratios.get(n).map_or(0, |r: &Vec<Id>| r[b]));
                     row.push(
                         if comparable.is_some_and(|n| {
                             fs[n].version == fs[j].version
@@ -1066,7 +1072,11 @@ pub(super) fn project(
             ratios.push(now);
             if cagr && j + 1 == ps.len() {
                 row.push(
-                    if history.len() >= 3 && fs[0].meaning.get(k) == fs[j].meaning.get(k) {
+                    if history.len() >= 3
+                        && history.contains(&x)
+                        && history.contains(&ids[i][0])
+                        && fs[0].meaning.get(k) == fs[j].meaning.get(k)
+                    {
                         let n = g.input("间隔年数", &years.to_string());
                         g.op("复合增长率", "cagr", &[x, ids[i][0], n])
                     } else {
@@ -1107,7 +1117,7 @@ pub(super) fn project(
                 }
                 let mut deps = vec![x];
                 deps.extend(history);
-                row.push(if p.ok && history.contains(&x) {
+                row.push(if history.contains(&x) {
                     g.op("排名", "rank", &deps)
                 } else {
                     0

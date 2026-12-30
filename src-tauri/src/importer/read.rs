@@ -8,6 +8,10 @@ pub struct Sheet {
     #[serde(skip)]
     pub hidden: usize,
     #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub notice: String,
+    #[serde(default)]
     pub handoff: Option<Handoff>,
     #[serde(default)]
     pub trace: Vec<Vec<String>>,
@@ -29,52 +33,47 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    if file.to_lowercase().ends_with("_清洗核对.xlsx") {
-        return Ok(vec![]);
-    }
     if ext != "csv" {
         match open_workbook_auto(path) {
             Ok(mut book) => {
                 let mut out = vec![];
-                let mut hidden = 0;
-                if book
-                    .sheets_metadata()
-                    .iter()
-                    .any(|m| matches!(m.name.as_str(), "读表结果" | "字段定位" | "金额核对"))
-                {
-                    return Ok(vec![]);
-                }
-                let mut note = None;
-                let mut trace = None;
-                let visible: Vec<_> = book
+                let sheets: Vec<_> = book
                     .sheets_metadata()
                     .iter()
                     .filter(|m| m.typ == SheetType::WorkSheet)
-                    .filter_map(|m| {
-                        if m.name == "账表说明" && m.visible == SheetVisible::Visible {
-                            return None;
-                        }
-                        if m.name == "原始辅助余额" || m.name == "账表说明" {
-                            hidden += usize::from(m.visible != SheetVisible::Visible);
-                            Some(m.name.clone())
-                        } else if m.visible == SheetVisible::Visible {
-                            Some(m.name.clone())
-                        } else {
-                            hidden += 1;
-                            None
-                        }
-                    })
+                    .map(|m| (m.name.clone(), m.visible != SheetVisible::Visible))
                     .collect();
-                ensure!(
-                    !visible.is_empty(),
-                    "工作簿中没有可见工作表，请检查是否全部被隐藏"
-                );
-                for sheet in visible {
-                    let data = book.worksheet_range(&sheet).map_err(|_| {
-                        anyhow::anyhow!("无法读取工作表 {sheet}，请检查文件是否损坏或加密")
-                    })?;
+                let hidden_count = sheets.iter().filter(|(_, h)| *h).count();
+                for (sheet, hidden) in sheets {
+                    let reserved = matches!(
+                        sheet.as_str(),
+                        "原始辅助余额" | "账表说明" | "读表结果" | "字段定位" | "金额核对"
+                    );
+                    let mut source = Sheet {
+                        file: file.clone(),
+                        sheet: sheet.clone(),
+                        format: ext.clone(),
+                        optional: hidden || reserved,
+                        notice: if hidden {
+                            "隐藏工作表，默认不计入。"
+                        } else if reserved {
+                            "专用工作表，默认不计入。"
+                        } else {
+                            ""
+                        }
+                        .into(),
+                        ..Default::default()
+                    };
+                    let Ok(data) = book.worksheet_range(&sheet) else {
+                        source.notice = "无法读取工作表，请检查文件是否损坏或加密。".into();
+                        source.optional = true;
+                        out.push(source);
+                        continue;
+                    };
                     let Some((y, x)) = data.start() else {
-                        ensure!(sheet != "账表说明", "账表说明为空，请重新生成成品");
+                        source.notice = "空白工作表。".into();
+                        source.optional = true;
+                        out.push(source);
                         continue;
                     };
                     let mut rows = vec![vec![]; y as usize];
@@ -91,21 +90,17 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                         }));
                         rows.push(cells);
                     }
-                    if sheet == "账表说明" {
-                        note = Some(rows);
-                        continue;
-                    }
-                    if sheet == "原始辅助余额" {
-                        trace = Some(rows);
-                        continue;
-                    }
                     let merges = match &mut book {
                         calamine::Sheets::Xlsx(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
                         calamine::Sheets::Xls(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
                         calamine::Sheets::Xlsb(x) => x.merge_cells_by_sheet_name(&sheet).ok(),
                         _ => Some(vec![]),
                     }
-                    .context("无法读取合并单元格，请检查表头后另存再导入")?
+                    .unwrap_or_else(|| {
+                        source.notice.push_str("无法读取合并单元格，请检查表头。");
+                        source.optional = true;
+                        vec![]
+                    })
                     .into_iter()
                     .map(|m| {
                         (
@@ -116,28 +111,41 @@ pub fn read(path: &Path) -> Result<Vec<Sheet>> {
                         )
                     })
                     .collect();
-                    out.push(Sheet {
-                        hidden: if out.is_empty() { hidden } else { 0 },
-                        file: file.clone(),
-                        sheet,
-                        format: ext.clone(),
-                        rows,
-                        merges,
-                        ..Default::default()
-                    });
+                    source.merges = merges;
+                    source.rows = rows;
+                    out.push(source);
                 }
                 ensure!(!out.is_empty(), "工作簿没有数据");
-                if let Some(rows) = note {
-                    ensure!(out.len() == 1, "账表说明要求唯一主表");
-                    out[0].hidden = out[0].hidden.saturating_sub(1);
-                    out[0].handoff = Some(Handoff::parse(rows, &out[0], trace.is_some())?);
+                out.sort_by_key(|s| s.optional);
+                out[0].hidden = hidden_count;
+                let trace = out.iter().find(|s| s.sheet == "原始辅助余额");
+                let trace_valid = trace.and_then(|s|s.rows.first()).is_some_and(|r|
+                    r.iter().map(String::as_str).eq("科目编码 科目名称 原始维度 辅助编码 辅助名称 期初净额 借方发生额 贷方发生额 期末净额 源文件 工作表 源行号".split_whitespace()));
+                let trace_present = trace.is_some();
+                if trace_valid {
+                    let rows = trace.unwrap().rows.clone();
+                    if let Some(main) = out.iter_mut().find(|s| {
+                        !s.optional && matches!(s.sheet.as_str(), "余额表" | "科目余额表")
+                    }) {
+                        main.trace = rows;
+                    }
                 }
-                if let Some(rows) = trace {
-                    if let Some(main) = out
-                        .iter_mut()
-                        .find(|s| s.sheet == "余额表" || s.sheet == "科目余额表")
+                if let Some(note) = out.iter().find(|s| s.sheet == "账表说明") {
+                    let h = if out.iter().filter(|s| !s.optional).count() == 1
+                        && (!trace_present || trace_valid)
                     {
-                        if rows[0].iter().map(String::as_str).eq("科目编码 科目名称 原始维度 辅助编码 辅助名称 期初净额 借方发生额 贷方发生额 期末净额 源文件 工作表 源行号".split_whitespace()){main.hidden=main.hidden.saturating_sub(1);main.trace=rows;}else{ensure!(main.handoff.is_none(),"原始辅助余额表头不符");}
+                        Handoff::parse(note.rows.clone(), &out[0], trace_present).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(h) = h {
+                        out[0].handoff = Some(h);
+                        out.retain(|s| !matches!(s.sheet.as_str(), "账表说明" | "原始辅助余额"));
+                    } else {
+                        for main in out.iter_mut().filter(|s| !s.optional) {
+                            main.notice
+                                .push_str("账表说明不匹配，已按普通表读取，请核对列。");
+                        }
                     }
                 }
                 return Ok(out);

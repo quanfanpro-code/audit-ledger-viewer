@@ -86,16 +86,13 @@ fn date(s: &str) -> Result<String> {
     Ok(day)
 }
 // 整数期间沿用原凭证键。扩展期间用带年度的文本键，不能把汇总用的 p 当成原始期间。
-pub(super) const MISSING: &str =
-    "缺少期间，请填写 6 位年月，例如 202512。调整期写 2025-13 或 2025-AA";
+const MISSING: &str = "期间格式有误，请核对年度、年月或调整期标识";
 fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String)> {
-    if raw.is_empty()
-        && day.is_empty()
-        && !(matches!(manual, "年末调整" | "调整期") && !year.is_empty())
-    {
+    if raw.is_empty() && day.is_empty() && !manual.trim().is_empty() {
         let input = manual.trim();
         ensure!(
-            input.len() > 4 && (!input.bytes().all(|b| b.is_ascii_digit()) || input.len() == 6),
+            input.len() >= 4
+                && (!input.bytes().all(|b| b.is_ascii_digit()) || matches!(input.len(), 4 | 6)),
             "{MISSING}"
         );
     }
@@ -114,6 +111,10 @@ fn period(raw: &str, year: &str, day: &str, manual: &str) -> Result<(i64, String
     } else {
         raw
     };
+    let raw = if raw.is_empty() { year } else { raw };
+    if let Ok(y @ 1900..=2199) = raw.trim_end_matches('年').parse::<i64>() {
+        return Ok((y * 100 + 12, y.to_string()));
+    }
     let fallback = if !year.is_empty() {
         year.trim_end_matches('年')
     } else if !day.is_empty() {
@@ -447,6 +448,53 @@ fn parse_aux<'a>(
     (values, raw, hint)
 }
 
+// 空白状态沿用未提供状态的原账。明示且互相矛盾、无法识别的值不进入已记账统计。
+fn status_reason<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Option<&'static str> {
+    let (mut reason, mut posted, mut unknown) = (None, false, false);
+    for (label, raw) in values {
+        for part in raw.split(['，', ',', '、', '；', ';', '/']) {
+            let mut state = part.trim();
+            if state.ends_with(['）', ')']) {
+                if let Some((text, _)) = state.split_once(['（', '(']) {
+                    state = text.trim();
+                }
+            }
+            match state {
+                "" | "未作废" | "非作废" | "非草稿" | "未暂存" | "未作废凭证" => {
+                    continue
+                }
+                "正常" | "有效" | "已过账" | "已记账" | "已入账" | "已审核" => {
+                    posted = true
+                }
+                "作废" | "已作废" | "作废凭证" | "已作废凭证" => {
+                    reason = Some("作废")
+                }
+                "未过账" | "尚未过账" => reason = Some("未过账"),
+                "撤销过账" | "已撤销过账" | "已反过账" => reason = Some("已撤销过账"),
+                "暂存" | "已暂存" => reason = Some("暂存"),
+                "未记账" | "未入账" => reason = Some("未记账"),
+                "草稿" | "草稿凭证" => reason = Some("草稿"),
+                "是" | "1" | "Y" if label.contains("作废") => reason = Some("作废"),
+                "否" | "0" | "N" if label.contains("作废") => continue,
+                "否" | "0" | "N" if label.contains("过账") || label.contains("记账") => {
+                    reason = Some("未过账")
+                }
+                "是" | "1" | "Y" if label.contains("过账") || label.contains("记账") => {
+                    posted = true
+                }
+                _ => unknown = true,
+            }
+        }
+    }
+    if posted && reason.is_some() {
+        Some("状态冲突")
+    } else if unknown {
+        Some("状态待核")
+    } else {
+        reason
+    }
+}
+
 pub fn stage(
     c: &Connection,
     s: &Sheet,
@@ -454,7 +502,7 @@ pub fn stage(
     src: i64,
     org: &mut String,
     book: &mut String,
-    mut probe: Option<&mut super::matching::Totals>,
+    mut diagnostics: Option<&mut Card>,
 ) -> Result<()> {
     ensure!(
         card.fields.len() == card.labels.len()
@@ -480,10 +528,7 @@ pub fn stage(
         }
     }
     let detail = matches!(card.kind.as_str(), "J" | "A");
-    ensure!(
-        map.contains_key("科目编码") && (!detail || map.contains_key("凭证号")),
-        "缺少科目编码或凭证号"
-    );
+    ensure!(map.contains_key("科目编码"), "缺少科目编码");
     ensure!(
         if detail {
             map.contains_key("借")
@@ -543,14 +588,15 @@ pub fn stage(
     let legacy = card.labels.iter().any(|k| k == "辅助核算编码")
         && card.labels.iter().any(|k| k == "辅助核算名称");
     let signed = signed_columns(s, card);
-    let probing = probe.is_some();
-    let mut auxiliary = super::matching::Totals::new();
-    let mut summaries = vec![];
+    let undated = format!("无期间:{}/{}", s.file, s.sheet);
+    let mut conflicts = vec![];
+    let mut precision = false;
     let parse_rows = |indices: &[usize]| -> Result<_> {
         let mut found = String::new();
         let mut ledger = String::new();
         let mut parsed = Vec::with_capacity(indices.len());
         let mut last_code = String::new();
+        let mut skipped = vec![];
         for &i in indices {
             let row = &s.rows[i];
             let cell = |j: usize| {
@@ -566,6 +612,9 @@ pub fn stage(
             };
             let get = |key: &str| map.get(key).map(|&j| cell(j)).unwrap_or("");
             if super::mapping::skip(s, card, i) {
+                if row.iter().any(|v| !v.trim().is_empty()) {
+                    skipped.push(i + 1);
+                }
                 continue;
             }
             let mut code = get("科目编码");
@@ -578,7 +627,6 @@ pub fn stage(
                 }
             }
             let mut parse = || -> Result<String> {
-                let mut excluded = None;
                 let (values, pairs, hint) = parse_aux(&dims, cell, get("类别"));
                 if code.is_empty() && !detail && !values.is_empty() {
                     code = &last_code
@@ -599,16 +647,47 @@ pub fn stage(
                 }
                 ensure!(!code.is_empty(), "缺少科目编码");
                 let day = date(get("日期"))?;
-                let (p, rawp) = if probing {
-                    (0, String::new())
+                let mut clash = false;
+                let mut accounting_key = None;
+                let interval = if !detail && !get("期间").is_empty() {
+                    super::matching::range(get("期间"))
+                } else {
+                    None
+                };
+                let (p, rawp) = if let Some((_, end)) = &interval {
+                    period(end, get("年度"), "", "")?
+                } else if get("期间").is_empty()
+                    && get("年度").is_empty()
+                    && day.is_empty()
+                    && card.period.trim().is_empty()
+                {
+                    (0, undated.clone())
+                } else if detail && !day.is_empty() {
+                    let actual = period("", "", &day, "")?;
+                    let given = period(get("期间"), "", &day, &card.period);
+                    let adjustment = given.as_ref().is_ok_and(|(n, _)| n % 100 > 12);
+                    clash = !get("年度").is_empty()
+                        && get("年度").trim_end_matches('年') != &day[..4]
+                        || given.as_ref().map_or(true, |(n, _)| {
+                            n / 100 != actual.0 / 100 || !adjustment && *n != actual.0
+                        });
+                    if clash {
+                        accounting_key = Some((get("年度"), get("期间")));
+                    }
+                    if adjustment {
+                        given?
+                    } else {
+                        actual
+                    }
                 } else {
                     period(get("期间"), get("年度"), &day, &card.period)?
                 };
-                ensure!(
-                    day.is_empty() || day.get(..4).and_then(|s| s.parse().ok()) == Some(p / 100),
-                    "记账日期与会计年度不一致，请核实期间列"
-                );
-                if let Some(h) = s.handoff.as_ref().filter(|_| !probing) {
+                let p = if detail && rawp.len() == 4 && day.is_empty() {
+                    0
+                } else {
+                    p
+                };
+                if let Some(h) = s.handoff.as_ref().filter(|_| !clash && p > 0) {
                     let year = &h.meta["年度"];
                     ensure!(
                         year.is_empty() || year.contains(&(p / 100).to_string()),
@@ -639,9 +718,12 @@ pub fn stage(
                 };
                 let word = get("凭证字");
                 let no = get("凭证号");
-                ensure!(!detail || !no.is_empty(), "缺少凭证号，无法确认续行归属");
                 let v = if detail {
-                    if rawp.contains('-') {
+                    if no.is_empty() {
+                        serde_json::to_string(&(&rawp, word, no, &s.file, &s.sheet, i + 1, src))?
+                    } else if let Some((year, original)) = accounting_key {
+                        serde_json::to_string(&(p, word, no, year, original))?
+                    } else if rawp.contains('-') || p == 0 || rawp.len() == 4 {
                         serde_json::to_string(&(&rawp, word, no))?
                     } else {
                         serde_json::to_string(&(p, word, no))?
@@ -649,27 +731,19 @@ pub fn stage(
                 } else {
                     String::new()
                 };
-                for &j in &status {
-                    let st = cell(j);
-                    let label = &card.labels[j];
-                    if let Some(reason) = ["作废", "未过账", "暂存", "未记账", "草稿"]
-                        .into_iter()
-                        .find(|x| st.contains(x) && (*x != "作废" || !st.contains("未作废")))
-                        .or_else(|| {
-                            if label.contains("作废") && matches!(st, "是" | "1" | "Y") {
-                                Some("作废")
-                            } else if label.contains("过账") && matches!(st, "否" | "0" | "N") {
-                                Some("未过账")
-                            } else {
-                                None
-                            }
-                        })
-                    {
-                        if detail {
-                            excluded.get_or_insert(reason);
-                        }
-                    }
-                }
+                let excluded = if detail {
+                    status_reason(status.iter().map(|&j| (card.labels[j].as_str(), cell(j))))
+                } else {
+                    None
+                };
+                let high_precision = |v: &str| {
+                    v.split_once('.')
+                        .is_some_and(|(_, f)| f.bytes().filter(u8::is_ascii_digit).count() > 4)
+                };
+                let precise = map.iter().any(|(k, j)| {
+                    (k.ends_with("借") || k.ends_with("贷") || k.ends_with("金额"))
+                        && high_precision(cell(*j))
+                });
                 let amt = |key: &str| amount(get(key));
                 let pair = |l: &str, r: &str| -> Result<_> { Ok((amt(l)?, amt(r)?)) };
                 let side = direction(get("方向"))?;
@@ -697,14 +771,6 @@ pub fn stage(
                 } else {
                     bal("期初")?.or(if month == 1 { bal("年初")? } else { None })
                 };
-                if detail
-                    && dr.is_none()
-                    && cr.is_none()
-                    && get("数量").is_empty()
-                    && status.is_empty()
-                {
-                    bail!("本位币借贷金额为空，请检查映射或补录明确的零值")
-                }
                 let k = if card.kind == "B"
                     && if by_level {
                         get("科目级次").is_empty()
@@ -715,16 +781,18 @@ pub fn stage(
                 } else {
                     &card.kind
                 };
-                let mut first = if card.cumulative { p - month + 1 } else { p };
-                if let Some(h) = s.handoff.as_ref().filter(|_| !detail && !probing) {
-                    if let Ok(start) = h.meta["起始期间"].parse::<i64>() {
-                        ensure!(
-                            start / 100 == p / 100
-                                && (start <= p || month == 12 && h.meta["含调整期"] == "是"),
-                            "起始期间与账表说明不符"
-                        );
-                        if !card.cumulative {
-                            first = start.min(p);
+                let annual = rawp.len() == 4;
+                let mut first = if p > 0 && (card.cumulative || annual) {
+                    p - month + 1
+                } else {
+                    p
+                };
+                if let Some((start, _)) = interval {
+                    first = start.parse()?;
+                } else if !detail && rawp == card.period && get("期间").is_empty() {
+                    if let Ok(start) = card.start_period.parse::<i64>() {
+                        if start / 100 == p / 100 && start <= p && (!both || !card.cumulative) {
+                            first = start;
                         }
                     }
                 }
@@ -739,7 +807,7 @@ pub fn stage(
                     .map(|(k, v)| format!("{k}:{}", super::dims::encode(v)))
                     .collect::<Vec<_>>()
                     .join("；");
-                let second = if both && month > 1 && !probing {
+                let second = if both && month > 1 && !annual && (first == p || card.cumulative) {
                     Some(if card.cumulative {
                         (p, bal("期初")?, amt("借")?, amt("贷")?)
                     } else {
@@ -779,6 +847,9 @@ pub fn stage(
                     pairs,
                     get("一级编码"),
                     get("一级科目"),
+                    get("科目级次"),
+                    clash,
+                    precise,
                     if let Some(h) = &s.handoff {
                         h.choices.get(code).map(|v| (v.0.clone(), 3))
                     } else if legacy {
@@ -808,7 +879,7 @@ pub fn stage(
                 last_code = used;
             }
         }
-        Ok((found, ledger, parsed))
+        Ok((found, ledger, parsed, skipped))
     };
     let workers = crate::db::resources::budget().workers;
     let mut count = 0;
@@ -821,7 +892,10 @@ pub fn stage(
         } else {
             vec![parse_rows(&ids)?]
         };
-        for (found, ledger, parsed) in parts {
+        for (found, ledger, parsed, skipped) in parts {
+            if let Some(d) = diagnostics.as_deref_mut() {
+                d.skipped.extend(skipped);
+            }
             single(org, &found)?;
             single(book, &ledger)?;
             count += parsed.len();
@@ -856,21 +930,16 @@ pub fn stage(
                 pairs,
                 top_code,
                 top_name,
+                level,
+                clash,
+                precise,
                 preferred,
             ) in parsed
             {
-                if let Some(totals) = probe.as_deref_mut() {
-                    if crate::db::balance::summary_label(&code, name) {
-                        summaries.push(code.clone());
-                    }
-                    let target = if k == "H" && (card.kind == "B" || !ds.is_empty()) {
-                        &mut auxiliary
-                    } else {
-                        totals
-                    };
-                    super::matching::add(target, code, dr.unwrap_or(0), cr.unwrap_or(0));
-                    continue;
+                if clash {
+                    conflicts.push(i + 1);
                 }
+                precision |= precise;
                 if let Some(reason) = excluded {
                     bad.execute(params![v, reason, src, i + 1, p, rawp])?;
                 }
@@ -907,7 +976,7 @@ pub fn stage(
                         reference,
                         "",
                         "",
-                        "",
+                        if detail { "" } else { level },
                         rawp,
                         included,
                         by_level,
@@ -926,30 +995,11 @@ pub fn stage(
             }
         }
     }
-    // 配期时同码科目行已包含辅助明细，只有缺少科目行才用明细合计，不能覆盖明确的零。
-    if let Some(totals) = probe {
-        for (code, amount) in auxiliary {
-            // 独立辅助表里空维度的行也可能是真实发生。未核平时照原表相加。
-            if card.kind == "H" {
-                let subtotal = totals.entry(code).or_default();
-                if *subtotal != amount {
-                    subtotal.0 += amount.0;
-                    subtotal.1 += amount.1;
-                }
-            } else {
-                totals.entry(code).or_insert(amount);
-            }
-        }
-        for code in summaries {
-            if totals.get(&code).is_some_and(|&amount| {
-                crate::db::balance::verified_summary(
-                    &code,
-                    amount,
-                    totals.iter().map(|(k, v)| (k.as_str(), *v)),
-                )
-            }) {
-                totals.remove(&code);
-            }
+    if let Some(d) = diagnostics {
+        d.date_conflicts = conflicts;
+        if precision && !d.warning.contains("四位") {
+            d.warning
+                .push_str("原始金额和位数保存在来源行，计算按四位小数舍入。");
         }
     }
     ensure!(count > 0, "没有可导入的有效行，请核对工作表、期间和表头");

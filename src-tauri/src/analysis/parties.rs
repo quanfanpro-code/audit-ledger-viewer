@@ -355,9 +355,8 @@ pub fn collect(
     }
     let total = reports::val(revenue)?;
     if missing || assigned != i128::from(total) {
-        f.warnings.insert(
-            "部分销售收入缺少客户直挂或可靠拆分依据，仅列已归属收入，不以含税往来替代".into(),
-        );
+        let delta = i64::try_from(i128::from(total) - assigned).context("客户收入差额超限")?;
+        f.warnings.insert(format!("{from}至{to}部分收入缺少客户归属依据，占比按已归属收入计算，营业收入与已归属收入相差 {} 元",money(delta)));
     }
     Ok(())
 }

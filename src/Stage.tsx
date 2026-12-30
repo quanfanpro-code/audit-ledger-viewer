@@ -86,6 +86,8 @@ export type Report = {
   checks: Row[]
   detail: Move[]
   points: number[]
+  balanceWarnings?: string[]
+  incomeWarnings?: string[]
   warnings: string[]
 }
 type Page = {
@@ -115,6 +117,8 @@ type Drill = {
 export type Props = {
   estimate?: boolean
   templates: () => void
+  importPreview?: () => void
+  openOriginal?: (id?: number, line?: number) => void
   periods: string[]
   yearRanges: YearRanges
   bookPath: string
@@ -442,7 +446,9 @@ function StageView({
             </>
           ) : (
             <>
-              <button onClick={() => split({ start: true, key: current.at(-1) })}>
+              <button
+                onClick={() => split({ start: true, key: current.at(-1) })}
+              >
                 重新拆分
               </button>
               <button
