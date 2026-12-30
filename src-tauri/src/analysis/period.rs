@@ -12,7 +12,7 @@ pub fn serial(p: i64) -> i64 {
 pub fn month(i: i64) -> i64 {
     i / 12 * 100 + i % 12 + 1
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Period {
     pub from: i64,
     pub to: i64,
@@ -20,7 +20,7 @@ pub struct Period {
     pub factor: f64,
     pub ok: bool,
     pub prior: Option<usize>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if="Option::is_none")]
     pub point_prior: Option<usize>,
 }
 impl Period {

@@ -878,6 +878,8 @@ impl Batch {
         )?);
         result["pending"] =
             json!(tx.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?);
+        // 缓存失效处理失败时，旧结果的历史编号会自然过期，不能拦截导账。
+        let _ = db::saved::imported(&tx, &self.summary["changes"]);
         tx.execute(
             "INSERT INTO history(summary) VALUES(?)",
             [result.to_string()],

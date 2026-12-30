@@ -299,7 +299,7 @@ impl Session {
                 && (a["save"] == true || a["edits"].is_array());
         // 修订和账套切换都不能跨用旧结果。首次打开报表也可能写入年度表样。
         if changed
-            || matches!(op, "mark" | "template")
+            || op == "template"
             || op == "split" && a["auto"].is_boolean()
             || op == "reports" && a["readOnly"] != true
             || op == "finance" && a["force"] == true
@@ -422,12 +422,37 @@ impl Session {
                 let mut request = a;
                 let fields = request.as_object_mut().context("分析请求格式无效")?;
                 fields.remove("tabId");
-                fields.remove("force");
+                let force = fields.remove("force") == Some(json!(true));
                 request.sort_all_objects();
-                let suite = crate::analysis::cached(&mut self.suites, request.to_string(), || {
-                    crate::analysis::Suite::build_cached(c, &request, &mut self.reports)
+                let key = request.to_string();
+                let mut reuse = "内存";
+                let mut notice = "";
+                let basis = db::saved::finance_basis(c, &request)?;
+                let memory_key = format!("{basis}:{key}");
+                let suite = crate::analysis::cached(&mut self.suites, memory_key, || {
+                    if !force {
+                        if let Some(saved) =
+                            db::saved::read::<crate::analysis::Suite>(c, "财务", &key, &basis)
+                                .filter(|s| s.valid())
+                        {
+                            reuse = "账套";
+                            return Ok(saved);
+                        }
+                    }
+                    reuse = "新算";
+                    let suite =
+                        crate::analysis::Suite::build_cached(c, &request, &mut self.reports)?;
+                    let end = suite.periods.iter().map(|p| p.to).max().unwrap_or(999999);
+                    if request["kind"] == 7 && db::saved::finance_basis(c, &request)? != basis {
+                        notice = "对方科目拆分结果已更新，刷新可查看新结果。";
+                    } else if db::saved::write(c, "财务", &key, &basis, end, &suite).is_err() {
+                        notice = db::saved::NOTICE
+                    }
+                    Ok(suite)
                 })?;
                 let mut data = suite.data();
+                data["reuse"] = json!(reuse);
+                data["saveNotice"] = json!(notice);
                 self.serial += 1;
                 self.tabs[0].finance_id = self.serial;
                 data["revision"] = json!(self.revision);
@@ -465,6 +490,14 @@ impl Session {
             "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
             "months" => crate::monthly::read(c, &a),
+            "saveTrends" => {
+                ensure!(
+                    a["bookPath"] == json!(self.path) && a["revision"] == self.revision,
+                    "账套已切换，请重新查看"
+                );
+                crate::monthly::save_trends(c, &a)
+            }
+            "benford" => db::saved::benford(c),
             "auditAck" | "auditUnack" => {
                 ensure!(
                     a.get("revision").is_none() || a["revision"] == self.revision,
@@ -1165,6 +1198,7 @@ fn save_snapshot(
         Ok(())
     };
     if a["finance"] == true || a["snapshot"].is_object() {
+        let mut notice = "";
         let suite = if a["finance"] == true {
             let mut s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
             s.activate(&a);
@@ -1187,8 +1221,39 @@ fn save_snapshot(
                 )?;
                 crate::db::resources::tune(&c, 1)?;
                 c.execute_batch("BEGIN;SELECT version FROM schema_version")?;
+                let stamp = (s.path.clone(), s.revision);
+                let mut reports = s.reports.clone();
                 drop(s);
-                Some(Arc::new(crate::analysis::Suite::build(&mut c, &a)?))
+                let mut request = a.clone();
+                if let Some(fields) = request.as_object_mut() {
+                    for k in ["jobId", "tabId", "ticket"] {
+                        fields.remove(k);
+                    }
+                }
+                request.sort_all_objects();
+                let key = request.to_string();
+                let basis = db::saved::finance_basis(&c, &request)?;
+                if let Some(saved) =
+                    db::saved::read::<crate::analysis::Suite>(&c, "合并导出", &key, &basis)
+                        .filter(|s| s.valid())
+                {
+                    Some(Arc::new(saved))
+                } else {
+                    let suite = crate::analysis::Suite::build_cached(&mut c, &a, &mut reports)?;
+                    drop(c);
+                    let session = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
+                    if session.path == stamp.0 && session.revision == stamp.1 {
+                        let db = session.db.as_ref().context("账套已关闭")?;
+                        let end = suite.periods.iter().map(|p| p.to).max().unwrap_or(999999);
+                        if db::saved::finance_basis(db, &request)? == basis {
+                            if db::saved::write(db, "合并导出", &key, &basis, end, &suite).is_err()
+                            {
+                                notice = "本次合并分析未保存，下次将重新计算。";
+                            }
+                        }
+                    }
+                    Some(Arc::new(suite))
+                }
             } else {
                 Some(s.tabs[0].finance.clone().context("请刷新分析")?)
             }
@@ -1217,7 +1282,7 @@ fn save_snapshot(
             crate::analysis::excel::snapshot(&a["snapshot"], tick)?
         };
         desk.write_export(&path, &data, check)?;
-        return Ok(json!({"path":path}));
+        return Ok(json!({"path":path,"saveNotice":notice}));
     }
     let (c, sel) = {
         let mut s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;

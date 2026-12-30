@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Default)]
+#[derive(Default, Serialize, serde::Deserialize)]
 pub struct Sheet {
     pub title: String,
     pub base: String,
@@ -9,14 +9,15 @@ pub struct Sheet {
     pub first: String,
     pub headers: Vec<String>,
     pub columns: Vec<usize>,
-    pub categories: Vec<&'static str>,
+    pub categories: Vec<String>,
     pub base_start: Option<usize>,
-    pub roles: Vec<&'static str>,
+    pub roles: Vec<String>,
     pub names: Vec<String>,
     pub rows: Vec<Vec<Id>>,
     pub hits: Map<String, String>,
     pub note: String,
 }
+#[derive(Serialize, serde::Deserialize)]
 pub struct Suite {
     pub periods: Vec<Period>,
     pub graph: Graph,
@@ -87,6 +88,28 @@ pub(super) fn chart_metric(g: &mut Graph, fs: &[Frame], ps: &[Period], kind: usi
 }
 
 impl Suite {
+    pub(crate) fn valid(&self) -> bool {
+        let n = self.graph.0.len();
+        !self.sheets.is_empty()
+            && !self.periods.is_empty()
+            && self.periods.iter().all(|p| {
+                [p.prior, p.point_prior]
+                    .into_iter()
+                    .flatten()
+                    .all(|i| i < self.periods.len())
+            })
+            && self.sheets.iter().all(|s| {
+                let width = s.columns.len();
+                s.names.len() == s.rows.len()
+                    && s.roles.len() == width
+                    && s.headers.len() == width
+                    && s.rows
+                        .iter()
+                        .all(|r| r.len() == width && r.iter().all(|i| *i < n))
+            })
+            && self.graph.0.iter().all(|v| v.deps.iter().all(|x| *x < n))
+    }
+    #[cfg(test)]
     pub fn build(c: &mut Connection, a: &Value) -> Result<Self> {
         Self::build_cached(c, a, &mut ReportCache::new())
     }
@@ -749,6 +772,7 @@ pub(super) fn project(
                     "总览"
                 }
             })
+            .map(str::to_owned)
             .collect();
     }
     if kind == 8 {
@@ -768,6 +792,7 @@ pub(super) fn project(
                     _ => "资产",
                 }
             })
+            .map(str::to_owned)
             .collect();
     }
     if category == "净资产结构"
@@ -942,7 +967,7 @@ pub(super) fn project(
             }
         }
         for (role, title) in h {
-            table.roles.push(role);
+            table.roles.push(role.to_owned());
             table.headers.push(title);
             table.columns.push(j)
         }

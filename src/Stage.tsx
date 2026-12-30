@@ -1,5 +1,6 @@
 import { RulesCenter } from './views/映射规则中心'
 import { useAccounts } from './format'
+import { Benford } from './views/班福分析'
 import { Opponent } from './views/对方科目分析'
 import { Checks } from './views/勾稽体检'
 import { Marked } from './views/已勾选清单'
@@ -103,6 +104,7 @@ type Drill = {
   adjustments?: string[]
   voucher?: string
   code?: string
+  leading?: number
   exactCode?: boolean
   aux?: string
   auxKeys?: string[]
@@ -147,6 +149,7 @@ export function Stage(props: Props) {
     ['科目映射', '重分类规则', '跨年科目对照'].includes(props.initialTab ?? '')
   )
     return <RulesCenter {...props} />
+  if (props.name === '班福分析') return <Benford {...props} />
   if (props.name === '体检') return <Checks {...props} />
   if (props.name.endsWith('清单')) return <Marked {...props} />
   if (props.name === '对方科目分析') return <Opponent {...props} />

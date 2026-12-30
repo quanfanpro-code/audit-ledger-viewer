@@ -4,6 +4,8 @@ pub mod audit;
 pub mod balance;
 pub mod query;
 pub mod resources;
+#[path = "分析结果.rs"]
+pub mod saved;
 use anyhow::{ensure, Result as Checked};
 use rusqlite::OptionalExtension;
 

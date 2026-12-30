@@ -49,6 +49,7 @@ type Source = {
   line: string
 }
 type Data = {
+  saveNotice?: string
   ticket: number
   columns: number[]
   roles: (
@@ -1056,6 +1057,7 @@ export function Finance({
       const x = await call<Data>('finance', force ? { ...request, force } : request)
       if (n === tag.current) {
         loadedKey.current = currentKey
+        if (x.saveNotice) say(x.saveNotice)
         setData(x)
         setPeriod(x.periods.length - 1)
         setRow(-1)
@@ -1330,7 +1332,7 @@ export function Finance({
       const progress = new Channel<number>()
       progress.onmessage = (n) => task('导出 ' + n + ' 行')
       task('准备导出…')
-      const result = await invoke<{ path: string } | null>('save_table', {
+      const result = await invoke<{ path: string; saveNotice?: string } | null>('save_table', {
         a: {
           ...request,
           rankMode: 'latest',
@@ -1355,7 +1357,7 @@ export function Finance({
         },
         progress,
       })
-      say(result ? '已导出 ' + result.path : '已取消导出')
+      say(result ? '已导出 ' + result.path + (result.saveNotice ?? '') : '已取消导出')
     } catch (e) {
       err(String(e))
     } finally {

@@ -139,6 +139,7 @@ export type Filter = {
   auxPeriodKeys?: [number, string][]
   businessOnly?: boolean
   exactAux?: boolean
+  leading?: number
   exactCode?: boolean
   page: string
   from: number
@@ -399,6 +400,7 @@ function makeTab(name: string, view?: View): Sheet {
       ? '财务报表'
       : [
             '对方科目分析',
+            '班福分析',
             '分配明细',
             '损益结转核对',
             '体检',
@@ -2163,6 +2165,23 @@ function Pane({
                 <option>辅助汇总</option>
                 {book.estimate && <option>推算</option>}
               </select>
+            )}
+            {page === '明细' && q.leading != null && (
+              <>
+                <select
+                  aria-label="首位数"
+                  value={q.leading}
+                  onChange={(e) => update({ leading: +e.target.value })}
+                >
+                  <option value={0}>全部非零金额</option>
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => (
+                    <option value={d} key={d}>首位数 {d}</option>
+                  ))}
+                </select>
+                <button onClick={() => update({ leading: undefined })}>
+                  解除首位数筛选
+                </button>
+              </>
             )}
             {page.includes('明细') && (
               <label>

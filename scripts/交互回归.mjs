@@ -3844,3 +3844,35 @@ test('空辅助展开与筛选区分未挂客户和全部为空', async () => {
     })
   }
 })
+
+test('班福双击先看全账套排名，展开再查明细', async () => {
+  await page.evaluate(() => {
+    const api=window.__TAURI_INTERNALS__,old=api.invoke
+    window.restoreBenford=()=>{api.invoke=old}
+    api.invoke=async (cmd,{op,a})=>{
+      if(op==='benford')return {counts:{202601:{'1002.01':[2,1,0,0,0,0,0,0,0],'2202':[6,0,0,0,0,0,0,0,0]}}}
+      if(op==='accountNames')return [['1002','银行存款'],['1002.01','工商银行'],['2202','应付账款']]
+      return old(cmd,{op,a})
+    }
+    stageView('班福分析',['202601'],{2026:{from:202601,to:202601,adjustments:[],missing:[],cumulative:[]}})
+  })
+  try{
+    const root=page.locator('.benford')
+    await root.locator('th[data-digit="1"]').waitFor()
+    const colors = await root.locator('.bf-total [data-digit]').evaluateAll((cells) =>
+      cells.map((c) => getComputedStyle(c).backgroundColor),
+    )
+    assert.equal(colors[0], 'rgba(248, 139, 40, 0.32)')
+    assert.equal(colors[8], 'rgba(42, 130, 231, 0.32)')
+    await root.locator('th[data-digit="1"]').dblclick()
+    assert.deepEqual(await root.locator('.bf-digits button').evaluateAll((cells) =>
+      cells.map((c) => getComputedStyle(c).backgroundColor),
+    ), colors)
+    assert.equal(await page.evaluate(()=>window.link),null)
+    const rows=root.locator('tbody tr')
+    assert.match(await rows.first().innerText(),/应付账款/)
+    await root.locator('tr[data-code="1002"] button').click()
+    await root.locator('tr[data-code="1002.01"]').dblclick()
+    assert.deepEqual(await page.evaluate(()=>[link.page,link.code,link.leading]),['明细','1002.01',1])
+  }finally{await page.evaluate(()=>restoreBenford())}
+})

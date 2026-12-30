@@ -339,7 +339,7 @@ pub fn render(
                     }
                     s.write_string(y, 0, format!("{group} · 选区小计"))?;
                     for (x, &j) in cols.iter().enumerate() {
-                        if t.roles.get(j) != Some(&"value") {
+                        if t.roles.get(j).map(String::as_str) != Some("value") {
                             continue;
                         }
                         let letter = col(x as u16 + 1);
@@ -378,7 +378,7 @@ pub fn render(
                 if y > start {
                     s.write_string(y, 0, "选区费用合计")?;
                     for (x, &j) in cols.iter().enumerate() {
-                        if t.roles.get(j) != Some(&"value") {
+                        if t.roles.get(j).map(String::as_str) != Some("value") {
                             continue;
                         }
                         let values = chunk

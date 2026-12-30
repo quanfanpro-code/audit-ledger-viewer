@@ -13,6 +13,8 @@ pub struct Query {
     pub tab_id: String,
     #[serde(alias = "exactCode")]
     pub exact_code: bool,
+    // 仅班福联查传入。0 表示任意非零首位数。
+    pub leading: Option<u8>,
     #[serde(alias = "exactAux")]
     pub exact_aux: bool,
     #[serde(alias = "missingDim", alias = "unassigned")]
@@ -755,7 +757,16 @@ impl VoucherNav {
             let (key, line) = stmt.query_row([id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
             })?;
-            Ok(json!({"v":key,"source":id.to_string(),"line":line,"count":count}))
+            let matches: Vec<_> = if scope == "filter" && i == index && count > 1 {
+                t.ids
+                    .iter()
+                    .filter(|(id, _)| dir.voucher(*id) == Some(v))
+                    .map(|(id, _)| id.to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(json!({"v":key,"source":id.to_string(),"line":line,"count":count,"matches":matches}))
         };
         Ok(
             json!({"index":index,"total":self.hits.len(),"current":hit(index)?,"prev":hit(index.wrapping_sub(1))?,"next":hit(index+1)?}),
@@ -1578,6 +1589,9 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         order.push("p,rawp,day".into())
     }
     order.push("id".into());
+    if let Some(d) = q.leading {
+        ensure!(d <= 9 && q.page == "明细", "请在科目明细中选择首位数");
+    }
     let hint = if q.code.is_empty()
         && q.from == 0
         && q.to == 0
@@ -1688,10 +1702,16 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         if party && !q.matches_dims(r.get_ref(4)?.as_str()?) {
             continue;
         }
-        let id = r.get(0)?;
-        t.ids.push((id, running.get(&id).copied()));
         let dr = r.get::<_, Option<i64>>(1)?;
         let cr = r.get::<_, Option<i64>>(2)?;
+        if let Some(d) = q.leading {
+            let actual = super::saved::digit(dr, cr);
+            if actual == 0 || d != 0 && actual != d {
+                continue;
+            }
+        }
+        let id = r.get(0)?;
+        t.ids.push((id, running.get(&id).copied()));
         blank += usize::from(dr.is_none() && cr.is_none());
         t.dr += dr.unwrap_or(0) as i128;
         t.cr += cr.unwrap_or(0) as i128;

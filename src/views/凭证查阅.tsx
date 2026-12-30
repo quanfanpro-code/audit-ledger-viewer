@@ -11,7 +11,7 @@ import type { Info } from '../Workspace'
 import { decimal4, units4, displayParts } from './科目余额表'
 import { dimText } from './辅助账'
 
-export type Hit = { v: string; source: string; count: number }
+export type Hit = { matches?: string[]; v: string; source: string; count: number }
 const scopes = {
   filter: '筛选结果',
   all: '全账顺序',
@@ -644,7 +644,7 @@ export function VoucherPaper({
               const dropActive =
                 drag && drag.to !== drag.from && drag.to !== drag.from + 1
               const rowClass = [
-                source === r ? 'source' : '',
+                source === r || hit?.matches?.includes(r.markKey ?? '') ? 'source' : '',
                 drag?.from === rowIndex ? 'dragging' : '',
                 dropActive && drag.to === rowIndex ? 'drop-before' : '',
                 dropActive &&

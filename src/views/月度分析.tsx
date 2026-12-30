@@ -9,7 +9,13 @@ import { Money, exportSheet } from '../components/报表归属'
 import { withPeriods } from './财务报表'
 import { useAccounts, percent, isChildCode } from '../format'
 type Account = { code: string; name: string; aux: string }
-type Monthly = { periods: number[]; rows: (string | string[])[][] }
+type Monthly = {
+  saveNotice?: string
+  basis?: string
+  trends?: Record<string, Record<string, string[]>>
+  periods: number[]
+  rows: (string | string[])[][]
+}
 type Row = { raw: string[]; values: string[]; auxKeys?: string[] }
 const key = (a: Account) => JSON.stringify([a.code, a.aux])
 const rawLabel = (a: Account) =>
@@ -91,6 +97,8 @@ export const MonthlyView = withPeriods((p) => {
       const results = await Promise.all(
         keys.map((aux) =>
           call<Monthly>('months', {
+            trend,
+            reclass: trend ? p.override : undefined,
             runningBalance: !trend && runningBalance,
             from,
             to,
@@ -120,10 +128,17 @@ export const MonthlyView = withPeriods((p) => {
             ),
           ),
         )
+      if (!live) return
+      msg(results.find((x) => x.saveNotice)?.saveNotice ?? '')
+      const saved = results[0].trends
+      const missing = periods.filter((n) =>
+        items.some((a) => !saved?.[n]?.[a.code]),
+      )
+      const fresh: [number, string, string[]][] = []
       const reports = new Map<number, Report>()
       if (trend)
         for (const n of new Set(
-          periods.flatMap((n) => [n, n - 100, prior(n)]),
+          missing.flatMap((n) => [n, n - 100, prior(n)]),
         )) {
           if (!live) return
           if (n >= p.start && n <= p.end)
@@ -187,22 +202,32 @@ export const MonthlyView = withPeriods((p) => {
               auxKeys,
               values: [signed(raw, 5), raw[6], raw[7], signed(raw, 10), raw[8]],
             }
+          const hit = saved?.[n]?.[a.code]
+          if (hit) return { raw, values: hit }
           const [v, removed, pending, count] = net(n, a)
-          return {
-            raw,
-            values: [
-              v,
-              v ? rate(v, net(n - 100, a)[0]) : '无法计算',
-              v ? rate(v, net(prior(n), a)[0]) : '无法计算',
-              removed,
-              pending,
-              raw[6],
-              raw[7],
-              count,
-            ],
-          }
+          const values = [
+            v,
+            v ? rate(v, net(n - 100, a)[0]) : '无法计算',
+            v ? rate(v, net(prior(n), a)[0]) : '无法计算',
+            removed,
+            pending,
+            raw[6] ?? '',
+            raw[7] ?? '',
+            count,
+          ]
+          fresh.push([n, a.code, values])
+          return { raw, values }
         }),
       )
+      if (live && fresh.length && results[0].basis) {
+        await call('saveTrends', {
+          bookPath: p.bookPath,
+          revision: p.revision,
+          basis: results[0].basis,
+          reclass: p.override,
+          rows: fresh,
+        }).catch(() => live && msg('本次趋势未保存，仍可查看。'))
+      }
       if (live) load({ periods, rows, items })
     }
     run().catch((e) => live && warn(String(e)))

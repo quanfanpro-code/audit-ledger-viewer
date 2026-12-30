@@ -1033,7 +1033,7 @@ fn 首波_图表联查公式包含两期来源() {
         .unwrap();
         let t = &s.sheets[0];
         let row = &t.rows[t.names.iter().position(|n| n.contains(key)).unwrap()];
-        let col = t.roles.iter().position(|&r| r == role).unwrap();
+        let col = t.roles.iter().position(|r| r == role).unwrap();
         let id = row[col];
         assert_eq!(s.graph.0[id].op, op);
         assert_eq!(
@@ -1059,7 +1059,7 @@ fn 首波_单分母两期表头保留百分点单位() {
     .unwrap();
     let t = &s.sheets[0];
     assert_eq!(
-        t.headers[t.roles.iter().position(|&r| r == "pp").unwrap()],
+        t.headers[t.roles.iter().position(|r| r == "pp").unwrap()],
         "变动(百分点)"
     );
 }

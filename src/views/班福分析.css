@@ -1,0 +1,173 @@
+﻿.stage.benford {
+  --bf-green: #f4faf6;
+  background: var(--raised, #f4f7fb);
+  gap: 9px;
+  padding: 0 12px 10px;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme='深色'] .benford {
+  --bf-green: #1d3738;
+}
+.benford > .line {
+  padding: 7px 0 0;
+  border: none;
+}
+.bf-box {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 8px;
+  overflow: hidden;
+  flex: none;
+}
+.bf-space {
+  flex: 1;
+}
+.benford .line {
+  gap: 7px;
+}
+.benford :is(.bf-list, .bf-box) button[aria-pressed='true'] {
+  border-color: var(--accent, #2466cf);
+  color: var(--accent, #2466cf);
+  font-weight: bold;
+}
+.bf-chart {
+  width: 100%;
+  height: clamp(155px, 25vh, 285px);
+  display: block;
+  font-size: 14px;
+  fill: currentColor;
+}
+.bf-chart g[data-digit],
+.benford th[data-digit] {
+  cursor: pointer;
+}
+.bf-actual:before,
+.bf-theory:before {
+  content: '';
+  display: inline-block;
+  width: 23px;
+  border-top: 3px solid #2168d8;
+  margin: 0 6px 4px;
+}
+.bf-theory:before {
+  border-top: 2px dashed #ec8128;
+}
+.bf-strip,
+.bf-digits {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px 14px;
+}
+.bf-strip {
+  grid-template-columns: 4.8% repeat(9, minmax(0, 1fr));
+  align-items: center;
+  padding: 0 0.3% 6px 0;
+  text-align: center;
+}
+.bf-digits button,
+.bf-strip button {
+  height: auto;
+  padding: 6px 0;
+}
+.bf-digits button[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.bf-digits b {
+  font-size: 1.16em;
+}
+.bf-digits small,
+.benford th small {
+  display: block;
+  font-weight: 400;
+  margin-top: 3px;
+}
+.bf-list {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 255px;
+}
+.bf-scroll {
+  overflow: auto;
+  flex: 1;
+}
+.stage.benford td,
+.stage.benford th {
+  padding: 6px 10px;
+  text-align: right;
+}
+.stage.benford :is(td, th):first-child,
+.stage.benford .bf-rank :is(td, th):nth-child(2) {
+  text-align: left;
+}
+.benford thead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+}
+.stage.benford th {
+  position: static;
+}
+.bf-total,
+.bf-active {
+  font-weight: bold;
+}
+.bf-active {
+  box-shadow: inset 3px 0 #4186db;
+  background: var(--hover);
+}
+.benford td button,
+.benford .indent {
+  display: inline-block;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  line-height: 18px;
+  margin-right: 7px;
+  vertical-align: middle;
+  color: var(--accent, #2466cf);
+}
+.bf-code {
+  font-weight: 400;
+  opacity: 0.77;
+  margin-right: 9px;
+}
+.bf-key,
+.bf-list small {
+  font-size: 0.88em;
+}
+.bf-key i {
+  display: inline-block;
+  width: 18px;
+  height: 12px;
+  vertical-align: middle;
+  border-radius: 3px;
+  margin: 0 4px 0 10px;
+  background: #2a82e746;
+}
+.bf-key i:nth-child(2) {
+  background: var(--bf-green);
+  border: 1px solid #accab7;
+}
+.bf-key i:last-child {
+  background: #f88b2846;
+}
+.bf-track {
+  float: left;
+  width: 66%;
+  background: var(--raised);
+  overflow: hidden;
+  border-radius: 3px;
+  margin-top: 6px;
+}
+.bf-track i {
+  display: block;
+  background: #4684dd;
+  height: 8px;
+}
+.bf-rank td:nth-child(4) {
+  font-weight: bold;
+  color: var(--accent, #2466cf);
+}

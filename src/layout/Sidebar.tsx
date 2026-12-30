@@ -121,12 +121,13 @@ export function Sidebar({
         )}
         {metrics && types.map((n) => entry(n, ''))}
         {entry('月间分析', 'M2 5H18V17H2Z M2 9H18M6 2V7M14 2V7')}
-        <div className="group">审计复核与底稿</div>
-        {entry('往来重分类', 'M2 6H17L13 2M18 14H3L7 18')}
         {entry(
           '对方科目分析',
           'M2 2H8V8H2Z M12 12H18V18H12Z M5 8V15H12M8 5H15V12',
         )}
+        {entry('班福分析', 'M2 2V17H18M4 5L8 10L12 11L17 14')}
+        <div className="group">审计复核与底稿</div>
+        {entry('往来重分类', 'M2 6H17L13 2M18 14H3L7 18')}
         {entry('体检', 'M1 10H6L9 3L12 17L15 10H19')}
         {entry('分录清单', 'M17 10V17H3V3H13 M6 9L10 13L18 4')}
         <div className="group">映射与规则中心</div>

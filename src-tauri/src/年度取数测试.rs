@@ -1801,3 +1801,204 @@ fn 分析切表共用基础报表且修订后重新取数() {
     s.act("close", json!({}), &desk).unwrap();
     assert!(s.cached_analysis().is_none());
 }
+
+#[test]
+fn 分析保存_换会话仍能解释并跳过重算() {
+    let mut s = workspace::Session::default();
+    s.db = Some(年账());
+    let desk = workspace::Desk::default();
+    let a = json!({"tabId":"甲","from":202601,"to":202612,"kind":0});
+    let first = s.act("finance", a.clone(), &desk).unwrap();
+    let m = json!({"from":202601,"to":202602,"mode":"continuous","code":"1002"});
+    let month = s.act("months", m.clone(), &desk).unwrap();
+    let mut next = workspace::Session::default();
+    next.db = s.db.take();
+    let restored = next.act("finance", a.clone(), &desk).unwrap();
+    assert_eq!(restored["reuse"], "账套");
+    assert_eq!(restored["rows"], first["rows"]);
+    let i = restored["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|x| x == "货币资金")
+        .unwrap();
+    let info = next
+        .act(
+            "explain",
+            json!({"tabId":"甲","ticket":restored["ticket"],"index":restored["rows"][i][0][0]}),
+            &desk,
+        )
+        .unwrap();
+    assert!(!info["sources"].as_array().unwrap().is_empty());
+    let again = next.act("months", m, &desk).unwrap();
+    assert_eq!(again["rows"], month["rows"]);
+    assert_eq!(again["built"], 0);
+    let changed = next
+        .act(
+            "months",
+            json!({"from":202601,"to":202603,"mode":"continuous","code":"1002"}),
+            &desk,
+        )
+        .unwrap();
+    assert_eq!(changed["built"], 1);
+}
+
+#[test]
+fn 班福_两侧合计红字零额及联查() {
+    let c = 年账();
+    c.execute_batch(
+        "INSERT INTO entries(k,p,rawp,code,name,dr,cr,v) VALUES
+    ('J',202801,'202801','1002.01','银行',-380,0,'a'),
+    ('J',202801,'202801','1002.01','银行',100,200,'b'),
+    ('J',202801,'202801','1002.01','银行',0,0,'c'),
+    ('J',202801,'202801','1002.01','银行',NULL,400,'d'),
+    ('A',202801,'202801','1002.01','银行',300,0,'a');",
+    )
+    .unwrap();
+    let q=serde_json::from_value(json!({"page":"明细","code":"1002","from":202801,"to":202801,"leading":3,"runningBalance":false})).unwrap();
+    let t = crate::db::query::query(&c, &q).unwrap();
+    assert_eq!(t.len(), 2);
+    let mut s = workspace::Session::default();
+    s.db = Some(c);
+    let desk = workspace::Desk::default();
+    let x = s.act("benford", json!({}), &desk).unwrap();
+    assert_eq!(
+        x["counts"]["202801"]["1002.01"],
+        json!([0, 0, 2, 1, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(s.act("benford", json!({}), &desk).unwrap()["built"], 0);
+}
+
+#[test]
+fn 分析保存_重导取消替换与损坏恢复() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202601, 10), journal(202602, 20)]);
+    assert!(!c.table_exists(None, "analysis_results").unwrap());
+    let count = |c: &Connection| db::saved::benford(c).unwrap()["built"].clone();
+    assert_eq!(count(&c), 2);
+    drop(preview(&mut c, vec![journal(202601, 30)]));
+    assert_eq!(count(&c), 0);
+    save(&mut c, vec![journal(202601, 10)]);
+    assert_eq!(count(&c), 0);
+    save(&mut c, vec![bal(202601, 10)]);
+    assert_eq!(count(&c), 0);
+    save(&mut c, vec![journal(202601, 30)]);
+    assert_eq!(count(&c), 1);
+    save(&mut c, vec![journal(202603, 40)]);
+    assert_eq!(count(&c), 1);
+    c.execute(
+        "UPDATE analysis_results SET data=x'12' WHERE until=202601",
+        [],
+    )
+    .unwrap();
+    assert_eq!(count(&c), 1);
+    let file = path("auditbook");
+    db::pack(&c, &file).unwrap();
+    let copy = db::open(&file).unwrap();
+    assert_eq!(count(&copy), 0);
+    c.execute_batch("CREATE TRIGGER 阻止结果保存 BEFORE INSERT ON analysis_results BEGIN SELECT RAISE(FAIL,'只读'); END;").unwrap();
+    save(&mut c, vec![journal(202601, 80)]);
+    let x = db::saved::benford(&c).unwrap();
+    assert_eq!(x["saveNotice"], db::saved::NOTICE);
+    assert_eq!(x["built"], 1);
+    assert_ne!(x["counts"], db::saved::benford(&copy).unwrap()["counts"]);
+}
+
+#[test]
+fn 分析保存_十六组之外及原账变更() {
+    let mut s = workspace::Session::default();
+    let job = workspace::Desk::default();
+    s.db = Some(年账());
+    let a = json!({"kind":0,"from":202601,"to":202612});
+    let first = s.act("finance", a.clone(), &job).unwrap();
+    for n in 0..17 {
+        s.act(
+            "finance",
+            json!({"kind":3,"from":202501+n/12*100+n%12,"to":202501+n/12*100+n%12}),
+            &job,
+        )
+        .unwrap();
+    }
+    assert_eq!(s.act("finance", a.clone(), &job).unwrap()["reuse"], "账套");
+    let c = s.db.as_mut().unwrap();
+    let file = path("auditbook");
+    db::pack(c, &file).unwrap();
+    let mut copy = workspace::Session::default();
+    copy.db = Some(db::open(&file).unwrap());
+    let x = copy.act("finance", a.clone(), &job).unwrap();
+    assert_eq!(x["reuse"], "账套");
+    assert_eq!(x["rows"], first["rows"]);
+    let c = copy.db.as_mut().unwrap();
+    db::put(c, "无余额表按零推算", "1").unwrap();
+    let mut other = workspace::Session::default();
+    other.db = copy.db.take();
+    assert_eq!(other.act("finance", a, &job).unwrap()["reuse"], "新算");
+}
+
+#[test]
+fn 分析保存_列数或比较期破损须单项重算() {
+    let mut c = 年账();
+    let a = json!({"from":202601,"to":202612,"kind":0});
+    let mut suite = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    assert!(suite.valid());
+    suite.periods[0].prior = Some(99);
+    assert!(!suite.valid());
+    suite.periods[0].prior = None;
+    suite.sheets[0].rows[0].pop();
+    assert!(!suite.valid());
+}
+
+#[test]
+fn 分析保存_月度辅助口径与主账独立() {
+    let c = 年账();
+    let a = json!({"from":202601,"to":202602,"mode":"continuous","code":"6001"});
+    let mut aux = a.clone();
+    aux["aux"] = json!("客户:甲");
+    aux["exactAux"] = json!(true);
+    let rows = crate::monthly::read(&c, &a).unwrap();
+    assert!(rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x[12] == "" && x[13].is_null()));
+    crate::monthly::read(&c, &aux).unwrap();
+    db::put(&c, "rule:6001", "客户").unwrap();
+    assert_eq!(crate::monthly::read(&c, &a).unwrap()["built"], 0);
+    assert_eq!(crate::monthly::read(&c, &aux).unwrap()["built"], 2);
+    c.execute_batch("INSERT INTO entries(id,k,p,rawp,code,name,dr,cr,v) VALUES (100001,'J',202801,'202801','1002','银行',901,0,'a')").unwrap();
+    let q = serde_json::from_value(
+        json!({"page":"明细","leading":1,"sortKeys":[["dr",false]],"runningBalance":false}),
+    )
+    .unwrap();
+    let detail = crate::db::query::query(&c, &q).unwrap();
+    assert_eq!(detail.len(), 28);
+}
+
+#[test]
+fn 分析保存_十表恢复导出及趋势防串账() {
+    let mut c = 年账();
+    let a = json!({"from":202601,"to":202612,"kind":0,"batch":true,"exportScope":"整表"});
+    let suite = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    let basis = db::saved::basis(&c, true, true).unwrap();
+    db::saved::write(&c, "合并导出", "测试", &basis, 202612, &suite).unwrap();
+    let copy = db::saved::read::<crate::analysis::Suite>(&c, "合并导出", "测试", &basis).unwrap();
+    assert!(copy.valid());
+    assert_eq!(suite.data(), copy.data());
+    let bytes = crate::analysis::excel::render(&copy.graph, &copy.sheets, &a, |_| Ok(())).unwrap();
+    assert!(bytes.starts_with(b"PK"));
+    let mut s = workspace::Session::default();
+    let job = workspace::Desk::default();
+    s.db = Some(c);
+    let mut save = json!({"revision":0,"bookPath":"另一本账","basis":basis,"rows":[[202601,"6001",["10","","","0","0","0","10","0"]]]});
+    assert!(s.act("saveTrends", save.clone(), &job).is_err());
+    save["bookPath"] = json!("");
+    s.act("saveTrends", save, &job).unwrap();
+    let a = json!({"trend":true,"mode":"continuous","code":"6001","from":202601,"to":202602});
+    let x = s.act("months", a.clone(), &job).unwrap();
+    assert_eq!(x["trends"]["202601"]["6001"][0], "10");
+    assert!(x["trends"]["202602"].is_null());
+    db::put(s.db.as_ref().unwrap(), "表样:测试:2026", "{}").unwrap();
+    let x = s.act("months", a, &job).unwrap();
+    assert_eq!(x["built"], 0);
+    assert_eq!(x["trends"], json!({}));
+}

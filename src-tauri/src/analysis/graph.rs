@@ -21,7 +21,7 @@ pub fn calc(op: &str, v: &[f64]) -> Option<f64> {
     };
     n.is_finite().then_some(n)
 }
-#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Debug)]
 pub enum State {
     有效数值,
     无业务,
@@ -30,7 +30,7 @@ pub enum State {
     #[default]
     不适用,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, serde::Deserialize)]
 pub struct Node {
     pub state: State,
     pub name: String,
@@ -43,7 +43,7 @@ pub struct Node {
     pub sources: Vec<Value>,
     pub unsafe_num: bool,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, serde::Deserialize)]
 pub struct Graph(pub Vec<Node>);
 impl Graph {
     pub fn push(&mut self, node: Node) -> Id {

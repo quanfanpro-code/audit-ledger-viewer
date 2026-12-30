@@ -618,6 +618,18 @@ fn amount_at(
     Ok((Some(total), source))
 }
 
+// 班福按原分录计数，目录只借用月汇总里的科目名称，沿用余额表的上级生成规则。
+pub(crate) fn journal_names(c:&Connection)->Result<BTreeMap<String,String>> {
+    let mut accounts=Accounts::new();
+    let mut stmt=c.prepare("SELECT code,name,max(p) FROM flows GROUP BY code")?;
+    let mut rows=stmt.query([])?;
+    while let Some(row)=rows.next()? {
+        accounts.entry((row.get(0)?,String::new())).or_default().name=row.get(1)?;
+    }
+    add_parents(&mut accounts);
+    Ok(accounts.into_iter().map(|((code,_),a)|(code,a.name)).collect())
+}
+
 fn add_parents(accounts: &mut Accounts) {
     let mut missing = BTreeMap::new();
     for ((code, _), a) in accounts.iter() {
