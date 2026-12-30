@@ -53,6 +53,7 @@ import { exportSheet } from './components/报表归属'
 import { Finance } from './Finance'
 import { Stage } from './Stage'
 import { Sidebar, pages } from './layout/Sidebar'
+import { BookList } from './layout/账套名单'
 import { TabBar, type Action, type Tab } from './layout/TabBar'
 import { types } from './Finance'
 import { useDisplay } from './偏好'
@@ -458,15 +459,36 @@ export function Workspace({
     source: string
     parent: string
   }>()
-  const batchButton = (
+  const [folder, setFolder] = useState('')
+  const [selecting, picker] = useState(false)
+  const [panel, operations] = useState<number>()
+  useEffect(() => {
+    if (panel === undefined) return
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') operations(undefined)
+    }
+    window.addEventListener('keydown', esc)
+    return () => window.removeEventListener('keydown', esc)
+  }, [panel])
+  function chooseFolder() {
+    run(async () => {
+      const dir = await call<string | null>('chooseFolder')
+      if (dir) {
+        setFolder(dir)
+        picker(true)
+      }
+    }, '选择存放已有账套的文件夹')
+  }
+  const batchButton = (primary = false) => (
     <button
+      className={primary ? 'primary' : undefined}
       onClick={() =>
         run(async () => {
           const dirs = await call<{ source: string; parent: string } | null>(
             'bulkSource',
           )
           if (dirs) setBatchDirs(dirs)
-        }, '选择按主体分文件夹的账表总目录')
+        }, '选择账表总目录')
       }
     >
       批量生成账套
@@ -495,7 +517,9 @@ export function Workspace({
     err('')
     setBusy(title)
     void fn()
-      .catch((e) => err(String(e)))
+      .catch((e) =>
+        String(e).includes('其他窗口') ? msg(String(e)) : err(String(e)),
+      )
       .finally(() => setBusy(''))
   }
 
@@ -592,7 +616,12 @@ export function Workspace({
   async function manage(op: string, args?: object) {
     const b = await call<Book | null>(op, args)
     if (!b && op !== 'close') return
-    if (op === 'open' && book && b?.revision === book.revision) return
+    if (
+      (op === 'open' || op === 'folderOpen') &&
+      book &&
+      b?.revision === book.revision
+    )
+      return
     const tab = makeTab(b?.journalOnly ? '序时账' : '余额')
     setTabs(b?.periods.length ? [tab] : [])
     activate(tab.id)
@@ -608,7 +637,15 @@ export function Workspace({
     }
   }
   useEffect(() => {
-    if ('__TAURI_INTERNALS__' in window) run(() => manage('startup'))
+    if ('__TAURI_INTERNALS__' in window)
+      run(async () => {
+        try {
+          await manage('startup')
+        } catch (e) {
+          msg(String(e))
+        }
+        setFolder((await call<string>('bookFolder')) || '')
+      })
   }, [])
   async function finish(
     key: string,
@@ -665,60 +702,93 @@ export function Workspace({
             split={() =>
               pair(other ? '' : (tabs.find((t) => t.id !== active)?.id ?? ''))
             }
-          >
-            {book && (
-              <>
-                <strong title={book.path}>
-                  {book.org} {book.book}
-                </strong>
-                <button onClick={() => setGuide(true)}>导入账簿</button>
-                {book.hasSources && (
-                  <button onClick={() => setOriginal({})}>原表查阅</button>
+            selectBook={() => picker(true)}
+          />
+          {selecting && (
+            <BookList
+              folder={folder}
+              close={() => picker(false)}
+              open={(file, separate) => {
+                picker(false)
+                run(async () => {
+                  try {
+                    if (separate) await call('newWindow', { file })
+                    else await manage('folderOpen', { file })
+                  } catch (e) {
+                    msg(String(e))
+                  }
+                })
+              }}
+            />
+          )}
+          {panel !== undefined && (
+            <div className="dismiss" onClick={() => operations(undefined)}>
+              <div
+                className="popup book-actions"
+                style={{ left: panel + 4, top: 40 }}
+              >
+                <strong>账套文件</strong>
+                <button onClick={() => setCreating(true)}>新建账套</button>
+                {button('打开账套', 'open')}
+                {batchButton()}
+                <button onClick={chooseFolder}>
+                  {folder ? '更换文件夹' : '打开文件夹'}
+                </button>
+                {book && (
+                  <>
+                    <button
+                      onClick={() =>
+                        run(async () => {
+                          const path = await call<string>('pack')
+                          if (path) msg('已另存至 ' + path)
+                        })
+                      }
+                    >
+                      另存完整账套
+                    </button>
+                    {button('关闭账套', 'close')}
+                  </>
                 )}
-                <HelpButton
-                  label="导入前强制预览"
-                  onClick={() => run(() => pick(true))}
-                />
-                <HelpButton
-                  label="导入结构映射"
-                  onClick={() => run(getTemplates)}
-                />
-                <HelpButton
-                  label="单位与辅助维度"
-                  onClick={() => configure(true)}
-                />
-              </>
-            )}
-            <button onClick={() => setCreating(true)}>新建账套</button>
-            {button(book ? '切换账套' : '打开账套', 'open')}
-            {batchButton}
-            {book && (
-              <>
+                {book && (
+                  <>
+                    <strong title={book.path}>当前账套</strong>
+                    <button onClick={() => setGuide(true)}>导入账簿</button>
+                    {book.hasSources && (
+                      <button onClick={() => setOriginal({})}>原表查阅</button>
+                    )}
+                    <HelpButton
+                      label="导入前强制预览"
+                      onClick={() => run(() => pick(true))}
+                    />
+                    <HelpButton
+                      label="导入结构映射"
+                      onClick={() => run(getTemplates)}
+                    />
+                    <HelpButton
+                      label="单位与辅助维度"
+                      onClick={() => configure(true)}
+                    />
+                  </>
+                )}
+                <strong>其他</strong>
+                {closed && (
+                  <button onClick={() => act(active, '恢复')}>
+                    恢复刚关闭页签
+                  </button>
+                )}
                 <button
                   onClick={() =>
                     run(async () => {
-                      const path = await call<string>('pack')
-                      if (path) msg('已另存至 ' + path)
+                      await manage('close')
+                      demo()
                     })
                   }
                 >
-                  另存完整账套
+                  性能演示
                 </button>
-                {button('关闭账套', 'close')}
-              </>
-            )}
-            <button
-              onClick={() =>
-                run(async () => {
-                  await manage('close')
-                  demo()
-                })
-              }
-            >
-              性能演示
-            </button>
-            <button onClick={() => show(true)}>显示偏好</button>
-          </TabBar>
+              </div>
+            </div>
+          )}
           <div className="desk">
             {!focus && (
               <Sidebar
@@ -736,30 +806,35 @@ export function Workspace({
                 ready={!!book?.periods.length}
                 profit={book?.profitTitle || '利润表'}
                 settings={() => show(true)}
-                importBook={
-                  book && !book.periods.length
-                    ? () => setGuide(true)
-                    : undefined
-                }
+                operations={operations}
               />
             )}
             {!book ? (
               <div className="welcome">
-                <div className="eyebrow">单体账套　/　离线复核</div>
+                <div className="eyebrow">超级小账套</div>
                 <h1>打开账套，开始查账</h1>
                 <p>
-                  第一步：点击“新建账套”，先选定空账套的存储目录并起名。
+                  有原始账表，可新建账套后导入，也可批量生成多家账套。
                   <br />
-                  第二步：建好账套后，点“导入账簿”，选择客户的科目余额表和序时账。辅助账可稍后补导。
-                  <br />
-                  已有 .auditbook
-                  账套文件可直接点击“打开账套”，接续上次的勾选记录。
+                  已有账套文件，可单独打开，或选择文件夹后从左上角切换公司。
                 </p>
-                <button className="primary" onClick={() => setCreating(true)}>
-                  新建账套
-                </button>
-                {button('打开账套', 'open')}
-                {batchButton}
+                <div className="home-actions">
+                  <button className="primary" onClick={() => setCreating(true)}>
+                    新建账套
+                  </button>
+                  {button('打开账套', 'open')}
+                  {batchButton(true)}
+                  <button onClick={chooseFolder}>打开文件夹</button>
+                </div>
+                {folder && (
+                  <button
+                    className="last-folder"
+                    title={folder}
+                    onClick={() => picker(true)}
+                  >
+                    上次文件夹　{folder.split('\\').pop() || folder}
+                  </button>
+                )}
               </div>
             ) : !book.periods.length ? (
               <div className="welcome empty-book">
@@ -775,7 +850,6 @@ export function Workspace({
                 <button className="primary" onClick={() => setGuide(true)}>
                   导入账簿
                 </button>
-                {message && <p role="status">{message}</p>}
               </div>
             ) : (
               tabs.map((tab) => {
@@ -818,7 +892,7 @@ export function Workspace({
               })
             )}
           </div>
-          {!!book?.periods.length && message ? (
+          {message ? (
             <div className="busy">
               {message}
               <button onClick={() => msg('')}>知道了</button>

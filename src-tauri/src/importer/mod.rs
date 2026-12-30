@@ -226,6 +226,50 @@ fn preview_amounts(c: &Connection, table: &str, cards: &mut [Card]) -> Result<St
         .join(","))
 }
 
+pub(crate) fn read_identity(
+    original: &Card,
+    s: &Sheet,
+    org: &mut String,
+    book: &mut String,
+    org_code: &mut String,
+) -> Result<()> {
+    if let Some(h) = &s.handoff {
+        parse::single(org_code, &h.meta["公司编码"])?;
+    }
+    // 核算组织和账簿必须检查原始列，不能靠取消映射绕过单体检查。
+    for (j, f) in original
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.as_str(), "公司" | "账簿"))
+    {
+        let mut found = String::new();
+        for (line, row) in s
+            .rows
+            .iter()
+            .enumerate()
+            .skip(original.header + original.depth - 1)
+        {
+            if mapping::skip(s, original, line) {
+                continue;
+            }
+            if let Some(v) = row.get(j).map(|v| v.trim()).filter(|v| {
+                !v.is_empty() && *v != original.labels[j] && !matches!(*v, "合计" | "总计" | "小计")
+            }) {
+                parse::single(&mut found, v)?;
+            }
+        }
+        if f == "公司" {
+            parse::single(org, &found)?
+        } else {
+            parse::single(book, &found)?
+        }
+    }
+    parse::single(org, &original.org)?;
+    parse::single(book, &original.book)?;
+    Ok(())
+}
+
 impl Batch {
     // 重复按整张凭证或同一科目、分户的整组原行核对，保留组内重复行的真实次数。
     fn versions(&self, tx: &Connection) -> Result<Vec<Vec<String>>> {
@@ -394,43 +438,8 @@ impl Batch {
             let before = (self.org.clone(), self.book.clone(), org_code.clone());
             tx.execute_batch("SAVEPOINT one_sheet")?;
             let mut check = || -> Result<()> {
-                if let Some(h) = &s.handoff {
-                    parse::single(&mut org_code, &h.meta["公司编码"])?;
-                }
-                // 核算组织和账簿必须检查原始列，不能靠取消映射绕过单体检查。
                 let original = mapping::identify(&tx, s, 0, 0, true)?;
-                for (j, f) in original
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| matches!(f.as_str(), "公司" | "账簿"))
-                {
-                    let mut found = String::new();
-                    for (line, row) in s
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .skip(original.header + original.depth - 1)
-                    {
-                        if mapping::skip(s, &original, line) {
-                            continue;
-                        }
-                        if let Some(v) = row.get(j).map(|v| v.trim()).filter(|v| {
-                            !v.is_empty()
-                                && *v != original.labels[j]
-                                && !matches!(*v, "合计" | "总计" | "小计")
-                        }) {
-                            parse::single(&mut found, v)?;
-                        }
-                    }
-                    if f == "公司" {
-                        parse::single(&mut self.org, &found)?
-                    } else {
-                        parse::single(&mut self.book, &found)?
-                    }
-                }
-                parse::single(&mut self.org, &original.org)?;
-                parse::single(&mut self.book, &original.book)?;
+                read_identity(&original, s, &mut self.org, &mut self.book, &mut org_code)?;
                 ensure!(
                     matches!(card.kind.as_str(), "B" | "H" | "A" | "J")
                         && card.header > 0

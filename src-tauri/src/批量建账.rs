@@ -6,8 +6,177 @@ pub(super) struct Generation {
     source: PathBuf,
     parent: PathBuf,
     output: PathBuf,
-    units: Vec<PathBuf>,
+    units: Vec<Unit>,
     done: BTreeSet<usize>,
+}
+
+#[derive(Default)]
+struct Unit {
+    name: String,
+    files: Vec<PathBuf>,
+    result: Option<Value>,
+    id: Identity,
+}
+#[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Identity {
+    org: String,
+    book: String,
+    code: String,
+}
+impl Identity {
+    fn matches(&self, other: &Self) -> bool {
+        let same = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+        !self.org.is_empty()
+            && self.org == other.org
+            && same(&self.book, &other.book)
+            && same(&self.code, &other.code)
+    }
+    fn title(&self) -> String {
+        let mut n = self.org.clone();
+        if !self.code.is_empty() {
+            n = format!("{}_{}", self.code, n);
+        }
+        if !self.book.is_empty() && !n.ends_with(&self.book) {
+            n.push('-');
+            n.push_str(&self.book);
+        }
+        n.replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "_")
+            .trim_end_matches([' ', '.'])
+            .to_string()
+    }
+}
+fn identity(c: &Connection, files: &[PathBuf]) -> Result<Option<Identity>> {
+    let mut id = Identity::default();
+    let mut found = false;
+    for p in files {
+        for mut s in read::read_book(p, true)? {
+            if s.rows.is_empty() || s.optional {
+                continue;
+            }
+            // 扫描只用表内身份。正式导入另读原文件，仍保留文件名和来源。
+            s.file.clear();
+            let original = importer::mapping::identify(c, &s, 0, 0, true)?;
+            if original.kind.is_empty() {
+                continue;
+            }
+            found = true;
+            importer::read_identity(&original, &s, &mut id.org, &mut id.book, &mut id.code)?;
+        }
+    }
+    Ok(found.then_some(id))
+}
+fn scan(source: &Path) -> Result<Vec<Unit>> {
+    let mut units = vec![];
+    let mut loose = vec![];
+    for p in entries(source)? {
+        if p.is_file() {
+            if supported(&p) {
+                loose.push(p)
+            }
+            continue;
+        }
+        let mut unit = Unit {
+            name: name(&p)?.to_owned(),
+            ..Default::default()
+        };
+        match entries(&p) {
+            Ok(paths) => {
+                unit.files = paths
+                    .into_iter()
+                    .filter(|f| f.is_file() && supported(f))
+                    .collect();
+                if unit.files.is_empty() {
+                    continue;
+                }
+            }
+            Err(e) => unit.result = Some(json!({"error":e.to_string()})),
+        }
+        units.push(unit);
+    }
+    if loose.is_empty() {
+        return Ok(units);
+    }
+    // 一次只读取一个文件来辨认归属，不在内存中积压整批账表。
+    let c = db::temporary_book()?;
+    let mut groups = std::collections::BTreeMap::<Identity, Vec<PathBuf>>::new();
+    let mut other = vec![];
+    for file in loose {
+        let result = match identity(&c, std::slice::from_ref(&file)) {
+            Ok(Some(id)) if !id.org.is_empty() => {
+                groups.entry(id).or_default().push(file);
+                continue;
+            }
+            Ok(None) => json!({"skipped":true,"note":"没有业务账表"}),
+            Ok(Some(_)) => {
+                json!({"unassigned":true,"note":"未找到明确的公司信息，请放入对应主体文件夹"})
+            }
+            Err(e) => json!({"unassigned":true,"note":format!("请检查文件及所属主体：{e:#}")}),
+        };
+        other.push(Unit {
+            name: name(&file)?.to_owned(),
+            result: Some(result),
+            ..Default::default()
+        });
+    }
+    if !groups.is_empty() {
+        for unit in &mut units {
+            if let Ok(Some(mut id)) = identity(&c, &unit.files) {
+                if id.org.is_empty() {
+                    id.org = unit.name.clone()
+                }
+                unit.id = id;
+            }
+        }
+    }
+    // 先看全批的明确身份。缺少账簿的记录不能在同名多账簿之间任选其一。
+    let keys: Vec<_> = groups
+        .keys()
+        .chain(units.iter().map(|u| &u.id))
+        .cloned()
+        .collect();
+    let mut used: BTreeSet<_> = units.iter().map(|u| u.name.to_lowercase()).collect();
+    for (id, files) in groups {
+        let candidates: Vec<_> = units.iter_mut().filter(|u| id.matches(&u.id)).collect();
+        let ambiguous = |key: &Identity| {
+            let mut books = BTreeSet::new();
+            let mut codes = BTreeSet::new();
+            for k in keys.iter().filter(|k| key.matches(k)) {
+                if !k.book.is_empty() {
+                    books.insert(&k.book);
+                }
+                if !k.code.is_empty() {
+                    codes.insert(&k.code);
+                }
+            }
+            books.len() > 1 || codes.len() > 1
+        };
+        if candidates.len() > 1
+            || ambiguous(&id)
+            || candidates.first().is_some_and(|u| ambiguous(&u.id))
+        {
+            for file in files {
+                other.push(Unit{name:name(&file)?.to_owned(),result:Some(json!({"unassigned":true,"note":"存在多个可能的主体或账簿，请放入对应主体文件夹"})),..Default::default()});
+            }
+        } else if let Some(u) = candidates.into_iter().next() {
+            u.files.extend(files);
+        } else {
+            let base = id.title();
+            let mut title = base.clone();
+            let mut i = 2;
+            while !used.insert(title.to_lowercase()) {
+                title = format!("{base}_{i}");
+                i += 1;
+            }
+            units.push(Unit {
+                name: title,
+                files,
+                id,
+                result: None,
+            });
+        }
+    }
+    units.extend(other);
+    Ok(units)
 }
 
 fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -49,7 +218,7 @@ impl Generation {
         match op {
             "bulkSource" => {
                 let Some(source) = rfd::FileDialog::new()
-                    .set_title("选择按主体分文件夹的账表总目录")
+                    .set_title("选择账表总目录（可按主体分文件夹，也可平铺或混放）")
                     .pick_folder()
                 else {
                     return Ok(Value::Null);
@@ -92,22 +261,11 @@ impl Generation {
             self.source.is_dir() && self.parent.is_dir(),
             "请选择账表总目录和保存位置"
         );
-        let mut units = Vec::new();
-        let mut names = Vec::new();
-        for p in entries(&self.source)? {
-            if !p.is_dir() {
-                continue;
-            }
-            let n = name(&p)?;
-            if entries(&p).is_ok_and(|paths| !paths.iter().any(|f| f.is_file() && supported(f))) {
-                continue;
-            }
-            names.push(n.to_owned());
-            units.push(p);
-        }
+        let units = scan(&self.source)?;
+        let names = units.iter().map(|u| u.name.clone()).collect();
         ensure!(
             !units.is_empty(),
-            "没有找到含账表文件的主体子目录，请选择上一级总目录"
+            "总目录和下一级文件夹中没有找到支持的账表文件"
         );
         let stamp: String = Connection::open_in_memory()?.query_row(
             "SELECT strftime('%Y%m%d_%H%M%S','now','localtime')",
@@ -137,7 +295,7 @@ impl Generation {
     fn target(&self, i: usize) -> Result<PathBuf> {
         new_book_path(
             self.output.to_str().context("输出目录无效")?,
-            name(self.units.get(i).context("找不到主体目录")?)?,
+            &self.units.get(i).context("找不到主体目录")?.name,
         )
     }
     pub(super) fn completed(&self, i: usize) -> Result<PathBuf> {
@@ -146,9 +304,13 @@ impl Generation {
     }
     fn generate(&mut self, i: usize) -> Value {
         let mut run = || -> Result<Value> {
+            let unit = self.units.get(i).context("找不到主体目录")?;
+            if let Some(result) = &unit.result {
+                return Ok(result.clone());
+            }
             let target = self.target(i)?;
             ensure!(!target.try_exists()?, "目标文件已存在，未覆盖");
-            let result = generate(&self.units[i], &target)?;
+            let result = generate(&unit.files, &target)?;
             if result["ok"] == true {
                 self.done.insert(i);
             }
@@ -158,16 +320,16 @@ impl Generation {
     }
 }
 
-fn generate(unit: &Path, target: &Path) -> Result<Value> {
+fn generate(files: &[PathBuf], target: &Path) -> Result<Value> {
     let mut sheets = vec![];
     let mut notes = vec![];
-    for file in entries(unit)? {
-        if !file.is_file() || !supported(&file) {
-            continue;
-        }
+    let mut ranges = vec![];
+    for file in files {
+        let start = sheets.len();
         sheets.extend(
-            read::read_book(&file, true).with_context(|| format!("无法读取 {}", file.display()))?,
+            read::read_book(file, true).with_context(|| format!("无法读取 {}", file.display()))?,
         );
+        ranges.push(start..sheets.len());
     }
     if sheets.is_empty() {
         return Ok(json!({"skipped":true,"note":"没有业务账表"}));
@@ -210,13 +372,15 @@ fn generate(unit: &Path, target: &Path) -> Result<Value> {
             ));
         }
     }
-    let files = batch
-        .cards
-        .iter()
-        .filter(|c| !c.kind.is_empty() && c.error.is_empty())
-        .map(|c| &c.file)
-        .collect::<BTreeSet<_>>()
-        .len();
+    // 不同目录可有同名文件，按实际文件统计，分录防重仍由试算负责。
+    let files = ranges
+        .into_iter()
+        .filter(|range| {
+            batch.cards[range.clone()]
+                .iter()
+                .any(|card| !card.kind.is_empty() && card.error.is_empty())
+        })
+        .count();
     batch.commit_with_rules(&mut c, "更新", &Default::default(), &[], false)?;
     let years = c
         .prepare("SELECT DISTINCT p/100 FROM entries WHERE p>0 ORDER BY 1")?
@@ -235,6 +399,113 @@ fn generate(unit: &Path, target: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn 批量建账_散表按单位账簿分组且不猜测() -> Result<()> {
+        let root = sample();
+        let unit = root.join("甲目录");
+        fs::create_dir(&unit)?;
+        let table = |org: &str, book: &str, year: u32| {
+            format!(
+                "公司名称,账簿名称,期间,科目编码,期初余额,期末余额\n{org},{book},{year}01,1002,5,5"
+            )
+        };
+        fs::write(unit.join("原表.csv"), table("甲", "一", 2024))?;
+        fs::write(root.join("续.csv"), table("甲", "一", 2025))?;
+        fs::write(root.join("其他.csv"), table("甲", "二", 2026))?;
+        fs::write(root.join("散表.csv"), table("乙", "", 2026))?;
+        fs::write(root.join("不明确.csv"), table("甲", "", 2026))?;
+        fs::write(
+            root.join("无单位.csv"),
+            "期间,科目编码,期初余额,期末余额\n202601,1002,1,1",
+        )?;
+        let mut g = Generation {
+            source: root.clone(),
+            parent: root.clone(),
+            ..Default::default()
+        };
+        let names = g.begin()?;
+        assert_eq!(names.len(), 5, "{names:?}");
+        let mut good = 0;
+        for (i, name) in names.iter().enumerate() {
+            let row = g.generate(i);
+            if name == "甲目录" {
+                assert_eq!(row["years"], json!([2024, 2025]), "{row}");
+            }
+            if row["ok"] == true {
+                good += 1
+            } else {
+                assert!(row["unassigned"] == true, "{row}");
+            }
+        }
+        assert_eq!(good, 3);
+        Ok(())
+    }
+    #[test]
+    fn 批量建账_缺账簿须同时看目录和散表() -> Result<()> {
+        let root = sample();
+        let unit = root.join("甲目录");
+        fs::create_dir(&unit)?;
+        let write = |p, book: &str, year| {
+            fs::write(
+                p,
+                format!(
+                    "公司名称,账簿名称,期间,科目编码,期初余额,期末余额\n甲,{book},{year}01,1002,5,5"
+                ),
+            )
+        };
+        write(unit.join("原表.csv"), "一", 2024)?;
+        write(root.join("不明确.csv"), "", 2025)?;
+        write(root.join("另一本.csv"), "二", 2026)?;
+        let units = scan(&root)?;
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].files.len(), 1);
+        assert!(units.iter().any(|u| u.name == "不明确.csv"
+            && u.result.as_ref().is_some_and(|r| r["unassigned"] == true)));
+        Ok(())
+    }
+    #[test]
+    fn 批量建账_说明页不参与归户且不凭文件名定公司() -> Result<()> {
+        let root = sample();
+        let cover = root.join("封面.csv");
+        let business = root.join("表.csv");
+        fs::write(&cover, "公司名称,备注\n乙,封面")?;
+        fs::write(
+            &business,
+            "公司名称,期间,科目编码,期末余额\n甲,202601,1002,5",
+        )?;
+        let c = db::temporary_book()?;
+        assert_eq!(identity(&c, &[business, cover])?.unwrap().org, "甲");
+        let p = root.join("2025年_仅文件名_科目余额表.xlsx");
+        let mut w = rust_xlsxwriter::Workbook::new();
+        let s = w.add_worksheet();
+        s.write_row(0, 0, ["期间", "科目编码", "期末余额"])?;
+        s.write_row(1, 0, ["202501", "1002", "5"])?;
+        w.save(&p)?;
+        assert_eq!(identity(&c, &[p])?.unwrap().org, "");
+        Ok(())
+    }
+    #[test]
+    fn 批量建账_跨目录同名表按内容防重() -> Result<()> {
+        let root = sample();
+        let dir = root.join("甲一");
+        fs::create_dir(&dir)?;
+        let data = "公司名称,账簿名称,期间,科目编码,借方发生额,期末余额\n甲,一,202501,1002,5,5";
+        fs::write(dir.join("同名.csv"), data)?;
+        fs::write(root.join("同名.csv"), data)?;
+        let units = scan(&root)?;
+        assert_eq!(units.len(), 1);
+        let target = root.join("甲一.auditbook");
+        let result = generate(&units[0].files, &target)?;
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["files"], 2);
+        let db = db::open(&target).map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            db.query_row("SELECT sum(dr) FROM entries WHERE k='B'", [], |r| r
+                .get::<_, i64>(0))?,
+            50000
+        );
+        Ok(())
+    }
     #[test]
     fn 批量建账_冲突不掩盖也不覆盖外部文件() -> Result<()> {
         let root = sample();

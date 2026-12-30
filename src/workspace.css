@@ -750,6 +750,106 @@ summary {
   overflow-wrap: anywhere;
   padding: 8px;
 }
+.home-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(140px, 190px));
+  gap: 12px;
+}
+.home-actions button {
+  margin: 0;
+}
+.welcome .last-folder {
+  display: block;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: none;
+  color: var(--accent);
+  padding: 0;
+  margin-top: 12px;
+  background: transparent;
+}
+.popup.book-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 26em;
+  max-width: 90vw;
+  gap: 3px;
+  padding: 10px;
+}
+.book-actions strong {
+  grid-column: 1/-1;
+  color: var(--muted);
+  font-size: 0.95em;
+}
+.book-actions button,
+.book-list button {
+  padding: 8px 10px;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.popup.folder-popup {
+  left: 5px;
+  top: 36px;
+  width: 470px;
+  max-width: 95vw;
+  gap: 8px;
+  padding: 12px;
+  overflow: hidden;
+}
+.folder-popup input,
+.stage .folder-popup input[type],
+.stage .subject-picker input:not([type='checkbox'], [type='radio']) {
+  width: 100%;
+  flex: none;
+}
+.book-list {
+  overflow: auto;
+  min-height: 0;
+  max-height: min(53vh, 430px);
+}
+.book-list p {
+  color: var(--muted);
+  padding: 10px;
+}
+.book-list button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+  width: 100%;
+  text-align: left;
+}
+.book-list button span {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.book-list small {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.book-list button:disabled {
+  color: var(--muted);
+  opacity: 0.85;
+  cursor: default;
+}
+.book-list .current-book {
+  background: var(--hover);
+  color: var(--accent);
+  font-weight: 600;
+}
+.stage .account-picker {
+  max-width: min(29vw, 350px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.popup.subject-picker {
+  width: 420px;
+}
 .year-buttons {
   display: inline-flex;
   gap: 2px;

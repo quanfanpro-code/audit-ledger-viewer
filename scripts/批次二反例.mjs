@@ -385,7 +385,10 @@ export async function verify({
     )
     db.close()
     await nav('对方科目分析')
-    await label('本方科目').selectOption('1002')
+    await btn('本方科目').click()
+    const account = page.getByPlaceholder('搜索科目编码或名称')
+    await account.fill('1002')
+    await account.press('Enter')
     await btn('开始全量拆分').click()
     await page
       .getByText(/已完成/)

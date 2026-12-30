@@ -139,11 +139,11 @@ try {
   if (mode === '实账')
     await p.locator('nav').getByRole('button', { name: '序时账' }).click()
   if (mode !== '实账') {
-    await p.getByRole('button', { name: '账套菜单' }).click()
+    await p.getByRole('button', { name: '账套操作' }).click()
     await p.getByText('性能演示', { exact: true }).click()
     await checkBrand()
     await p.locator('.exit-demo').click()
-    await p.getByRole('button', { name: '账套菜单' }).click()
+    await p.getByRole('button', { name: '账套操作' }).click()
     await p.getByText('性能演示', { exact: true }).click()
     await checkBrand()
   }
@@ -169,7 +169,7 @@ try {
     await ctx.setOffline(true)
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true })
     await p.reload()
-    await p.getByRole('button', { name: '账套菜单' }).click()
+    await p.getByRole('button', { name: '账套操作' }).click()
     await p.getByText('性能演示', { exact: true }).click()
     await ready(50000)
     assert.equal(await p.evaluate(() => navigator.onLine), false)

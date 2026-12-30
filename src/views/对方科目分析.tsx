@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { call } from '../Import'
 import type { Props } from '../Stage'
 import { Money, exportSheet } from '../components/报表归属'
@@ -64,6 +64,127 @@ function ordered(groups: Group[]) {
   }
   visit()
   return result
+}
+
+function AccountPicker({
+  items,
+  directory,
+  value,
+  onChange,
+}: {
+  items: string[][]
+  directory: ReturnType<typeof accountDisplay>
+  value: string
+  onChange: (code: string) => void
+}) {
+  const [opened, show] = useState(false),
+    [query, search] = useState(''),
+    [index, point] = useState(0)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const options = useRef<HTMLDivElement>(null)
+  const label = ([code, name]: string[]) => directory.label(code, name)
+  const selected = items.find((r) => r[0] === value)
+  const matches = useMemo(
+    () =>
+      items.filter((r) =>
+        [r[0], r[1], directory.raw(r[0]), label(r)]
+          .join(' ')
+          .toLowerCase()
+          .includes(query.trim().toLowerCase()),
+      ),
+    [items, query, directory],
+  )
+  useEffect(() => {
+    options.current?.children[index]?.scrollIntoView({ block: 'nearest' })
+  }, [index, opened, query])
+  function finish(row?: string[]) {
+    if (row) onChange(row[0])
+    show(false)
+    trigger.current?.focus()
+  }
+  const box = trigger.current?.getBoundingClientRect()
+  return (
+    <>
+      <button
+        ref={trigger}
+        aria-label="本方科目"
+        aria-expanded={opened}
+        className="account-picker"
+        title={selected ? label(selected) : ''}
+        onClick={() => {
+          search('')
+          point(0)
+          show(true)
+        }}
+      >
+        {selected ? label(selected) : '选择本方科目'} ▾
+      </button>
+      {opened && box && (
+        <div className="dismiss" onClick={() => finish()}>
+          <div
+            className="popup folder-popup subject-picker"
+            style={{
+              left: Math.max(5, Math.min(innerWidth - 430, box.left)),
+              top: box.bottom + 2,
+              maxHeight: innerHeight - box.bottom - 12,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              autoFocus
+              placeholder="搜索科目编码或名称"
+              aria-label="搜索科目编码或名称"
+              value={query}
+              onChange={(e) => {
+                search(e.target.value)
+                point(0)
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return
+                if (e.key === 'Tab') {
+                  finish()
+                  return
+                }
+                if (
+                  !['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(e.key)
+                )
+                  return
+                e.preventDefault()
+                e.stopPropagation()
+                if (e.key === 'Escape') finish()
+                else if (e.key === 'Enter') {
+                  if (matches[index]) finish(matches[index])
+                } else
+                  point(
+                    Math.max(
+                      0,
+                      Math.min(
+                        matches.length - 1,
+                        index + (e.key === 'ArrowUp' ? -1 : 1),
+                      ),
+                    ),
+                  )
+              }}
+            />
+            <div ref={options} className="book-list" role="listbox">
+              {matches.map((r, i) => (
+                <button
+                  role="option"
+                  aria-selected={r[0] === value}
+                  className={index === i ? 'current-book' : ''}
+                  key={r[0]}
+                  onClick={() => finish(r)}
+                >
+                  {label(r)}
+                </button>
+              ))}
+              {!matches.length && <p>没有匹配的科目</p>}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
 }
 
 export function Opponent(p: Props) {
@@ -315,17 +436,12 @@ export function Opponent(p: Props) {
   return (
     <section className="stage">
       <div className="bar">
-        <select
-          aria-label="本方科目"
+        <AccountPicker
+          items={accounts}
+          directory={account}
           value={code}
-          onChange={(e) => choose(e.target.value)}
-        >
-          {accounts.map((r) => (
-            <option key={r[0]} value={r[0]}>
-              {account.label(r[0], r[1])}
-            </option>
-          ))}
-        </select>
+          onChange={choose}
+        />
         {!focus && (
           <select
             aria-label="对方科目级次"

@@ -503,7 +503,7 @@ try {
             return window.ledgerInvoke(cmd, args)
           }
         }, cards)
-        await btn('账套菜单').click()
+        await btn('账套操作').click()
         await btn('导入前强制预览').click()
         const dialog = p.getByRole('dialog', { name: '识别确认卡' })
         await dialog.getByText(/更新试算.*拟写入 2 行/).waitFor()

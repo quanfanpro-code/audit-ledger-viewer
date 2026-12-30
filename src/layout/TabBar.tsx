@@ -6,7 +6,7 @@ export function TabBar({
   items,
   active,
   act,
-  children,
+  selectBook,
   compare,
   focus,
   split,
@@ -18,7 +18,7 @@ export function TabBar({
   items: Tab[]
   active: string
   act: (id: string, action: Action) => void
-  children: ReactNode
+  selectBook: () => void
   compare: boolean
   focus: boolean
   split: () => void
@@ -26,7 +26,7 @@ export function TabBar({
   theme: ReactNode
   restore: boolean
 }) {
-  const [menu, show] = useState<{ tab?: Tab; x: number }>()
+  const [menu, show] = useState<{ tab: Tab; x: number }>()
   useEffect(() => {
     document
       .querySelector('.book-tabs .chosen')
@@ -47,7 +47,7 @@ export function TabBar({
         className="book"
         aria-label="账套菜单"
         title={name}
-        onClick={() => show({ x: 4 })}
+        onClick={selectBook}
       >
         <span>{name}</span> ▾
       </button>
@@ -102,7 +102,7 @@ export function TabBar({
       {menu && (
         <div className="dismiss" onClick={() => show(undefined)}>
           <div className="popup" role="menu" style={{ left: menu.x, top: 34 }}>
-            {tab ? (
+            {tab && (
               <>
                 <button onClick={() => act(tab.id, '固定')}>
                   {tab.pinned ? '取消固定' : '固定页签'}
@@ -112,8 +112,6 @@ export function TabBar({
                   关闭其他
                 </button>
               </>
-            ) : (
-              children
             )}
             <button disabled={!restore} onClick={() => act(active, '恢复')}>
               恢复刚关闭页签

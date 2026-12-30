@@ -19,7 +19,7 @@ export function Sidebar({
   current,
   open,
   ready,
-  importBook,
+  operations,
   settings,
   profit,
 }: {
@@ -28,7 +28,7 @@ export function Sidebar({
   current: string
   open: (name: string, newTab?: boolean) => void
   ready: boolean
-  importBook?: () => void
+  operations: (left: number) => void
   settings: () => void
   profit: string
 }) {
@@ -87,11 +87,18 @@ export function Sidebar({
   return (
     <aside className={small ? 'small' : ''}>
       <nav>
-        {importBook && (
-          <button className="import" onClick={importBook}>
-            导入账簿
-          </button>
-        )}
+        <button
+          className="import"
+          aria-label="账套操作"
+          title="账套操作"
+          onClick={(e) =>
+            operations(
+              e.currentTarget.closest('aside')!.getBoundingClientRect().right,
+            )
+          }
+        >
+          {small ? '操作' : '账套操作'}
+        </button>
         <div className="group">账簿与凭证</div>
         {entry('余额', 'M2 3H18V17H2Z M2 8H18M8 8V17')}
         {entry('序时账', 'M3 3H17V17H3Z M6 7H14M6 10H14M6 13H14')}

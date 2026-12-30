@@ -3,6 +3,7 @@ import { call } from './Import'
 type Result = {
   ok?: boolean
   skipped?: boolean
+  unassigned?: boolean
   error?: string
   note?: string
   files?: number
@@ -34,6 +35,7 @@ export function BatchBooks({
   const count = rows.filter((r) => r.ok && !r.note).length
   const failed = rows.filter((r) => r.error).length
   const skipped = rows.filter((r) => r.skipped).length
+  const unassigned = rows.filter((r) => r.unassigned).length
   const partial = rows.filter((r) => r.ok && r.note).length
   async function run(task: () => Promise<void>) {
     if (busy) return
@@ -98,7 +100,7 @@ export function BatchBooks({
           }}
         >
           <p>
-            每个主体子目录生成一套账，合并该主体的所有年度。每次另建新目录，旧账套和原表保持不变。
+            可按主体分文件夹，也可将账表平铺在总目录或混放。只读取总目录和下一级文件夹。无法归户的散表单独列出。每次生成新目录，保留原表与旧账。
           </p>
           <label htmlFor="bulk-source">账表总目录</label>
           <input id="bulk-source" readOnly value={source} title={source} />
@@ -141,6 +143,7 @@ export function BatchBooks({
             </b>
             <span>
               已生成 {count}　未生成 {failed}　跳过 {skipped}
+              {unassigned ? '　未归户 ' + unassigned : ''}
               {partial ? '　部分导入 ' + partial : ''}
               {!running ? '　用时 ' + elapsed + ' 秒' : ''}
             </span>
@@ -180,7 +183,13 @@ export function BatchBooks({
                     打开账套
                   </button>
                 ) : (
-                  <span>{row.skipped ? '跳过' : '未生成'}</span>
+                  <span>
+                    {row.skipped
+                      ? '跳过'
+                      : row.unassigned
+                        ? '未归户'
+                        : '未生成'}
+                  </span>
                 )}
               </div>
             ))}

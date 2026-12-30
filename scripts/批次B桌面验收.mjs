@@ -285,7 +285,7 @@ try {
     writeFileSync(path, '\ufeff' + lines.join('\n'))
     return { file, path }
   })
-  await btn('账套菜单').click()
+  await btn('账套操作').click()
   const card = p.getByRole('dialog', { name: '识别确认卡' })
   await pickFiles(
     async () => {

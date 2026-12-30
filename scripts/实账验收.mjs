@@ -137,7 +137,7 @@ export async function run({ p, ready, grid, cell, cdp, frames, n, app }) {
   await ready(n)
   console.log('末行、复制、勾选清单、输入法和凭证返回通过')
   if (n === 50000) {
-    await button('账套菜单').click()
+    await button('账套操作').click()
     await button('导入结构映射').click()
     await p.getByText('模板 1', { exact: false }).first().click()
     await p.getByText(/重导所选 1/).click()
@@ -163,7 +163,7 @@ export async function run({ p, ready, grid, cell, cdp, frames, n, app }) {
     )
   }
   console.log('窗口重载毫秒', JSON.stringify(reload))
-  await button('账套菜单').click()
+  await button('账套操作').click()
   await button('关闭账套').click()
   await p.getByText('打开账套，开始查账').waitFor()
 }

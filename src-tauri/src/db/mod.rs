@@ -64,13 +64,15 @@ pub(crate) fn write_copy(c: &Connection, path: &Path) -> Checked<()> {
 
 /// 一个文件对应一个单体账套。版本记录和建表在同一事务提交。
 pub fn open(path: &Path) -> Result<Connection, String> {
+    open_checked(path, path.exists())
+}
+pub(crate) fn open_checked(path: &Path, existing: bool) -> Result<Connection, String> {
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("auditbook"))
     {
         return Err("请选择 .auditbook 账套文件".into());
     }
-    let existing = path.exists();
     let mut upgrade = false;
     if existing {
         let check = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

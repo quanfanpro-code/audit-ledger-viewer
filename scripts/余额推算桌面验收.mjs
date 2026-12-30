@@ -52,7 +52,7 @@ for (const restart of [false, true]) {
         .first()
         .click()
     const settings = async () => {
-      await btn('账套菜单').click()
+      await btn('账套操作').click()
       await btn('单位与辅助维度').click()
     }
     const notice = p.locator('.estimate-notice:visible').first()

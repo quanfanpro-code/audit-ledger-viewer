@@ -76,6 +76,11 @@ before(async () => {
         return new Promise(ready=>root.render(<Pane key={Math.random()} visible active tab={tab} book={{org:'示例单位',start:202501,end:202601,periods:['202501','202601'],years,revision:1}} updateTab={x=>{window.tabTitle=x.title;window.view=x.view;ready()}}/>))
       }
       import { ImportPanel, Templates } from './src/Import'
+      import { Workspace } from './src/Workspace'
+      import { useSettings } from './src/偏好'
+      function TestHome(){return <Workspace demo={()=>{}} display={useSettings()}/>}
+      window.home = () => root.render(<TestHome/>)
+      window.endHome = () => root.render(null)
       import { BatchBooks } from './src/批量建账'
       window.showBatch = () => root.render(<BatchBooks key={Math.random()} source="资料" parent="保存位置" close={()=>{}} open={async i=>{window.openedIndex=i}}/>)
       window.showImport = (card) => root.render(<ImportPanel key={card.file} initial={[card]} run={fn=>fn()} finish={async (...args)=>{window.imported=args}} close={()=>{}}/>)
@@ -369,6 +374,43 @@ before(async () => {
 })
 after(async () => browser?.close())
 
+test('文件夹选账与操作分离，已打开不可重复，右键不切换', async () => {
+  await page.evaluate(() => {
+    const api=window.__TAURI_INTERNALS__,old=api.invoke
+    window.endFolder=()=>{endHome();api.invoke=old}
+    window.folderOps=[]
+    api.invoke=async (_, {op,a})=>{
+      folderOps.push([op,a.file])
+      if(op==='chooseFolder')return '账套目录'
+      if(op==='folderList')return ['当前窗口','其他窗口已打开',''].map((status,i)=>({file:'100'+i+'公司.auditbook',status}))
+      return null
+    }
+    home()
+  })
+  try {
+    const btn=name=>page.getByRole('button',{name,exact:true})
+    await btn('打开文件夹').click()
+    const search=page.getByPlaceholder('搜索公司编码或名称')
+    await search.fill('1001')
+    const busy=page.locator('.book-list button').first()
+    assert.match(await busy.innerText(),/其他窗口已打开/)
+    assert.ok(await busy.isDisabled())
+    await search.fill('')
+    assert.equal(await page.locator('.book-list button').count(), 3)
+    await search.fill('1002')
+    await page.locator('.book-list button').first().click({button:'right'})
+    await btn('在新窗口打开').click()
+    await page.waitForFunction(()=>folderOps.some(([op])=>op==='newWindow'))
+    assert.equal(await page.evaluate(()=>folderOps.some(([op])=>op==='folderOpen')),false)
+    await btn('账套操作').click()
+    await btn('更换文件夹').waitFor()
+    await page.keyboard.press('Escape')
+    await btn('账套菜单').click()
+    await search.fill('1002')
+    await page.locator('.book-list button').click()
+    await page.waitForFunction(()=>folderOps.some(([op,f])=>op==='folderOpen'&&f==='1002公司.auditbook'))
+  }finally{await page.evaluate(()=>endFolder())}
+})
 test('批量建账停止时完成当前主体，部分导入单列且可打开', async () => {
   await page.evaluate(() => {
     window.oldInvoke = window.__TAURI_INTERNALS__.invoke
@@ -1878,7 +1920,25 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     return rows
   }
   try {
-    await page.getByLabel('本方科目').locator('option').first().waitFor({ state: 'attached' })
+    const selectAccount=async code=>{
+      await button('本方科目').click()
+      const search=page.getByPlaceholder('搜索科目编码或名称')
+      await search.fill(code)
+      await search.press('Enter')
+    }
+    await button('本方科目').click()
+    const search=page.getByPlaceholder('搜索科目编码或名称')
+    const candidates = page.locator('.subject-picker [role=option]')
+    const allOptions = await candidates.allTextContents()
+    assert.ok(allOptions.length > 1)
+    await search.fill('甲户')
+    assert.match(await page.getByRole('option',{name:/甲户/}).first().innerText(),/1002.01/)
+    await search.fill('找不到的科目')
+    assert.equal(await candidates.count(), 0)
+    await search.fill('')
+    assert.deepEqual(await candidates.allTextContents(), allOptions)
+    await search.press('Escape')
+    assert.match(await button('本方科目').innerText(),/银行存款/)
     assert.equal(await levels.inputValue(), '1')
     await button('展开 1122').waitFor()
     assert.equal(await rows.count(), 3)
@@ -1940,7 +2000,7 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     assert.equal((await output())[0][4], '尚未确定')
     await button('返回去向汇总').click()
     await levels.selectOption('exact3')
-    await page.getByLabel('本方科目').selectOption('1002.01')
+    await selectAccount('1002.01')
     await button('下一页').click()
     assert.equal(await levels.inputValue(), '1')
     assert.equal(await rows.count(), 1)
@@ -1948,12 +2008,12 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     assert.equal(across.length, 201)
     assert.equal(across[200][0], '1002.01 银行存款 / 甲户')
     assert.equal(across[200][5], '无法计算')
-    await page.getByLabel('本方科目').selectOption('1002.02')
+    await selectAccount('1002.02')
     await row('4000').waitFor()
     assert.equal(await row('4000').locator('td').nth(3).innerText(), '50.00%')
     assert.equal(await page.locator('th').nth(2).innerText(), '借方流入')
     assert.equal(await page.locator('th').nth(4).innerText(), '贷方流出')
-    await page.getByLabel('本方科目').selectOption('2221')
+    await selectAccount('2221')
     await row('1002').waitFor()
     assert.equal(await page.locator('th').nth(2).innerText(), '借方流出')
     assert.equal(await page.locator('th').nth(4).innerText(), '贷方流入')
@@ -1962,7 +2022,7 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
       await page.evaluate(() => [saved.snapshot.headers[2], saved.snapshot.headers[4]]),
       ['借方流出', '贷方流入'],
     )
-    await page.getByLabel('本方科目').selectOption('4103')
+    await selectAccount('4103')
     await row('6001').waitFor()
     assert.equal(await page.locator('th').nth(2).innerText(), '借方发生')
     assert.equal(await page.locator('th').nth(4).innerText(), '贷方发生')

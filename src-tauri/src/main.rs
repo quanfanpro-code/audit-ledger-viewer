@@ -34,7 +34,12 @@ fn main() {
             Ok(())
         })
         .manage(commands::Session::default())
-        .manage(workspace::Desk::default())
+        .manage(workspace::Desk::desktop().unwrap_or_default())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == "main" {
+                window.state::<workspace::Desk>().finish();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             workspace::ledger,
             workspace::save_table,

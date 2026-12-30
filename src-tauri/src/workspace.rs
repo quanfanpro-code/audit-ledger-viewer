@@ -20,6 +20,31 @@ use std::{
 use tauri::State;
 #[path = "批量建账.rs"]
 mod batch;
+#[path = "账套窗口.rs"]
+mod windows;
+#[test]
+fn 账套窗口_占用保护与失败保留原账() -> Result<()> {
+    let dir = std::env::current_dir()?.join(format!(
+        "target/窗口-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let desk = Desk::default();
+    let mut first = Session::default();
+    let mut second = Session::default();
+    let a = first.act("new", json!({"dir":dir,"name":"甲"}), &desk)?;
+    let b = second.act("new", json!({"dir":dir,"name":"乙"}), &desk)?;
+    second.window.folder = dir.clone();
+    let request = json!({"file":"甲.auditbook"});
+    assert!(format!("{:?}", second.act("folderOpen", request.clone(), &desk)).contains("其他窗口"));
+    assert_eq!(second.summary()?["path"], b["path"]);
+    first.act("close", json!({}), &desk)?;
+    assert_eq!(second.act("folderOpen", request, &desk)?["path"], a["path"]);
+    Ok(())
+}
 #[derive(Default, Clone)]
 pub struct Desk {
     inner: Arc<Mutex<Session>>,
@@ -59,6 +84,8 @@ pub(crate) struct Session {
     path: PathBuf,
     batch: Batch,
     generation: batch::Generation,
+    window: windows::Window,
+    lease: Option<windows::Lease>,
 }
 fn dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("超级小账套文件", &["auditbook"])
@@ -306,7 +333,17 @@ impl Session {
                 .set_title("请选择新账套的存储目录")
                 .pick_folder()));
         }
-        if matches!(op, "open" | "new" | "close" | "startup" | "bulkOpen") {
+        match op {
+            "bookFolder" => return Ok(json!(self.window.folder)),
+            "chooseFolder" => return self.window.choose(),
+            "folderList" => return self.window.list(self.lease.as_ref()),
+            "newWindow" => return self.window.launch(a["file"].as_str().unwrap_or_default()),
+            _ => (),
+        }
+        if matches!(
+            op,
+            "open" | "new" | "close" | "startup" | "bulkOpen" | "folderOpen"
+        ) {
             let path = match op {
                 "bulkOpen" => Some(self.generation.completed(index)?),
                 "open" => dialog().set_title("打开已有账套（.auditbook）").pick_file(),
@@ -318,36 +355,50 @@ impl Session {
                     .set_title("新建账套：请选择账套存储目录并命名（非导入客户Excel）")
                     .set_file_name("新建账套.auditbook")
                     .save_file(),
-                "startup" => std::env::args_os().nth(1).map(PathBuf::from).filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("auditbook"))
-                }),
+                "startup" => self.window.startup()?,
+                "folderOpen" => Some(
+                    self.window
+                        .resolve(a["file"].as_str().unwrap_or_default())?,
+                ),
                 _ => None,
             };
             if path.is_none() && op != "close" {
                 return self.summary();
             }
-            let db = if let Some(p) = &path {
-                if op == "new" {
-                    ensure!(!p.try_exists()?, "该目录下已存在同名账套，请换一个账套名称");
-                } else {
-                    ensure!(p.is_file(), "账套文件不存在，请重新选择");
-                }
-                Some(db::open(p).map_err(anyhow::Error::msg)?)
-            } else {
-                None
-            };
-            job.cancel(None);
-            self.analysis.stop();
-            *self = Session {
-                db,
-                path: path.unwrap_or_default(),
+            let mut next = Session {
                 revision: self.revision + 1,
                 serial: self.serial,
                 ..Default::default()
             };
-            return self.summary();
+            if let Some(p) = path {
+                let new = op == "new";
+                if new {
+                    ensure!(!p.try_exists()?, "该目录下已存在同名账套，请换一个账套名称");
+                    ensure!(
+                        p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("auditbook")),
+                        "请选择 .auditbook 账套文件"
+                    );
+                } else {
+                    ensure!(p.is_file(), "账套文件不存在，请重新选择");
+                }
+                let key = windows::file_key(&p, new)?;
+                if self.lease.as_ref().is_some_and(|l| l.key == key) {
+                    return self.summary();
+                }
+                next.lease = Some(windows::Lease::acquire(key)?);
+                next.db = Some(db::open_checked(&p, !new).map_err(anyhow::Error::msg)?);
+                next.path = p;
+            }
+            let summary = next.summary()?;
+            job.cancel(None);
+            self.analysis.stop();
+            next.window = std::mem::take(&mut self.window);
+            if next.db.is_some() {
+                next.window.previous = next.path.clone()
+            }
+            *self = next;
+            return Ok(summary);
         }
         if op == "copyStart" {
             let sel = self.selection(&a)?;
@@ -948,9 +999,15 @@ fn audit_read(c: &Connection, op: &str, a: &Value, revision: u64) -> Result<Valu
 }
 
 #[tauri::command]
-pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Value, String> {
+pub async fn ledger(
+    app: tauri::AppHandle,
+    state: State<'_, Desk>,
+    op: String,
+    a: Value,
+) -> Result<Value, String> {
     let desk = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let child = op == "startup" && windows::spawned();
+    let response = tauri::async_runtime::spawn_blocking(move || {
         if matches!(
             op.as_str(),
             "auxDirectory" | "auditOverview" | "auditPage" | "auditMembers"
@@ -993,7 +1050,11 @@ pub async fn ledger(state: State<'_, Desk>, op: String, a: Value) -> Result<Valu
             })
     })
     .await
-    .map_err(|_| "操作未完成，请重试".to_string())?
+    .map_err(|_| "操作未完成，请重试".to_string())?;
+    if child && response.as_ref().is_err_and(|e| e.contains("其他窗口")) {
+        app.exit(0);
+    }
+    response
 }
 #[tauri::command]
 pub fn stop_job(state: State<'_, Desk>, job_id: Option<Value>) {
