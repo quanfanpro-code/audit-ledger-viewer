@@ -32,7 +32,7 @@ pub fn basis(c: &Connection, financial: bool, aux: bool) -> Result<String> {
         )?);
     }
     if financial {
-        fields.extend(sets(c,"SELECT key,value FROM config WHERE key LIKE '制度:%' OR key LIKE '表样:%' OR key LIKE '沿用:%' ORDER BY key")?);
+        fields.extend(sets(c,"SELECT key,value FROM config WHERE key='财务分析' OR key LIKE '制度:%' OR key LIKE '表样:%' OR key LIKE '沿用:%' ORDER BY key")?);
         fields.extend(sets(
             c,
             "SELECT yr,version,point,code,object,data FROM adjustments ORDER BY 1,2,3,4,5",
@@ -41,10 +41,32 @@ pub fn basis(c: &Connection, financial: bool, aux: bool) -> Result<String> {
     }
     Ok(format!("1:{}", digest(fields)))
 }
+
+pub fn finance_horizon(a: &Value) -> i64 {
+    let from = a["from"].as_i64().unwrap_or(0);
+    let to = a["to"].as_i64().unwrap_or(0);
+    if matches!(
+        a["mode"].as_str().unwrap_or(""),
+        "" | "多年度比较" | "同比分析" | "分月分季度"
+    ) || from / 100 != to / 100
+        || to == 0
+    {
+        return match a["last"].as_i64() {
+            Some(y @ 1..=9998) => y * 100 + 12,
+            _ => 999999,
+        };
+    }
+    0
+}
+
 // 只有往来集中度及含它的整套导出会从拆分结果取得客户归属。
 // 后台自动拆分可在另一个连接提交，内存和账套均按实际拆分内容区分。
 pub fn finance_basis(c: &Connection, a: &Value) -> Result<String> {
     let mut key = basis(c, true, true)?;
+    // 旧版动态结果只登记到当时最后一期，补导后可能仍被保留。
+    if finance_horizon(a) == 999999 {
+        key.push_str(":动态年度");
+    }
     if a["kind"] == 7 || a["batch"] == true {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let mut stmt = c.prepare(
@@ -160,7 +182,8 @@ pub fn benford(c: &Connection) -> Result<Value> {
     if tx.is_some_and(|t| t.commit().is_err()) {
         notice = NOTICE
     }
+    let (names, parents) = super::balance::journal_names(c)?;
     Ok(
-        json!({"counts":counts,"names":super::balance::journal_names(c)?,"built":built,"saveNotice":notice}),
+        json!({"counts":counts,"names":names,"parents":parents,"built":built,"saveNotice":notice}),
     )
 }

@@ -263,7 +263,10 @@ pub(crate) fn is_child_code(parent: &str, code: &str) -> bool {
         return false;
     };
     if code.contains(['.', '-']) {
-        suffix.starts_with(['.', '-']) && !code.split(['.', '-']).any(str::is_empty)
+        let mut parts = code.split(['.', '-']);
+        let first = parts.next().unwrap_or_default();
+        !first.is_empty() && !parts.any(str::is_empty)
+            && (suffix.starts_with(['.', '-']) || is_child_code(parent, first))
     } else {
         parent.len() >= 3
             && !suffix.is_empty()
@@ -618,16 +621,60 @@ fn amount_at(
     Ok((Some(total), source))
 }
 
-// 班福按原分录计数，目录只借用月汇总里的科目名称，沿用余额表的上级生成规则。
-pub(crate) fn journal_names(c:&Connection)->Result<BTreeMap<String,String>> {
-    let mut accounts=Accounts::new();
-    let mut stmt=c.prepare("SELECT code,name,max(p) FROM flows GROUP BY code")?;
-    let mut rows=stmt.query([])?;
-    while let Some(row)=rows.next()? {
-        accounts.entry((row.get(0)?,String::new())).or_default().name=row.get(1)?;
+fn original_parent<'a>(
+    code: &'a str,
+    top: &'a str,
+    level: Option<usize>,
+    levels: &BTreeMap<String, usize>,
+) -> Option<&'a str> {
+    if level == Some(1) {
+        return None;
     }
-    add_parents(&mut accounts);
-    Ok(accounts.into_iter().map(|((code,_),a)|(code,a.name)).collect())
+    code.char_indices()
+        .rev()
+        .map(|(i, _)| &code[..i])
+        .find(|s| {
+            levels.get(*s).is_some_and(|n| match level {
+                Some(m) => *n < m,
+                None => is_child_code(s, code),
+            })
+        })
+        .or_else(|| levels.contains_key(top).then_some(top))
+}
+
+// 班福只使用实际目录。原表级次优先，空父码表示原表明确列为一级。
+pub(crate) fn journal_names(
+    c: &Connection,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    let mut names = BTreeMap::new();
+    let mut stmt = c.prepare("SELECT code,name,max(p) FROM flows GROUP BY code")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        names.insert(row.get::<_, String>(0)?, row.get(1)?);
+    }
+    let mut levels = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let mut stmt = c.prepare("SELECT code,name,extra,top_code,max(p) FROM entries WHERE k='B' GROUP BY code ORDER BY code")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let code: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        if !name.is_empty() || !names.contains_key(&code) {
+            names.insert(code.clone(), name);
+        }
+        let level = row
+            .get::<_, Option<String>>(2)?
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n > 0);
+        let top = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+        let parent = original_parent(&code, &top, level, &levels);
+        if level == Some(1) || parent.is_some() {
+            parents.insert(code.clone(), parent.unwrap_or("").to_owned());
+        }
+        let depth = level.unwrap_or_else(|| parent.map_or(1, |p| levels[p] + 1));
+        levels.insert(code, depth);
+    }
+    Ok((names, parents))
 }
 
 fn add_parents(accounts: &mut Accounts) {
@@ -3322,22 +3369,9 @@ fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
         let mut path = Vec::new();
         if !aux {
             // 有级次时以原表为准。旧表没有级次时才按原有分隔符和编码规则补充。
-            if level != Some(1) {
-                let parent = code
-                    .char_indices()
-                    .rev()
-                    .map(|(i, _)| &code[..i])
-                    .find(|s| {
-                        levels.get(*s).is_some_and(|n| match level {
-                            Some(m) => *n < m,
-                            None => is_child_code(s, &code),
-                        })
-                    })
-                    .or_else(|| levels.contains_key(&top).then_some(top.as_str()));
-                if let Some(parent) = parent {
-                    path = paths[parent].clone();
-                    path.push(parent.to_owned());
-                }
+            if let Some(parent) = original_parent(&code, &top, level, &levels) {
+                path = paths[parent].clone();
+                path.push(parent.to_owned());
             }
             anyhow::ensure!(
                 !paths.contains_key(&code),

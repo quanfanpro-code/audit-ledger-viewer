@@ -113,6 +113,7 @@ before(async () => {
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       invoke: async (cmd, { op, a }) => {
+        if (cmd.startsWith('plugin:event|')) return 1
         if (cmd === 'save_table') window.saved = a
         if (window.calls) {
           window.calls.push({ op, a })
@@ -282,6 +283,8 @@ before(async () => {
               debit: 60,
               credit: 0,
               lines: a.q.page === '辅助明细',
+              balanceRanges: window.rangesForTest,
+              balanceRange: window.rangesForTest?.find((r) => r.key === a.q.balanceRangeKey) ?? window.rangesForTest?.[0],
               fullTotals: window.balanceCheck,
               filteredTotals: window.balanceCheck,
             }
@@ -3875,4 +3878,92 @@ test('班福双击先看全账套排名，展开再查明细', async () => {
     await root.locator('tr[data-code="1002.01"]').dblclick()
     assert.deepEqual(await page.evaluate(()=>[link.page,link.code,link.leading]),['明细','1002.01',1])
   }finally{await page.evaluate(()=>restoreBenford())}
+})
+
+test('验收修复 全部年度切到单月原表双击借方只查当月', async () => {
+  try {
+    await page.evaluate(() => {
+      window.rangesForTest = [
+        { key: '年', label: '2026年度', rawPeriod: '2026' },
+        { key: '月', label: '2026年1月', from: 202601, to: 202601, rawPeriod: '202601' },
+        { key: '调', label: '调整期', from: 202613, to: 202613, rawPeriod: '2026-A' },
+      ]
+    })
+    for (const [key, from, to, raw] of [['月', 202601, 202601], ['年', 202601, 202612], ['调', 202613, 202613, '2026-A']]) {
+      await page.evaluate(() => ledger({ page: '余额', from: 0, to: 0 }))
+      await page.getByLabel('余额表来源期间').selectOption(key)
+      if (key !== '年') await page.waitForFunction(k => view.q.balanceRangeKey === k, key)
+      await page.locator('[data-row="0"] [data-field="dr"]').dblclick()
+      await page.waitForFunction(() => view.q.page === '明细')
+      const q = await page.evaluate(() => view.q)
+      assert.deepEqual([q.side, q.from, q.to, q.rawPeriod], ['借', from, to, raw])
+    }
+  } finally {
+    await page.evaluate(() => { window.rangesForTest = undefined })
+  }
+})
+
+test('验收修复 同账套自动拆分完成刷新集中度，隐藏时等切回', async () => {
+  await page.evaluate(() => { window.calls = [] })
+  await finance(7, undefined, {}, undefined, { bookPath: '甲' })
+  const emit = path => page.evaluate(path => {
+    window.dispatchEvent(new CustomEvent('ledger-split-done', { detail: path }))
+  }, path)
+  const count = () => page.evaluate(() => calls.filter(x => x.op === 'finance').length)
+  await emit('乙')
+  await page.waitForTimeout(200)
+  assert.equal(await count(), 1)
+  await emit('甲')
+  await page.waitForTimeout(300)
+  assert.equal(await count(), 2)
+  await page.evaluate(() => updateBook({ visible: false }))
+  await page.waitForTimeout(80)
+  await emit('甲')
+  await page.waitForTimeout(200)
+  assert.equal(await count(), 2)
+  await page.evaluate(() => updateBook({ visible: true }))
+  await page.waitForFunction(() => calls.filter(x => x.op === 'finance').length === 3)
+})
+
+test('验收修复 班福按原表级次和直记成员联查', async () => {
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__, old = api.invoke
+    window.restoreBenford = () => { api.invoke = old }
+    api.invoke = async (cmd, {op, a}) => {
+      if (op === 'benford') return {
+        counts: {202601: Object.fromEntries(['1002','10021','1002001','100200101','100201.01'].map(k => [k,[1,0,0,0,0,0,0,0,0]]))},
+        parents: {'10021':'1002','1002001':'1002','100200101':'1002001'},
+      }
+      return old(cmd,{op,a})
+    }
+    stageView('班福分析',['202601'],{2026:{from:202601,to:202601,adjustments:[],missing:[],cumulative:[]}})
+  })
+  try {
+    await page.locator('.benford th[data-digit="1"]').dblclick()
+    await page.locator('.benford tr[data-code="1002"]').dblclick()
+    assert.deepEqual(await page.evaluate(() => link.codes?.sort()), ['1002','1002001','100200101','100201.01','10021'])
+  } finally { await page.evaluate(() => restoreBenford()) }
+})
+
+test('验收修复 班福切换首位数保留成员，解除或速切清除成员', async () => {
+  try {
+    await page.evaluate(() => {
+      window.subject = ['1122', '应收账款']
+      window.subjects = [['1002', '银行存款'], subject]
+      return ledger({ page: '明细', code: '1122', codes: ['11221'], leading: 1 })
+    })
+    await page.getByLabel('首位数', { exact: true }).selectOption('2')
+    await page.waitForFunction(() => view.q.leading === 2)
+    assert.deepEqual(await page.evaluate(() => view.q.codes), ['11221'])
+    await page.getByText('解除首位数筛选', { exact: true }).click()
+    await page.waitForFunction(() => view.q.leading == null && !view.q.codes)
+    await page.evaluate(() => ledger({ page: '明细', code: '1122', codes: ['11221'], leading: 1 }))
+    const quick = page.getByLabel('科目速切')
+    await quick.focus()
+    await quick.pressSequentially('1002')
+    await quick.press('Enter')
+    await page.waitForFunction(() => view.q.code === '1002' && !view.q.codes)
+  } finally {
+    await page.evaluate(() => { window.subjects = window.subject = undefined })
+  }
 })

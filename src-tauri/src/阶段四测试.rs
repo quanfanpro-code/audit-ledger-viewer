@@ -254,7 +254,7 @@ fn 性能05与扩展() {
             } else {
                 let job = counterpart::jobs::Job::default();
                 measure("可选后台拆分", || {
-                    job.start(file.clone(), String::new());
+                    job.start(file.clone(), String::new(), None);
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         let status = job.status();

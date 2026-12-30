@@ -60,7 +60,7 @@ fn id(file: &File) -> Result<String> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(format!(
-        "Global\\AuditLedger-{:x}-{:032x}",
+        "Local\\AuditLedger-{:x}-{:032x}",
         info.volume,
         u128::from_ne_bytes(info.id)
     ))
@@ -292,5 +292,14 @@ fn 账套窗口_按退出顺序恢复并保留独立目录() -> Result<()> {
     assert_eq!(last.folder, dir);
     assert_eq!(last.startup()?, Some(PathBuf::from("甲.auditbook")));
     assert_eq!(last.startup()?, None);
+    Ok(())
+}
+
+#[test]
+fn 验收修复_本会话占用标记阻止重复打开() -> Result<()> {
+    let key = id(&File::open("Cargo.toml")?)?;
+    let local = format!("Local\\{}", key.split_once('\\').unwrap().1);
+    let _lease = Lease::acquire(local)?;
+    assert!(occupied(&key));
     Ok(())
 }

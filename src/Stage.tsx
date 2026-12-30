@@ -105,6 +105,7 @@ type Drill = {
   voucher?: string
   code?: string
   leading?: number
+  codes?: string[]
   exactCode?: boolean
   aux?: string
   auxKeys?: string[]

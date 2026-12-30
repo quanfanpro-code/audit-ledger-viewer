@@ -155,7 +155,7 @@ fn 三套实账六模块() {
         let workers = db::resources::budget().workers;
         let job = counterpart::jobs::Job::default();
         let start = std::time::Instant::now();
-        job.start(path.clone(), String::new());
+        job.start(path.clone(), String::new(), None);
         loop {
             let status = job.status();
             if status.starts_with("已完成") {

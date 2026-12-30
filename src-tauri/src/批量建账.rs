@@ -8,6 +8,7 @@ pub(super) struct Generation {
     output: PathBuf,
     units: Vec<Unit>,
     done: BTreeSet<usize>,
+    results: std::collections::BTreeMap<usize, Value>,
 }
 
 #[derive(Default)]
@@ -49,7 +50,8 @@ fn identity(c: &Connection, files: &[PathBuf]) -> Result<Option<Identity>> {
     let mut id = Identity::default();
     let mut found = false;
     for p in files {
-        for mut s in read::read_book(p, true)? {
+        for mut s in read::read_book(p, true).with_context(|| format!("无法读取 {}", p.display()))? {
+            ensure!(!s.notice.starts_with("无法读取"), "{} / {} {}", p.display(), s.sheet, s.notice);
             if s.rows.is_empty() || s.optional {
                 continue;
             }
@@ -110,7 +112,7 @@ fn scan(source: &Path) -> Result<Vec<Unit>> {
             Ok(Some(_)) => {
                 json!({"unassigned":true,"note":"未找到明确的公司信息，请放入对应主体文件夹"})
             }
-            Err(e) => json!({"unassigned":true,"note":format!("请检查文件及所属主体：{e:#}")}),
+            Err(e) => json!({"error":format!("{e:#}")}),
         };
         other.push(Unit {
             name: name(&file)?.to_owned(),
@@ -118,13 +120,24 @@ fn scan(source: &Path) -> Result<Vec<Unit>> {
             ..Default::default()
         });
     }
+    let mut unknown = Vec::new();
     if !groups.is_empty() {
         for unit in &mut units {
-            if let Ok(Some(mut id)) = identity(&c, &unit.files) {
-                if id.org.is_empty() {
-                    id.org = unit.name.clone()
+            match identity(&c, &unit.files) {
+                Ok(Some(mut id)) => {
+                    if id.org.is_empty() {
+                        id.org = unit.name.clone()
+                    }
+                    unit.id = id;
                 }
-                unit.id = id;
+                Ok(None) if unit.result.is_none() => {}
+                _ => {
+                    // 仅异常目录逐份复查。可读资料只用来排除其他主体，不能据此合并散表。
+                    let orgs: BTreeSet<_> = unit.files.iter()
+                        .filter_map(|p| identity(&c, std::slice::from_ref(p)).ok().flatten())
+                        .map(|id| id.org).filter(|org| !org.is_empty()).collect();
+                    unknown.push((unit.name.clone(), orgs));
+                }
             }
         }
     }
@@ -150,7 +163,19 @@ fn scan(source: &Path) -> Result<Vec<Unit>> {
             }
             books.len() > 1 || codes.len() > 1
         };
-        if candidates.len() > 1
+        // 目录名不一定是公司名，无法辨认的目录可能就是散表所属主体。
+        if let Some((dir, _)) = unknown.iter().find(|(dir, orgs)| {
+            orgs.len() != 1 || orgs.contains(&id.org) || dir.contains(&id.org)
+        }) {
+            let note = format!("子目录 {dir} 无法确认归属，不能排除同户，请核对后放入对应目录");
+            for file in files {
+                other.push(Unit {
+                    name: name(&file)?.to_owned(),
+                    result: Some(json!({"unassigned":true, "note":note})),
+                    ..Default::default()
+                });
+            }
+        } else if candidates.len() > 1
             || ambiguous(&id)
             || candidates.first().is_some_and(|u| ambiguous(&u.id))
         {
@@ -244,7 +269,13 @@ impl Generation {
                 let names = self.begin()?;
                 Ok(json!({"names":names,"output":self.output}))
             }
-            "bulkNext" => Ok(self.generate(index)),
+            "bulkNext" => {
+                ensure!(index < self.units.len(), "找不到主体目录");
+                let row = self.generate(index);
+                self.results.insert(index, row.clone());
+                self.write_results().context("批量生成结果清单保存失败")?;
+                Ok(row)
+            }
             "bulkFolder" => {
                 ensure!(self.output.is_dir(), "结果目录不存在");
                 std::process::Command::new("explorer.exe")
@@ -290,7 +321,68 @@ impl Generation {
         }
         self.units = units;
         self.done.clear();
+        self.results.clear();
         Ok(names)
+    }
+    fn write_results(&self) -> Result<()> {
+        let mut csv = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer("\u{FEFF}".as_bytes().to_vec());
+        csv.write_record([
+            "主体或文件",
+            "状态",
+            "年度",
+            "文件数",
+            "分录数",
+            "生成账套文件",
+            "说明或原因",
+        ])?;
+        for (&i, row) in &self.results {
+            let note = row["error"].as_str().or(row["note"].as_str()).unwrap_or("");
+            let status = if row["ok"] == true {
+                if note.is_empty() {
+                    "已生成"
+                } else {
+                    "部分导入"
+                }
+            } else if row["skipped"] == true {
+                "跳过"
+            } else if row["unassigned"] == true {
+                "未归户"
+            } else {
+                "未生成"
+            };
+            let years = row["years"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("、");
+            let number = |k: &str| row[k].as_u64().map(|v| v.to_string()).unwrap_or_default();
+            let file = if row["ok"] == true {
+                self.target(i)?.display().to_string()
+            } else {
+                String::new()
+            };
+            csv.write_record([
+                &self.units[i].name,
+                status,
+                &years,
+                &number("files"),
+                &number("count"),
+                &file,
+                note,
+            ])?;
+        }
+        let path = self.output.join("批量生成结果清单.csv");
+        let temp = path.with_extension("csv.part");
+        fs::write(&temp, csv.into_inner()?)?;
+        if let Err(e) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(e.into());
+        }
+        Ok(())
     }
     fn target(&self, i: usize) -> Result<PathBuf> {
         new_book_path(
@@ -559,6 +651,108 @@ mod tests {
         assert!(!g.target(0)?.exists());
         Ok(())
     }
+    #[test]
+    fn 验收修复_清单逐户保留各状态与中文引号() -> Result<()> {
+        let mut g = Generation {
+            output: sample(),
+            ..Default::default()
+        };
+        let path = g.output.join("批量生成结果清单.csv");
+        let temp = path.with_extension("csv.part");
+        fs::write(&temp, b"unfinished")?;
+        for (i, (state, row)) in [
+            (
+                "已生成",
+                json!({"ok":true,"years":[2025,2026],"files":2,"count":3}),
+            ),
+            ("部分导入", json!({"ok":true,"note":"含,号和\"引号\""})),
+            ("跳过", json!({"skipped":true,"note":"说明"})),
+            ("未归户", json!({"unassigned":true,"note":"请核对"})),
+            ("未生成", json!({"error":"失败"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            g.units.push(Unit {
+                name: format!("公司{i}"),
+                result: Some(row),
+                ..Default::default()
+            });
+            g.act("bulkNext", i)?;
+            assert!(!temp.exists());
+            let csv = fs::read_to_string(&path)?;
+            assert!(csv
+                .starts_with("\u{FEFF}主体或文件,状态,年度,文件数,分录数,生成账套文件,说明或原因\r\n"));
+            assert_eq!(csv.lines().count(), i + 2);
+            assert!(csv.lines().last().unwrap().contains(state));
+            assert!(csv.contains("公司0.auditbook"));
+        }
+        assert!(fs::read_to_string(path)?.contains("\"含,号和\"\"引号\"\"\""));
+        Ok(())
+    }
+
+    #[test]
+    fn 验收修复_清单改名失败后清理临时文件() -> Result<()> {
+        let g = Generation {
+            output: sample(),
+            ..Default::default()
+        };
+        let path = g.output.join("批量生成结果清单.csv");
+        fs::create_dir(&path)?;
+        assert!(g.write_results().is_err());
+        assert!(path.is_dir());
+        assert!(!path.with_extension("csv.part").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn 验收修复_平铺坏表保留读取错误() -> Result<()> {
+        let root = sample();
+        fs::write(root.join("损坏.xlsx"), b"bad")?;
+        let units = scan(&root)?;
+        let row = units[0].result.as_ref().unwrap();
+        assert!(
+            row["error"].as_str().is_some_and(|s| s.contains("读取")),
+            "{row}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn 验收修复_混放坏表不能将同户另建一套() -> Result<()> {
+        let root = sample();
+        fs::create_dir(root.join("甲"))?;
+        fs::write(root.join("甲/损坏.xlsx"), b"bad")?;
+        fs::write(
+            root.join("续.csv"),
+            "公司名称,期间,科目编码,期初余额,期末余额\n甲,202601,1002,5,5",
+        )?;
+        let units = scan(&root)?;
+        assert_eq!(units.len(), 2);
+        assert!(units
+            .iter()
+            .any(|u| u.name == "续.csv" && u.result.as_ref().is_some_and(|r| r["unassigned"] == true)));
+        Ok(())
+    }
+
+    #[test]
+    fn 验收修复_能排除归属冲突的其他主体仍可建账() -> Result<()> {
+        let root = sample();
+        fs::create_dir(root.join("甲"))?;
+        fs::write(root.join("甲/损坏.xlsx"), b"bad")?;
+        let table =
+            |org: &str| format!("公司名称,期间,科目编码,期初余额,期末余额\n{org},202601,1002,5,5");
+        fs::write(root.join("甲/原账.csv"), table("甲"))?;
+        fs::write(root.join("续.csv"), table("甲"))?;
+        fs::write(root.join("其他.csv"), table("乙"))?;
+        let units = scan(&root)?;
+        assert!(units.iter().any(|u| u.name == "乙" && u.result.is_none()));
+        assert!(units
+            .iter()
+            .any(|u| u.name == "续.csv" && u.result.as_ref().is_some_and(|r| r["unassigned"] == true)));
+        Ok(())
+    }
+
     fn sample() -> PathBuf {
         let p = std::env::current_dir().unwrap().join(format!(
             "target/批量建账-{}-{}",

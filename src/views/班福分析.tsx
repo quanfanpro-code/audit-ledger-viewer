@@ -13,6 +13,7 @@ const fmt = (n: number) => n.toLocaleString('zh-CN')
 const blank = () => Array<number>(10).fill(0)
 type Data = {
   names?: Record<string, string>
+  parents?: Record<string, string>
   counts: Record<string, Record<string, number[]>>
   saveNotice?: string
 }
@@ -195,33 +196,36 @@ function aggregate(
     }
   }
   // 只沿目录中真实存在的科目逐层归集，保留直接记在上级的分录。
-  for (const code of Array.from(codes)) {
-    for (let i = 1; i < code.length; i++) {
-      const prefix = code.slice(0, i)
-      if (
-        (directory.raw(prefix) || data?.names?.[prefix]) &&
-        isChildCode(prefix, code)
-      )
-        codes.add(prefix)
-    }
-  }
-  for (const code of [...codes].sort((a, b) => b.length - a.length)) {
-    let parent = ''
-    for (let i = code.length - 1; i > 0; i--) {
-      const prefix = code.slice(0, i)
-      if (codes.has(prefix) && isChildCode(prefix, code)) {
-        parent = prefix
-        break
+  const direct = new Set(codes)
+  const parents = new Map<string, string>()
+  for (const code of codes) {
+    let parent = data?.parents?.[code]
+    if (parent === undefined) {
+      for (let i = code.length - 1; i > 0; i--) {
+        const prefix = code.slice(0, i)
+        if ((codes.has(prefix) || directory.raw(prefix) || data?.names?.[prefix] !== undefined) &&
+            isChildCode(prefix, code)) {
+          parent = prefix
+          break
+        }
       }
     }
+    parent ??= ''
+    if (parent) codes.add(parent)
+    parents.set(code, parent)
     const group = children.get(parent) ?? []
     group.push(code)
     children.set(parent, group)
-    const sum = rows.get(parent) ?? blank()
-    rows.get(code)!.forEach((n, i) => (sum[i] += n))
-    rows.set(parent, sum)
   }
-  return { rows, children }
+  function rollup(code: string) {
+    const sum = rows.get(code) ?? blank()
+    for (const child of children.get(code) ?? [])
+      rollup(child).forEach((n, i) => (sum[i] += n))
+    rows.set(code, sum)
+    return sum
+  }
+  rollup('')
+  return { rows, children, direct, parents }
 }
 
 export function Benford(p: Props) {
@@ -269,7 +273,7 @@ export function Benford(p: Props) {
       live = false
     }
   }, [p.bookPath, p.revision, attempt])
-  const { rows, children } = useMemo(
+  const { rows, children, direct, parents } = useMemo(
     () => aggregate(data, from, to, directory),
     [data, from, to, directory],
   )
@@ -287,8 +291,7 @@ export function Benford(p: Props) {
             .includes(term)
         ) {
           found.add(code)
-          for (let i = 1; i < code.length; i++)
-            if (isChildCode(code.slice(0, i), code)) found.add(code.slice(0, i))
+          for (let p = parents.get(code); p; p = parents.get(p)) found.add(p)
         }
       }
     function visit(parent: string, level: number) {
@@ -305,7 +308,7 @@ export function Benford(p: Props) {
     }
     visit('', 0)
     return list
-  }, [rows, children, directory, expanded, term, rank])
+  }, [rows, children, parents, directory, expanded, term, rank])
   function change(a: number, b: number) {
     range([a, b])
     pick('')
@@ -375,7 +378,13 @@ export function Benford(p: Props) {
     )
   }
   function drill(code: string) {
-    p.drill({ code, from, to, leading: rank })
+    const codes: string[] = []
+    function collect(key: string) {
+      if (direct.has(key)) codes.push(key)
+      children.get(key)?.forEach(collect)
+    }
+    collect(code)
+    p.drill({ code, codes, from, to, leading: rank })
   }
   const roots = children.get('') ?? []
   return (

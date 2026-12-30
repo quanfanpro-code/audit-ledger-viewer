@@ -1996,9 +1996,260 @@ fn 分析保存_十表恢复导出及趋势防串账() {
     let a = json!({"trend":true,"mode":"continuous","code":"6001","from":202601,"to":202602});
     let x = s.act("months", a.clone(), &job).unwrap();
     assert_eq!(x["trends"]["202601"]["6001"][0], "10");
-    assert!(x["trends"]["202602"].is_null());
+    assert_eq!(x["trends"]["202602"]["6001"][0], "10");
     db::put(s.db.as_ref().unwrap(), "表样:测试:2026", "{}").unwrap();
     let x = s.act("months", a, &job).unwrap();
     assert_eq!(x["built"], 0);
-    assert_eq!(x["trends"], json!({}));
+    assert_eq!(x["trends"]["202601"]["6001"][1], "无法计算");
+}
+
+#[test]
+fn 验收修复_混合编码与孤立科目按真实目录归集() {
+    let mut c = fresh();
+    save(&mut c, vec![
+        sheet("余额","期间,科目编码,科目名称,科目级次,期初余额,借方,贷方,期末余额\n202501,1002,银行存款,1,0,10,0,10\n202501,10021,分行,2,0,10,0,10"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方\n20250101,1,10021,分行,10,0\n20250101,1,660201,孤立,0,10")
+    ]);
+    let x = db::saved::benford(&c).unwrap();
+    assert!(x["names"]["6602"].is_null());
+    assert_eq!(x["names"]["1002"], "银行存款");
+    assert_eq!(x["parents"]["10021"], "1002");
+    for code in ["100201.01", "100201-01"] {
+        assert!(db::balance::is_child_code("1002", code));
+    }
+    assert!(!db::balance::is_child_code("1002", "10021.01"));
+}
+
+#[test]
+fn 验收修复_班福只取实际成员且保留直记() {
+    let c = fresh();
+    for code in [
+        "1002",
+        "10021",
+        "1002001",
+        "100200101",
+        "100201.01",
+        "100299",
+    ] {
+        c.execute(
+            "INSERT INTO entries(k,p,rawp,code,name,dr,cr) VALUES('J',202501,'202501',?1,?1,100,0)",
+            [code],
+        )
+        .unwrap();
+    }
+    let q = serde_json::from_value(
+        json!({"page":"明细","code":"1002","from":202501,"to":202501,
+        "codes":["1002","10021","1002001","100200101","100201.01"],"leading":1}),
+    )
+    .unwrap();
+    assert_eq!(query(&c, &q).unwrap().len(), 5);
+}
+
+#[test]
+fn 验收修复_补导新年度只更新动态比较() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202501, 10)]);
+    let desk = workspace::Desk::default();
+    let mut s = workspace::Session::default();
+    s.db = Some(c);
+    let all = json!({"kind":0,"mode":"多年度比较"});
+    let fixed = json!({"kind":0,"mode":"多年度比较","last":2025});
+    let first = s.act("finance", all.clone(), &desk).unwrap();
+    s.act("finance", fixed.clone(), &desk).unwrap();
+    let mut c = s.db.take().unwrap();
+    save(&mut c, vec![journal(202601, 20)]);
+    let mut next = workspace::Session::default();
+    next.db = Some(c);
+    assert_eq!(next.act("finance", fixed, &desk).unwrap()["reuse"], "账套");
+    let now = next.act("finance", all, &desk).unwrap();
+    assert_eq!(now["reuse"], "新算");
+    assert_ne!(first["rows"][0], now["rows"][0]);
+}
+
+#[test]
+fn 验收修复_客商归并使已存趋势失效() {
+    let c = 年账();
+    let old = db::saved::basis(&c, true, true).unwrap();
+    db::saved::write(&c, "趋势", "202601:6001", &old, 202601, &json!(["10"])).unwrap();
+    db::put(&c, "财务分析", r#"{"aliases":{"甲":"乙"}}"#).unwrap();
+    let new = db::saved::basis(&c, true, true).unwrap();
+    assert!(db::saved::read::<serde_json::Value>(&c, "趋势", "202601:6001", &new).is_none());
+}
+
+#[test]
+fn 验收修复_十七页后首张财务分析仍能解释和导出() {
+    let mut s = workspace::Session::default();
+    s.db = Some(年账());
+    let desk = workspace::Desk::default();
+    let mut a = json!({"tabId":"首张","from":202601,"to":202612,"kind":0});
+    let first = s.act("finance", a.clone(), &desk).unwrap();
+    for n in 0..16 {
+        let p = 202501 + n / 12 * 100 + n % 12;
+        s.act(
+            "finance",
+            json!({"tabId":n.to_string(),"kind":3,"from":p,"to":p}),
+            &desk,
+        )
+        .unwrap();
+    }
+    // 打开第十七张时先激活再装入结果，下一次切换才会执行淘汰。
+    s.act(
+        "finance",
+        json!({"tabId":"15","kind":3,"from":202604,"to":202604}),
+        &desk,
+    )
+    .unwrap();
+    let i = first["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|x| x == "货币资金")
+        .unwrap();
+    a["ticket"] = first["ticket"].clone();
+    a["revision"] = first["revision"].clone();
+    a["index"] = first["rows"][i][0][0].clone();
+    let info = s.act("explain", a.clone(), &desk).unwrap();
+    assert!(!info["sources"].as_array().unwrap().is_empty());
+    for n in 0..17 {
+        s.act(
+            "finance",
+            json!({"tabId":n.to_string(),"from":202601,"to":202612,"kind":3}),
+            &desk,
+        )
+        .unwrap();
+    }
+    a["finance"] = json!(true);
+    a["jobId"] = json!("首张");
+    a["exportScope"] = json!("整表");
+    a["batch"] = json!(true);
+    assert_eq!(s.finance_ticket(&a).unwrap(), first["ticket"]);
+    a["ticket"] = json!(0);
+    assert!(s.finance_ticket(&a).is_err());
+    a["ticket"] = first["ticket"].clone();
+    a["revision"] = json!(1);
+    assert!(s.finance_ticket(&a).is_err());
+    a["revision"] = first["revision"].clone();
+    a["batch"] = json!(false);
+    a["rects"] = json!([]);
+    let restored = s.finance_for_tab(&a).unwrap();
+    assert_eq!(restored.data()["rows"], first["rows"]);
+    let bytes =
+        crate::analysis::excel::render(&restored.graph, &restored.sheets, &a, |_| Ok(())).unwrap();
+    use calamine::Reader;
+    let mut book = calamine::Xlsx::new(std::io::Cursor::new(bytes)).unwrap();
+    let rows = book.worksheet_range_at(0).unwrap().unwrap();
+    assert!(rows.cells().any(|(_, _, v)| v.to_string() == "货币资金"));
+    a["revision"] = json!(1);
+    assert!(s.finance_for_tab(&a).is_err());
+}
+
+#[test]
+fn 验收修复_趋势按月补算并复用() {
+    let mut c = 年账();
+    let a = json!({"from":202601,"to":202602,"trend":true,"mode":"continuous","code":"6001","reclass":true});
+    let x = monthly::run(&mut c, &a).unwrap();
+    assert_eq!(
+        x["trends"]["202602"]["6001"],
+        json!(["10", "无法计算", "0.00%", "0", "0", "0.00", "10.00", "0"])
+    );
+    let before = c.total_changes();
+    assert_eq!(monthly::run(&mut c, &a).unwrap()["trends"], x["trends"]);
+    assert_eq!(c.total_changes(), before);
+    db::put(&c, "财务分析", r#"{"aliases":[]}"#).unwrap();
+    monthly::run(&mut c, &a).unwrap();
+    assert!(c.total_changes() > before);
+}
+
+#[test]
+fn 验收修复_趋势保留大额尾数及上期零值() {
+    let mut c = fresh();
+    save(
+        &mut c,
+        vec![sheet(
+            "余额",
+            "期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额
+202501,6001,主营业务收入,0,0,0,0
+202502,6001,主营业务收入,0,0,900000000000000.05,-900000000000000.05",
+        )],
+    );
+    let a = json!({"from":202501,"to":202502,"trend":true,"mode":"continuous","code":"6001"});
+    let x = monthly::run(&mut c, &a).unwrap();
+    let row = &x["trends"]["202502"]["6001"];
+    assert_eq!(row[0], "900000000000000.05");
+    assert_eq!(row[2], "上期为零");
+    assert_eq!(row[6], "900000000000000.05");
+}
+
+#[test]
+fn 验收修复_待核结转不显示经营发生且保留凭证数() {
+    let mut c = 年账();
+    c.execute_batch(
+        "INSERT OR REPLACE INTO closing(id,amt,why)
+        SELECT id,0,'损益待核' FROM entries WHERE k='J' AND code='6001' AND p=202602",
+    )
+    .unwrap();
+    let a = json!({"from":202602,"to":202602,"trend":true,"mode":"continuous","code":"6001"});
+    let x = monthly::run(&mut c, &a).unwrap();
+    let row = &x["trends"]["202602"]["6001"];
+    assert_eq!(
+        row,
+        &json!(["", "无法计算", "无法计算", "0", "-10", "0.00", "10.00", "1"])
+    );
+}
+
+#[test]
+fn 验收修复_班福切换首位数沿用完整逐笔余额() {
+    let mut c = fresh();
+    save(&mut c, vec![
+        sheet("余额","期间,科目编码,科目名称,年初余额,累计借方,累计贷方,期末余额\n202601,1002,银行存款,100,28,0,128"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方\n20260101,1,1002,银行存款,8,0\n20260102,2,1002,银行存款,20,0")
+    ]);
+    let detail = |digit| {
+        let q = serde_json::from_value(json!({"page":"明细","from":202601,"to":202601,
+            "code":"1002","codes":["1002"],"leading":digit,"runningBalance":true}))
+        .unwrap();
+        query(&c, &q)
+            .unwrap()
+            .ids
+            .into_iter()
+            .map(|x| x.1)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(detail(2), [Some(1280000)]);
+    assert_eq!(detail(8), [Some(1080000)]);
+    assert_eq!(detail(0), [Some(1080000), Some(1280000)]);
+}
+
+#[test]
+fn 验收修复_旧账套已存动态结果补导后不漏新年() {
+    let mut c = fresh();
+    save(&mut c, vec![journal(202501, 10)]);
+    let a = json!({"kind":0,"mode":"多年度比较"});
+    let old = crate::analysis::Suite::build(&mut c, &a).unwrap();
+    let basis = db::saved::basis(&c, true, true).unwrap();
+    db::saved::write(&c, "财务", &a.to_string(), &basis, 202501, &old).unwrap();
+    save(&mut c, vec![journal(202601, 20)]);
+    let mut s = workspace::Session::default();
+    s.db = Some(c);
+    let x = s.act("finance", a, &workspace::Desk::default()).unwrap();
+    assert!(x["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["to"] == 202601));
+}
+
+#[test]
+fn 验收修复_单月趋势不指定比较模式也返回八列() {
+    let mut c = 年账();
+    let x = monthly::run(
+        &mut c,
+        &json!({"from":202601,"to":202601,"trend":true,
+        "code":"6001","runningBalance":false}),
+    )
+    .unwrap();
+    assert_eq!(
+        x["trends"]["202601"]["6001"],
+        json!(["10", "无法计算", "无法计算", "0", "0", "0.00", "10.00", "0"])
+    );
 }

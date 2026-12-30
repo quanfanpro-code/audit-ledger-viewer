@@ -1,9 +1,12 @@
 import { createContext, useContext } from 'react'
 // 前端展开、趋势取数与后端 is_child_code 使用相同的层级边界。
-export function isChildCode(parent: string, code: string) {
+export function isChildCode(parent: string, code: string): boolean {
   if (!parent || code === parent || !code.startsWith(parent)) return false
-  if (/[.-]/.test(code))
-    return /[.-]/.test(code[parent.length]) && code.split(/[.-]/).every(Boolean)
+  if (/[.-]/.test(code)) {
+    const parts = code.split(/[.-]/)
+    return parts.every(Boolean) &&
+      (/[.-]/.test(code[parent.length]) || isChildCode(parent, parts[0]))
+  }
   return parent.length >= 3 && (code.length - parent.length) % 2 === 0 && /^[0-9]+$/.test(code)
 }
 

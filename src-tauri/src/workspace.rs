@@ -48,6 +48,7 @@ fn 账套窗口_占用保护与失败保留原账() -> Result<()> {
 #[derive(Default, Clone)]
 pub struct Desk {
     inner: Arc<Mutex<Session>>,
+    app: Option<tauri::AppHandle>,
     job: Arc<AtomicU64>,
     writers: Arc<std::sync::RwLock<()>>,
     jobs: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>>,
@@ -121,6 +122,35 @@ fn publish(tmp: &std::path::Path, path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
+fn finance_request(mut a: Value) -> Result<Value> {
+    let fields = a.as_object_mut().context("分析请求格式无效")?;
+    for field in [
+        "tabId",
+        "jobId",
+        "ticket",
+        "force",
+        "index",
+        "revision",
+        "finance",
+        "exportScope",
+        "rowsSelected",
+        "colsSelected",
+        "rects",
+    ] {
+        fields.remove(field);
+    }
+    if fields.get("batch") == Some(&Value::Bool(false)) {
+        fields.remove("batch");
+    }
+    a.sort_all_objects();
+    Ok(a)
+}
+
+fn finance_until(a: &Value, suite: &crate::analysis::Suite) -> i64 {
+    let end = suite.periods.iter().map(|p| p.to).max().unwrap_or(999999);
+    end.max(db::saved::finance_horizon(a))
+}
+
 fn rects(a: &Value) -> Result<Vec<Rect>> {
     Ok(serde_json::from_value(a["rects"].clone())?)
 }
@@ -273,7 +303,6 @@ impl Session {
                 | "voucherNav"
                 | "voucherAt"
                 | "finance"
-                | "explain"
                 | "page"
                 | "stats"
                 | "mark"
@@ -321,10 +350,47 @@ impl Session {
         }
         Ok(result)
     }
+    pub(crate) fn finance_ticket(&self, a: &Value) -> Result<u64> {
+        let ticket = a["ticket"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("请刷新分析")?;
+        ensure!(
+            a.get("revision").is_none() || a["revision"] == self.revision,
+            "请刷新分析"
+        );
+        Ok(ticket)
+    }
+
+    pub(crate) fn finance_for_tab(&mut self, a: &Value) -> Result<Arc<crate::analysis::Suite>> {
+        let ticket = self.finance_ticket(a)?;
+        let tab = self.activate(a);
+        if tab.finance_id == ticket {
+            if let Some(suite) = &tab.finance {
+                return Ok(suite.clone());
+            }
+        }
+        let request = finance_request(a.clone())?;
+        let c = self.db.as_ref().context("请先打开账套")?;
+        let basis = db::saved::finance_basis(c, &request)?;
+        let key = request.to_string();
+        let suite = crate::analysis::cached(&mut self.suites, format!("{basis}:{key}"), || {
+            db::saved::read::<crate::analysis::Suite>(c, "财务", &key, &basis)
+                .filter(|s| s.valid())
+                .context("请刷新分析")
+        })?;
+        self.tabs[0].finance_id = ticket;
+        self.tabs[0].finance = Some(suite.clone());
+        Ok(suite)
+    }
+
     fn execute(&mut self, op: &str, a: Value, job: &Desk) -> Result<Value> {
         let index = a["index"].as_u64().unwrap_or(0) as usize;
         let id = a["id"].as_i64().unwrap_or_default();
         let key = a["key"].as_str().unwrap_or_default();
+        if op == "explain" {
+            return self.finance_for_tab(&a)?.explain(index);
+        }
         if op.starts_with("bulk") && op != "bulkOpen" {
             return self.generation.act(op, index);
         }
@@ -386,8 +452,21 @@ impl Session {
                 if self.lease.as_ref().is_some_and(|l| l.key == key) {
                     return self.summary();
                 }
-                next.lease = Some(windows::Lease::acquire(key)?);
-                next.db = Some(db::open_checked(&p, !new).map_err(anyhow::Error::msg)?);
+                let opened = windows::Lease::acquire(key.clone()).and_then(|lease| {
+                    next.lease = Some(lease);
+                    db::open_checked(&p, !new).map_err(anyhow::Error::msg)
+                });
+                next.db = Some(match opened {
+                    Ok(db) => db,
+                    Err(e) => {
+                        if new && p.metadata().is_ok_and(|m| m.len() == 0)
+                            && windows::file_key(&p, false).is_ok_and(|k| k == key)
+                        {
+                            std::fs::remove_file(&p).with_context(|| format!("{e}，清理新建空文件失败"))?;
+                        }
+                        return Err(e);
+                    }
+                });
                 next.path = p;
             }
             let summary = next.summary()?;
@@ -419,11 +498,8 @@ impl Session {
             "analysisPrefs" => crate::analysis::settings(c, &a),
             "partyImport" => crate::analysis::import(c),
             "finance" => {
-                let mut request = a;
-                let fields = request.as_object_mut().context("分析请求格式无效")?;
-                fields.remove("tabId");
-                let force = fields.remove("force") == Some(json!(true));
-                request.sort_all_objects();
+                let force = a["force"] == true;
+                let request = finance_request(a)?;
                 let key = request.to_string();
                 let mut reuse = "内存";
                 let mut notice = "";
@@ -442,7 +518,7 @@ impl Session {
                     reuse = "新算";
                     let suite =
                         crate::analysis::Suite::build_cached(c, &request, &mut self.reports)?;
-                    let end = suite.periods.iter().map(|p| p.to).max().unwrap_or(999999);
+                    let end = finance_until(&request, &suite);
                     if request["kind"] == 7 && db::saved::finance_basis(c, &request)? != basis {
                         notice = "对方科目拆分结果已更新，刷新可查看新结果。";
                     } else if db::saved::write(c, "财务", &key, &basis, end, &suite).is_err() {
@@ -459,17 +535,6 @@ impl Session {
                 data["ticket"] = json!(self.tabs[0].finance_id);
                 self.tabs[0].finance = Some(suite);
                 Ok(data)
-            }
-            "explain" => {
-                ensure!(
-                    a["ticket"].as_u64() == Some(self.tabs[0].finance_id),
-                    "请刷新分析"
-                );
-                self.tabs[0]
-                    .finance
-                    .as_ref()
-                    .context("请刷新分析")?
-                    .explain(index)
             }
             "auxDirectory" => self.aux_cache.page(c, &a, self.revision),
             "accountNames" => query::account_names(c, false),
@@ -489,7 +554,7 @@ impl Session {
             "patchMapping" => crate::reports::patch_mapping(c, &a),
             "reports" => crate::reports::run(c, &a),
             "splitOption" => Ok(json!(db::setting(c, "自动拆分")? == "1")),
-            "months" => crate::monthly::read(c, &a),
+            "months" => crate::monthly::run(c, &a),
             "saveTrends" => {
                 ensure!(
                     a["bookPath"] == json!(self.path) && a["revision"] == self.revision,
@@ -534,7 +599,7 @@ impl Session {
                     db::put(c, "自动拆分", if auto { "1" } else { "0" })?;
                 }
                 if a["start"] == true {
-                    self.analysis.start(self.path.clone(), key.into());
+                    self.analysis.start(self.path.clone(), key.into(), job.app.clone());
                 } else if a["stop"] == true {
                     self.analysis.stop()
                 }
@@ -677,7 +742,7 @@ impl Session {
                     db::put(c, "自动拆分", if on { "1" } else { "0" })?;
                 }
                 if db::setting(c, "自动拆分")? == "1" {
-                    self.analysis.start(self.path.clone(), String::new());
+                    self.analysis.start(self.path.clone(), String::new(), job.app.clone());
                 }
                 self.batch = Batch::default();
 
@@ -1038,7 +1103,8 @@ pub async fn ledger(
     op: String,
     a: Value,
 ) -> Result<Value, String> {
-    let desk = state.inner().clone();
+    let mut desk = state.inner().clone();
+    desk.app = Some(app.clone());
     let child = op == "startup" && windows::spawned();
     let response = tauri::async_runtime::spawn_blocking(move || {
         if matches!(
@@ -1201,11 +1267,6 @@ fn save_snapshot(
         let mut notice = "";
         let suite = if a["finance"] == true {
             let mut s = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
-            s.activate(&a);
-            ensure!(
-                a["ticket"].as_u64() == Some(s.tabs[0].finance_id),
-                "请刷新分析"
-            );
             ensure!(
                 matches!(
                     a["exportScope"].as_str(),
@@ -1214,6 +1275,7 @@ fn save_snapshot(
                 "请明确导出范围"
             );
             if a["batch"] == true {
+                s.finance_ticket(&a)?;
                 ensure!(a["exportScope"] == "整表", "合并导出须使用整表");
                 let mut c = Connection::open_with_flags(
                     &s.path,
@@ -1226,7 +1288,7 @@ fn save_snapshot(
                 drop(s);
                 let mut request = a.clone();
                 if let Some(fields) = request.as_object_mut() {
-                    for k in ["jobId", "tabId", "ticket"] {
+                    for k in ["jobId", "tabId", "ticket", "revision"] {
                         fields.remove(k);
                     }
                 }
@@ -1244,7 +1306,7 @@ fn save_snapshot(
                     let session = inner.lock().map_err(|_| anyhow::anyhow!("账套读取失败"))?;
                     if session.path == stamp.0 && session.revision == stamp.1 {
                         let db = session.db.as_ref().context("账套已关闭")?;
-                        let end = suite.periods.iter().map(|p| p.to).max().unwrap_or(999999);
+                        let end = finance_until(&request, &suite);
                         if db::saved::finance_basis(db, &request)? == basis {
                             if db::saved::write(db, "合并导出", &key, &basis, end, &suite).is_err()
                             {
@@ -1255,7 +1317,7 @@ fn save_snapshot(
                     Some(Arc::new(suite))
                 }
             } else {
-                Some(s.tabs[0].finance.clone().context("请刷新分析")?)
+                Some(s.finance_for_tab(&a)?)
             }
         } else {
             None
@@ -1615,4 +1677,32 @@ fn 多行_重导原表保留累计配期与年初依据() {
     s.batch.commit(s.db.as_mut().unwrap(), "更新").unwrap();
     assert_eq!(evidence(s.db.as_ref().unwrap()), before);
     assert_eq!(&before[0][..3], ["202601", "150000", "450000"]);
+}
+
+#[test]
+fn 验收修复_建库失败不留空壳且同名可重试() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::current_dir()?.join(format!(
+        "target/建库失败-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let blocked = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(dir.join("甲.auditbook-journal"))?;
+    let mut session = Session::default();
+    let desk = Desk::default();
+    let a = json!({"dir":dir,"name":"甲"});
+    assert!(session.act("new", a.clone(), &desk).is_err());
+    assert!(!dir.join("甲.auditbook").exists());
+    drop(blocked);
+    session.act("new", a.clone(), &desk)?;
+    assert!(session.act("new", a, &desk).is_err());
+    assert!(dir.join("甲.auditbook").metadata()?.len() > 0);
+    Ok(())
 }

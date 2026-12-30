@@ -168,7 +168,7 @@ fn 报表04_人工拆分与后台进度() {
     println!("未拆分桌面样本 {}", sample.display());
     let before = report(&mut c, GEN);
     let job = counterpart::jobs::Job::default();
-    job.start(path.clone(), String::new());
+    job.start(path.clone(), String::new(), None);
     for _ in 0..100 {
         if job.status().starts_with("已完成") {
             break;
@@ -184,7 +184,7 @@ fn 报表04_人工拆分与后台进度() {
     assert!(counterpart::jobs::manual(&mut c, &json!({"key":key,"pairs":[[1,2,"115"]]})).is_err());
     counterpart::jobs::manual(&mut c, &json!({"key":key,"pairs":[[1,2,"100"],[1,3,"13"]]}))
         .unwrap();
-    job.start(path, key.into());
+    job.start(path, key.into(), None);
     for _ in 0..100 {
         if job.status().starts_with("已完成") {
             break;

@@ -12,6 +12,7 @@ import { useAccounts, percent, amount, twoDecimals as f } from './format'
 import { useDisplay } from './偏好'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { call } from './Import'
 import { bounds, type Rect, writeTable } from './ledger'
 import type { Props } from './Stage'
@@ -888,6 +889,7 @@ function Plot({
 export function Finance({
   openPage,
   visible,
+  bookPath,
   revision,
   tabId,
   initialTab,
@@ -1018,7 +1020,8 @@ export function Finance({
     rankMode,
     reclass,
   }
-  const currentKey = JSON.stringify([revision, request])
+  const [splitRevision, setSplitRevision] = useState(0)
+  const currentKey = JSON.stringify([revision, request, splitRevision])
   const loadedKey = useRef('')
   const loadingKey = useRef('')
   const tag = useRef(0)
@@ -1074,6 +1077,22 @@ export function Finance({
       }
     }
   }
+  useEffect(() => {
+    if (kind !== 7) return
+    let live = true
+    const refresh = (path: string) => {
+      if (live && path === bookPath) setSplitRevision(n => n + 1)
+    }
+    const local = (e: Event) => refresh((e as CustomEvent<string>).detail)
+    window.addEventListener('ledger-split-done', local)
+    const off = listen<string>('ledger-split-done', e => refresh(e.payload))
+      .catch(() => undefined)
+    return () => {
+      live = false
+      window.removeEventListener('ledger-split-done', local)
+      void off.then(unlisten => unlisten?.()).catch(() => {})
+    }
+  }, [kind, bookPath])
   useEffect(() => {
     if (loadingKey.current && loadingKey.current !== currentKey) {
       tag.current++
@@ -1140,7 +1159,7 @@ export function Finance({
       const [index, , , reason] = d.rows[i][j]
       const detail = await call<{ forms: string[]; sources: Source[] }>(
         'explain',
-        { tabId, ticket: d.ticket, index },
+        { ...request, revision, ticket: d.ticket, index },
       )
       const p = d.columns[j]
       const prior = d.periods[p].prior
@@ -1335,7 +1354,8 @@ export function Finance({
       const result = await invoke<{ path: string; saveNotice?: string } | null>('save_table', {
         a: {
           ...request,
-          rankMode: 'latest',
+          ...(batch ? { rankMode: 'latest' } : {}),
+          revision,
           finance: true,
           jobId: tabId,
           ticket: d.ticket,
@@ -1499,7 +1519,8 @@ export function Finance({
       const detail = await call<{ forms: string[]; sources: Source[] }>(
         'explain',
         {
-          tabId,
+          ...request,
+          revision,
           ticket: d?.ticket,
           index,
         },

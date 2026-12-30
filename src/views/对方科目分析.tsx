@@ -278,7 +278,10 @@ export function Opponent(p: Props) {
     try {
       const s = await call<string>('split', a)
       state(s)
-      if (s.startsWith('已完成')) refresh((n) => n + 1)
+      if (s.startsWith('已完成') && !status.startsWith('已完成')) {
+        refresh((n) => n + 1)
+        window.dispatchEvent(new CustomEvent('ledger-split-done', { detail: p.bookPath }))
+      }
     } catch (e) {
       warn(String(e))
     }

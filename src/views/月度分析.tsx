@@ -131,12 +131,13 @@ export const MonthlyView = withPeriods((p) => {
       if (!live) return
       msg(results.find((x) => x.saveNotice)?.saveNotice ?? '')
       const saved = results[0].trends
-      const missing = periods.filter((n) =>
-        items.some((a) => !saved?.[n]?.[a.code]),
-      )
+      // 新账套直接使用后端整数计算的结果，旧接口缺项才逐月回退。
+      const missing = trend
+        ? periods.filter(n => items.some(a => !saved?.[n]?.[a.code]))
+        : []
       const fresh: [number, string, string[]][] = []
       const reports = new Map<number, Report>()
-      if (trend)
+      if (missing.length)
         for (const n of new Set(
           missing.flatMap((n) => [n, n - 100, prior(n)]),
         )) {

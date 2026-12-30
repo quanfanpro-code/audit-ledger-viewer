@@ -5,6 +5,200 @@ use crate::db::{
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Default)]
+struct Movement {
+    value: Option<i128>,
+    removed: String,
+    pending: String,
+    count: String,
+}
+
+fn decimal(n: i128) -> String {
+    let x = n.abs();
+    let s = format!(
+        "{}{}.{:04}",
+        if n < 0 { "-" } else { "" },
+        x / 10000,
+        x % 10000
+    );
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn rate(now: Option<i128>, prior: Option<i128>) -> String {
+    match (now, prior) {
+        (Some(_), Some(0)) => "上期为零".into(),
+        (Some(n), Some(p)) => {
+            let delta = n - p;
+            let bp = (delta.abs() * 10000 + p.abs() / 2) / p.abs();
+            format!(
+                "{}{}.{:02}%",
+                if delta < 0 && bp > 0 { "-" } else { "" },
+                bp / 100,
+                bp % 100
+            )
+        }
+        _ => "无法计算".into(),
+    }
+}
+
+#[test]
+fn 验收修复_趋势负变动舍入为零时不显示负号() {
+    assert_eq!(rate(Some(99_999_999), Some(100_000_000)), "0.00%");
+    assert_eq!(rate(Some(99_995_000), Some(100_000_000)), "-0.01%");
+}
+
+fn movement(report: &Value, code: &str) -> Result<Movement> {
+    let matches = |s: &str| s == code || balance::is_child_code(code, s);
+    let missing = report["missingIncome"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|key| {
+            key.as_str()
+                .and_then(|k| k.strip_prefix("科目:"))
+                .is_some_and(matches)
+        });
+    let unreliable = report["coverage"]["ok"] != true
+        || missing
+        || report["reliability"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(k, state)| {
+                matches(k)
+                    && (state["movement"] == "缺依据" || state["closingTransfer"] == "缺依据")
+            });
+    let vouchers: BTreeSet<_> = report["pendingVouchers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| matches(k))
+        .flat_map(|(_, ids)| {
+            ids.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        })
+        .collect();
+    let (mut value, mut removed, mut pending) = (0i128, 0i128, 0i128);
+    let mut found = false;
+    for t in report["trace"].as_array().into_iter().flatten() {
+        let k = t[1].as_str().context("报表取数缺少科目")?;
+        if !matches(k) {
+            continue;
+        }
+        found = true;
+        let rule = &report["accounts"][k];
+        let side = rule["side"].as_i64().context("科目缺少借贷方向")?;
+        let show = rule["show"].as_i64().context("科目缺少列示方向")?;
+        let amount =
+            |i: usize| crate::reports::val(t[i].as_str().unwrap_or_default()).map(i128::from);
+        let excluded = amount(5)?;
+        value += (amount(4)? - excluded) * i128::from(side * show);
+        removed += excluded;
+        pending += amount(6)?;
+    }
+    Ok(Movement {
+        value: (found && !unreliable).then_some(value),
+        removed: if found {
+            decimal(removed)
+        } else {
+            String::new()
+        },
+        pending: if found {
+            decimal(pending)
+        } else {
+            String::new()
+        },
+        count: if found || !vouchers.is_empty() {
+            vouchers.len().to_string()
+        } else {
+            String::new()
+        },
+    })
+}
+
+pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
+    let mut result = read(c, a)?;
+    if a["trend"] != true {
+        return Ok(result);
+    }
+    let codes = requested_codes(a);
+    let mut trends = result["trends"].take();
+    let basis = result["basis"].as_str().context("缺少趋势依据")?;
+    let periods: Vec<i64> = serde_json::from_value(result["periods"].clone())?;
+    let (start, end) = balance::bounds(c, &Query::default())?;
+    let raw: BTreeMap<_, _> = result["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some(((r[0].as_i64()?, r[1].as_str()?), r)))
+        .collect();
+    let mut amounts = BTreeMap::new();
+    let mut failed = false;
+    for p in periods {
+        let prior = if p % 100 == 1 { p - 89 } else { p - 1 };
+        let month = &mut trends[p.to_string()];
+        for &code in &codes {
+            if !month[code].is_null() {
+                continue;
+            }
+            // 一期只取一次报表，跨期比较只保留所选科目的整数金额。
+            for n in [p, p - 100, prior] {
+                if let std::collections::btree_map::Entry::Vacant(entry) = amounts.entry(n) {
+                    let mut values = BTreeMap::new();
+                    if (start..=end).contains(&n) {
+                        let report = crate::reports::run(
+                            c,
+                            &json!({
+                                "from":n, "to":n, "readOnly":true, "reclass":a["reclass"]
+                            }),
+                        )?;
+                        for &k in &codes {
+                            values.insert(k, movement(&report, k)?);
+                        }
+                    }
+                    entry.insert(values);
+                }
+            }
+            let empty = Movement::default();
+            let now = amounts[&p].get(code).unwrap_or(&empty);
+            let compare = |n| rate(now.value, amounts[&n].get(code).and_then(|x| x.value));
+            let raw = raw.get(&(p, code)).copied().unwrap_or(&Value::Null);
+            let values = json!([
+                now.value.map(decimal).unwrap_or_default(),
+                compare(p - 100),
+                compare(prior),
+                now.removed,
+                now.pending,
+                raw[6].as_str().unwrap_or_default(),
+                raw[7].as_str().unwrap_or_default(),
+                now.count
+            ]);
+            let key = json!([p, code, a["reclass"]]).to_string();
+            if crate::db::saved::write(c, "趋势", &key, basis, p, &values).is_err() {
+                failed = true;
+            }
+            month[code] = values;
+        }
+    }
+    result["trends"] = trends;
+    if failed {
+        result["saveNotice"] = json!(crate::db::saved::NOTICE);
+    }
+    Ok(result)
+}
+
+fn requested_codes(a: &Value) -> Vec<&str> {
+    a["code"]
+        .as_str()
+        .unwrap_or("")
+        .split([',', '，', ' '])
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 pub fn read(c: &Connection, a: &Value) -> Result<Value> {
     let from = a["from"].as_i64().unwrap_or(0);
     let to = a["to"].as_i64().unwrap_or(0);
@@ -26,14 +220,10 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
         String::new()
     };
     let mut by = std::collections::BTreeMap::<String, Vec<Value>>::new();
-    let codes = a["code"]
-        .as_str()
-        .unwrap_or("")
-        .split([',', '，', ' '])
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>();
+    let codes = requested_codes(a);
     let aux = a["aux"].as_str().unwrap_or("");
     let same = a["mode"] == "same_month";
+    let matrix = same || a["mode"] == "continuous" || a["trend"] == true;
     let month = a["month"].as_i64().unwrap_or(to % 100);
     ensure!(!same || (1..=12).contains(&month), "月份无效");
     let mut periods = vec![];
@@ -84,7 +274,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
             {
                 continue;
             }
-            if same || a["mode"] == "continuous" {
+            if matrix {
                 let group = by.entry(json!([row[1], row[12]]).to_string()).or_default();
                 group.resize(periods.len(), Value::Null);
                 group[periods.len() - 1] = row.clone();
@@ -102,7 +292,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
     if tx.is_some_and(|t| t.commit().is_err()) {
         notice = crate::db::saved::NOTICE
     }
-    if same || a["mode"] == "continuous" {
+    if matrix {
         for group in by.values_mut() {
             group.resize(periods.len(), Value::Null);
         }

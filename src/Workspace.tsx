@@ -90,7 +90,7 @@ import {
   decimal4,
 } from './views/科目余额表'
 export type Info = {
-  balanceRange?: { label: string; key: string }
+  balanceRange?: { label: string; key: string; from?: number | null; to?: number | null; rawPeriod?: string }
   balanceRanges?: { label: string; key: string }[]
   sourceQuery?: object
   nav?: Nav
@@ -140,6 +140,7 @@ export type Filter = {
   businessOnly?: boolean
   exactAux?: boolean
   leading?: number
+  codes?: string[]
   exactCode?: boolean
   page: string
   from: number
@@ -1370,8 +1371,10 @@ function Pane({
   function update(patch: Partial<Filter>, delay = false) {
     if (patch.from !== undefined || patch.to !== undefined)
       patch.balanceRangeKey = undefined
-    if (patch.code !== undefined && patch.code !== q.code)
+    if (patch.code !== undefined && patch.code !== q.code) {
       patch.unassigned = undefined
+      patch.codes = undefined
+    }
     if (patch.sort?.length && q.monthly) patch.monthly = false
     if (patch.aux !== undefined && patch.exactAux === undefined)
       patch.exactAux = false
@@ -1747,6 +1750,12 @@ function Pane({
     }
     if (isBalance) {
       const source = row.rowKind === 'aux' ? row : (row.raw ?? row)
+      const range = (q.balanceMode ?? '原表') === '原表' && info?.balanceRange
+      const period = range && range.from && range.to
+        ? { from: range.from, to: range.to, rawPeriod: range.to % 100 > 12 ? range.rawPeriod : undefined }
+        : range && range.rawPeriod && /^\d{4}$/.test(range.rawPeriod)
+          ? { from: +range.rawPeriod * 100 + 1, to: +range.rawPeriod * 100 + 12, rawPeriod: undefined }
+          : restrictions
       const periods = source.auxPeriodKeys
       const detail = !!periods?.length || !!row.auxiliary || page === '辅助余额'
       const members = periods?.length
@@ -1760,7 +1769,7 @@ function Pane({
             row.rowKind === 'unassigned'
               ? info?.children?.get(code)?.dimBy
               : undefined,
-          ...restrictions,
+          ...period,
           ...(detail && !periods?.length
             ? auxLink(
                 row.auxiliary ??
@@ -2178,7 +2187,7 @@ function Pane({
                     <option value={d} key={d}>首位数 {d}</option>
                   ))}
                 </select>
-                <button onClick={() => update({ leading: undefined })}>
+                <button onClick={() => update({ leading: undefined, codes: undefined })}>
                   解除首位数筛选
                 </button>
               </>

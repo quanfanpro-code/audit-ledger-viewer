@@ -15,6 +15,7 @@ pub struct Query {
     pub exact_code: bool,
     // 仅班福联查传入。0 表示任意非零首位数。
     pub leading: Option<u8>,
+    pub codes: Vec<String>,
     #[serde(alias = "exactAux")]
     pub exact_aux: bool,
     #[serde(alias = "missingDim", alias = "unassigned")]
@@ -1103,7 +1104,10 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
         ("k='J'".into(), "dims".into())
     };
     rules.push(flows);
-    if !q.code.is_empty() {
+    if q.page == "明细" && q.leading.is_some() && !q.codes.is_empty() {
+        let members = q.codes.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+        rules.push(format!("code IN ({members})"));
+    } else if !q.code.is_empty() {
         rules.push(balance::code_filter(q));
     }
     // 主账原始月的滚算起点另取，不能让界面日期截断必需的前月凭证。

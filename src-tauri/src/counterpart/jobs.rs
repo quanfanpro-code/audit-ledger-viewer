@@ -31,7 +31,7 @@ impl Job {
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
     }
-    pub fn start(&self, path: PathBuf, v: String) {
+    pub fn start(&self, path: PathBuf, v: String, app: Option<tauri::AppHandle>) {
         let ms = SPLIT_MS;
         let this = self.clone();
         let id = this.token.fetch_add(1, SeqCst) + 1;
@@ -44,7 +44,7 @@ impl Job {
                 }
             };
             let work = || -> Result<()> {
-                let mut c = Connection::open(path)?;
+                let mut c = Connection::open(&path)?;
                 db::resources::tune(&c, 1)?;
                 c.busy_timeout(Duration::from_secs(5))?;
                 let total: i64 = if v.is_empty() {
@@ -118,6 +118,10 @@ impl Job {
                 }
                 drop(c);
                 update(format!("已完成 {done} 张"));
+                if let Some(app) = app.filter(|_| this.token.load(SeqCst) == id) {
+                    use tauri::Emitter;
+                    let _ = app.emit("ledger-split-done", path.to_string_lossy().as_ref());
+                }
                 Ok(())
             };
             if let Err(e) = work() {
