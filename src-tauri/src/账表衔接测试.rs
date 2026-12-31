@@ -310,7 +310,7 @@ fn 旧成品优先业务分户并保留其他维度() {
     );
 }
 #[test]
-fn 交接元信息有误时保留普通工作表并提示() {
+fn 交接元信息有误时拒绝降级导入() {
     let mut w = rust_xlsxwriter::Workbook::new();
     for name in ["余额表", "账表说明"] {
         let s = w.add_worksheet();
@@ -321,11 +321,7 @@ fn 交接元信息有误时保留普通工作表并提示() {
     }
     let p = path("xlsx");
     w.save(&p).unwrap();
-    let b = Batch::new(&fresh(), read(&p).unwrap()).unwrap();
-    assert!(b.cards[0].warning.contains("账表说明不匹配"));
-    assert!(b.sheets[0].handoff.is_none());
-    assert_eq!(b.sheets[0].rows[0][0], "错列");
-    assert!(b.sheets[1].optional);
+    assert!(read(&p).is_err());
 }
 
 #[test]
@@ -441,13 +437,68 @@ fn 空交接表不能绕过校验() {
         .set_hidden(true);
     let p = path("xlsx");
     w.save(&p).unwrap();
-    let b = Batch::new(&fresh(), read(&p).unwrap()).unwrap();
-    assert!(b.sheets[0].handoff.is_none());
-    assert_eq!(b.sheets[0].rows[0][0], "科目编码");
-    assert!(b.cards[0].warning.contains("账表说明不匹配"));
-    assert!(b.sheets[1].optional && b.sheets[1].rows.is_empty());
+    assert!(read(&p).is_err());
 }
 
+#[test]
+fn 月度发生只用分录且能查账表差异() {
+    let mut c=fresh();
+    save(&mut c,vec![
+        sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,7001,示例,100,8,0,108\n202603,7001,示例,100,17,0,117"),
+        sheet("序时账","日期,凭证号,科目编码,科目名称,借方,贷方\n20260101,1,7001,示例,8,0\n20260301,2,7001,示例,12,0\n20260312,3,7001,示例,-3,0")
+    ]);
+    for rolling in [false,true] {
+        let month=monthly::read(&c,&json!({"from":202603,"to":202603,"code":"7001","runningBalance":rolling})).unwrap();
+        let row=&month[0];
+        assert_eq!(row[6],"9.00","{row}");
+        assert_eq!(row[7],"0.00");
+        assert!(row[11].as_str().unwrap().contains("待核"),"{row}");
+        if rolling {
+            assert_eq!(row[5],"108.00");
+            assert_eq!(row[10],"117.00");
+        }
+    }
+}
+#[test]
+fn 字母调整期与原表双边追溯() {
+    let mut w=rust_xlsxwriter::Workbook::new();
+    let s=w.add_worksheet();
+    s.set_name("序时账").unwrap();
+    let cols="日期 凭证类型 凭证号 摘要 科目编码 科目名称 借方金额 贷方金额 主辅助编码 主辅助名称 一级编码 一级科目 期间";
+    for (col,v) in cols.split_whitespace().enumerate(){s.write(0,col as u16,v).unwrap();}
+    for (i,code) in ["1002","2001"].iter().enumerate(){
+        for (j,v) in ["2025-12-31","记","1","调整",*code,"示例",if i==0{"10"}else{"0"},if i==0{"0"}else{"10"},"","",*code,"示例","2025-AA"].iter().enumerate(){
+            s.write(i as u32+1,j as u16,*v).unwrap();
+        }
+    }
+    let s=w.add_worksheet();
+    s.set_name("账表说明").unwrap().set_hidden(true);
+    s.write_row(0,0,["区块","键","值","备注"]).unwrap();
+    let keys="协议版本 来源工具 表类型 公司名称 公司编码 账簿名称 年度 起始期间 截止期间 发生额口径 含调整期 调整期范围 主辅判定 金额精度 主表工作表 原始辅助余额表 币种 生成批次";
+    for (n,(k,v)) in keys.split_whitespace().zip(["2","ledger-cleaner","序时账","示例","","","2025","202501","2025AA","序时账逐笔","是","2025AA","逐笔分录","2","序时账","","人民币","样例"]).enumerate(){
+        s.write_row(n as u32+1,0,["元信息",k,v,""]).unwrap();
+    }
+    s.write(1,2,2).unwrap().write(14,2,2).unwrap();
+    for (n,k) in cols.split_whitespace().enumerate(){
+        s.write_row(n as u32+19,0,["列角色",k,k]).unwrap();
+        s.write(n as u32+19,3,(n+1) as i32).unwrap();
+    }
+    let p=path("xlsx");
+    w.save(&p).unwrap();
+    let mut c=fresh();
+    let data=read(&p).unwrap();
+    save(&mut c,data);
+    assert_eq!(scalar(&c,"select count(*) from entries where k='J' and rawp='2025-AA'"),2);
+}
+#[test]
+fn 原表净额为零仍能查双边(){
+    let mut c=fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,7001,示例,0,10,0,10")]);
+    c.execute("update entries set original_sides='[400000,400000,100000,0,500000,400000]' where k='B'",[]).unwrap();
+    let q=db::query::Query{page:"余额".into(),balance_mode:"原表".into(),level:1,from:202601,to:202601,..Default::default()};
+    let t=db::balance::view(&c,&q).unwrap();
+    assert_eq!(t.row_meta[&json!(["7001",""]).to_string()]["originalSides"],json!(["40.00","40.00","10.00","0.00","50.00","40.00"]));
+}
 #[test]
 fn 交接表校验主体与调整范围() {
     let Some(dir) = std::env::var_os("LEDGER_HANDOFF") else {

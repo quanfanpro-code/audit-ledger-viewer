@@ -548,7 +548,15 @@ fn r08_同码同名客户供应商分户与旧记录兼容() {
 fn y14_月间净发生和导入极值超限() {
     let c = fresh();
     c.execute_batch("INSERT INTO entries(k,code,name,p,firstp,cover,rawp,dr,cr,src,line,qty,unit,price) VALUES('B','1','现金',202501,202501,202501,'202501',5000000000000000000,-5000000000000000000,1,1,'','','')").unwrap();
-    let err = monthly::read(&c, &serde_json::json!({"from":202501,"to":202501})).unwrap_err();
+    let a=serde_json::json!({"from":202501,"to":202501});
+    // 余额表发生额不代替分录。真正的月度借贷相减超限仍应报错。
+    let rows=monthly::read(&c,&a).unwrap();
+    assert_eq!(rows[0][6],"");
+    assert_eq!(rows[0][7],"");
+    c.execute_batch("INSERT INTO entries(k,code,name,p,firstp,cover,rawp,dr,cr,src,line,qty,unit,price,day,v)
+        VALUES('J','1','现金',202501,202501,202501,'202501',5000000000000000000,-5000000000000000000,2,1,'','','','2025-01-01','1');
+        INSERT INTO flows SELECT * FROM monthly").unwrap();
+    let err = monthly::read(&c, &serde_json::json!({"from":202501,"to":202501,"runningBalance":false})).unwrap_err();
     assert!(err.to_string().contains("超限"));
     for s in [
         "922337203685477.58075",

@@ -86,6 +86,10 @@ pub(crate) fn open_checked(path: &Path, existing: bool) -> Result<Connection, St
         if !matches!(version, Ok(1..=7)) {
             return Err("无法识别账套版本，请核对文件".into());
         }
+        let has_old_entries=check.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')) AND NOT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='row_role')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+        if has_old_entries && check.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H'))",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+            return Err("旧账未保存逐行核算依据，请保留原库，用新版清洗成果另建账套。".into());
+        }
         upgrade = version.unwrap() < 7;
     }
     let mut db = Connection::open(path).map_err(|e| e.to_string())?;
@@ -122,6 +126,17 @@ fn handoff_columns(c: &Connection) -> Checked<()> {
         ALTER TABLE entries ADD COLUMN preferred TEXT;
         ALTER TABLE entries ADD COLUMN preference_rank INTEGER;",
         )?;
+    }
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='row_role')",[],|r|r.get::<_,bool>(0))?{
+        c.execute_batch("ALTER TABLE entries ADD COLUMN row_role TEXT;
+            ALTER TABLE entries ADD COLUMN parent_code TEXT;
+            ALTER TABLE entries ADD COLUMN scope_group TEXT;
+            ALTER TABLE entries ADD COLUMN coverage TEXT;
+            ALTER TABLE entries ADD COLUMN origin TEXT;
+            ALTER TABLE entries ADD COLUMN level_basis TEXT;
+            ALTER TABLE entries ADD COLUMN parent_state TEXT;
+            ALTER TABLE entries ADD COLUMN original_sides TEXT;
+            ALTER TABLE entries ADD COLUMN gap TEXT;")?;
     }
     Ok(())
 }

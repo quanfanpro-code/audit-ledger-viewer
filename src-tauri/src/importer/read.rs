@@ -1,3 +1,5 @@
+#[path="成品核验.rs"]
+mod check;
 use anyhow::{bail, ensure, Context, Result};
 use calamine::{open_workbook_auto, Data, DataType, Reader, SheetType, SheetVisible};
 use regex::Regex;
@@ -70,6 +72,12 @@ pub(crate) fn read_book(path: &Path, batch: bool) -> Result<Vec<Sheet>> {
                     .map(|m| (m.name.clone(), m.visible != SheetVisible::Visible))
                     .collect();
                 let hidden_count = sheets.iter().filter(|(_, h)| *h).count();
+                let protocol=sheets.iter().any(|(n,_)|n=="账表说明");
+                for (n,hidden) in &sheets {
+                    if matches!(n.as_str(),"账表行标识"|"行口径"|"账表说明"){
+                        ensure!(*hidden && protocol,"清洗成品须保留完整隐藏页");
+                    }
+                }
                 let mut checks = false;
                 for (sheet, hidden) in sheets {
                     let reserved = matches!(
@@ -107,6 +115,22 @@ pub(crate) fn read_book(path: &Path, batch: bool) -> Result<Vec<Sheet>> {
                         out.push(source);
                         continue;
                     };
+                    if protocol && matches!(sheet.as_str(),"账表说明"|"账表行标识"|"行口径"|"余额表"){
+                        ensure!((y,x)==(0,0),"成品行列偏移，请重新生成");
+                        for (i,row) in data.rows().enumerate().skip(1){
+                            for (j,v) in row.iter().enumerate(){
+                                if matches!(v,Data::Empty){continue}
+                                let number=match sheet.as_str(){
+                                    "账表说明" => (j==2 && matches!(i,1|14)) || (j==3 && row[0].to_string()=="列角色"),
+                                    "账表行标识"=>matches!(j,0|2|6),
+                                    "行口径"=>j==0,
+                                    _=>matches!(j,4..=10),
+                                };
+                                ensure!(if number {matches!(v,Data::Int(_)|Data::Float(_))} else {matches!(v,Data::String(_))},
+                                    "{sheet} 第{}行第{}列类型不符",i+1,j+1);
+                            }
+                        }
+                    }
                     let mut rows = vec![vec![]; y as usize];
                     for row in data.rows() {
                         let mut cells = vec![String::new(); x as usize];
@@ -165,22 +189,15 @@ pub(crate) fn read_book(path: &Path, batch: bool) -> Result<Vec<Sheet>> {
                     }
                 }
                 if let Some(note) = out.iter().find(|s| s.sheet == "账表说明") {
-                    let h = if out.iter().filter(|s| !s.optional).count() == 1
-                        && (!trace_present || trace_valid)
-                    {
-                        Handoff::parse(note.rows.clone(), &out[0], trace_present).ok()
-                    } else {
-                        None
-                    };
-                    if let Some(h) = h {
-                        out[0].handoff = Some(h);
-                        out.retain(|s| !matches!(s.sheet.as_str(), "账表说明" | "原始辅助余额"));
-                    } else {
-                        for main in out.iter_mut().filter(|s| !s.optional) {
-                            main.notice
-                                .push_str("账表说明不匹配，已按普通表读取，请核对列。");
-                        }
+                    ensure!(out.iter().filter(|s|!s.optional).count()==1 && (!trace_present || trace_valid),"成品表结构有误");
+                    let mut h=Handoff::parse(note.rows.clone(),&out[0],trace_present)?;
+                    if out[0].sheet=="余额表"{
+                        h.identities=check::verify(&out,note,h.meta["金额精度"].parse()?)?;
                     }
+                    out[0].handoff=Some(h);
+                    out.truncate(1);
+                } else if protocol{
+                    bail!("无法读取账表说明，不能按普通表导入");
                 }
                 return Ok(out);
             }
@@ -432,6 +449,8 @@ fn markup(text: &str, file: &str) -> Result<Vec<Sheet>> {
 use std::collections::BTreeMap;
 #[derive(Serialize, Deserialize, Default)]
 pub struct Handoff {
+    #[serde(default)]
+    pub identities: Vec<Vec<String>>,
     pub meta: BTreeMap<String, String>,
     pub fields: Vec<String>,
     pub choices: BTreeMap<String, (String, String)>,
@@ -442,12 +461,12 @@ impl Handoff {
         let err = "账表说明与原表不一致，请重新生成成品";
         let header = s.rows.first().context(err)?;
         ensure!(
-            rows.len() >= 17 + header.len()
+            rows.len() >= 19 + header.len()
                 && rows.iter().all(|r| r.len() == 4)
                 && rows[0] == ["区块", "键", "值", "备注"],
             "{err}"
         );
-        for (key,r) in "协议版本 来源工具 表类型 公司名称 公司编码 账簿名称 年度 起始期间 截止期间 发生额口径 含调整期 调整期范围 主辅判定 金额精度 主表工作表 原始辅助余额表".split_whitespace().zip(&rows[1..]){
+        for (key,r) in "协议版本 来源工具 表类型 公司名称 公司编码 账簿名称 年度 起始期间 截止期间 发生额口径 含调整期 调整期范围 主辅判定 金额精度 主表工作表 原始辅助余额表 币种 生成批次".split_whitespace().zip(&rows[1..]){
  ensure!(r[0]=="元信息"&&r[1]==key,"{err}");
  h.meta.insert(key.into(),r[2].clone());
  }
@@ -455,7 +474,7 @@ impl Handoff {
         let j = s.sheet == "序时账";
         let basis = m["发生额口径"].as_str();
         ensure!(
-            m["协议版本"] == "1"
+            m["协议版本"] == "2" && !m["币种"].is_empty() && !m["生成批次"].is_empty()
                 && m["来源工具"] == "ledger-cleaner"
                 && m["主表工作表"] == s.sheet
                 && m["表类型"] == if j { "序时账" } else { "科目余额表" }
@@ -471,7 +490,7 @@ impl Handoff {
             } else {
                 s.sheet == "余额表"
                     && matches!(basis, "" | "年度累计" | "本期发生" | "双组口径")
-                    && matches!(m["主辅判定"].as_str(), "科目级次列" | "无级次列")
+                    && m["主辅判定"]=="行标识"
             },
             "{err}"
         );
@@ -491,9 +510,9 @@ impl Handoff {
         for token in m["调整期范围"].split(',').filter(|_| m["含调整期"] == "是") {
             ensure!(
                 token == "年末调整"
-                    || token.len() == 6
-                        && token.bytes().all(|v| v.is_ascii_digit())
-                        && &token[4..] > "12"
+                    || token.get(..4).is_some_and(|y|matches!(y.parse::<i64>(),Ok(1900..=2199)))
+                        && (matches!(&token[4..],"AA"|"年末调整")
+                            || token.len()==6 && token.bytes().all(|v|v.is_ascii_digit()) && &token[4..]>"12")
                         && (m["年度"].is_empty()
                             || (&token[..4] >= years[0] && &token[..4] <= years[years.len() - 1])),
                 "{err}"
@@ -501,15 +520,15 @@ impl Handoff {
         }
         for p in [start, end].into_iter().filter(|p| !p.is_empty()) {
             ensure!(
-                p.len() == 6
-                    && p.bytes().all(|c| c.is_ascii_digit())
-                    && &p[4..] != "00"
+                p.get(..4).is_some_and(|y|matches!(y.parse::<i64>(),Ok(1900..=2199)))
+                    && (p.len()==6 && p.bytes().all(|c|c.is_ascii_digit()) && &p[4..]!="00"
+                        || matches!(&p[4..],"AA"|"年末调整") && m["调整期范围"].split(',').any(|s|s==p))
                     && (m["年度"].is_empty() || m["年度"].contains(&p[..4])),
                 "{err}"
             );
         }
         let current = basis == "本期发生"
-            || basis == "双组口径" && rows.get(23).is_some_and(|r| r[2] == "本期借");
+            || basis == "双组口径" && rows.get(25).is_some_and(|r| r[2] == "本期借");
         let fixed = if j {
             "日期 凭证类型 凭证号 摘要 科目编码 科目名称 借方金额 贷方金额 主辅助编码 主辅助名称 一级编码 一级科目 期间"
         } else if current {
@@ -518,7 +537,7 @@ impl Handoff {
             "科目编码 科目名称 主辅助编码 主辅助名称 期初借 期初贷 累计借 累计贷 期末借 期末贷 科目级次"
         };
         let mut fixed = fixed.split_whitespace();
-        for (i, (col, r)) in header.iter().zip(&rows[17..]).enumerate() {
+        for (i, (col, r)) in header.iter().zip(&rows[19..]).enumerate() {
             ensure!(
                 r[0] == "列角色" && &r[1] == col && r[3] == (i + 1).to_string(),
                 "{err}"
@@ -558,7 +577,7 @@ impl Handoff {
         }
         ensure!(fixed.next().is_none(), "{err}");
         let mut last = "";
-        for r in &rows[17 + header.len()..] {
+        for r in &rows[19 + header.len()..] {
             ensure!(
                 r[0] == "科目主辅助"
                     && r[1].as_str() > last

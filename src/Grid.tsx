@@ -14,6 +14,9 @@ import {
 
 type CarrySource = { label: string; src: string; line: string }
 export type RecordRow = string[] & {
+  ancestors?: string[]
+  originalSides?: string[]
+  sourceLines?: number[]
   raw?: RecordRow
   index?: number
   hasChildren?: boolean
@@ -139,6 +142,17 @@ const Row = memo(function Row({
                       ['opening', 'closing'].includes(fields[j]))),
               )
             : undefined
+        const evidence = data?.raw ?? data
+        const sides = evidence?.originalSides
+        const details = [
+          code && subject ? account.path(code, subject) : (money?.title ?? raw),
+          ...(sides && (subject || fields[j] === 'opening' || fields[j] === 'closing')
+            ? [`原表期初借 ${sides[0]}，贷 ${sides[1]}\n发生额借 ${sides[2]}，贷 ${sides[3]}\n原表期末借 ${sides[4]}，贷 ${sides[5]}`]
+            : []),
+          ...(evidence?.sourceLines?.length && (subject || fields[j] === 'dims')
+            ? ['来源行号 ' + evidence.sourceLines.join('、')]
+            : []),
+        ]
         const marked = rects.some(
           ([a, b, c, d]) => a <= i && i <= c && b <= j && j <= d,
         )
@@ -160,11 +174,7 @@ const Row = memo(function Row({
                     ? 'direction'
                     : ''
             }
-            title={
-              code && subject
-                ? account.path(code, subject)
-                : (money?.title ?? raw)
-            }
+            title={details.filter(Boolean).join('\n') || undefined}
           >
             {(data && render?.(data, fields[j])) ??
               money?.text ??

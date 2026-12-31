@@ -152,7 +152,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                         let report = crate::reports::run(
                             c,
                             &json!({
-                                "from":n, "to":n, "readOnly":true, "reclass":a["reclass"]
+                                "from":n, "to":n, "readOnly":true, "monthlyJournal":true, "reclass":a["reclass"]
                             }),
                         )?;
                         for &k in &codes {
@@ -176,7 +176,7 @@ pub fn run(c: &mut Connection, a: &Value) -> Result<Value> {
                 raw[7].as_str().unwrap_or_default(),
                 now.count
             ]);
-            let key = json!([p, code, a["reclass"]]).to_string();
+            let key = json!([p, code, a["reclass"], "逐笔发生"]).to_string();
             if crate::db::saved::write(c, "趋势", &key, basis, p, &values).is_err() {
                 failed = true;
             }
@@ -244,7 +244,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
         periods.push(p);
         if a["trend"] == true {
             for code in &codes {
-                let key = json!([p, code, a["reclass"]]).to_string();
+                let key = json!([p, code, a["reclass"], "逐笔发生"]).to_string();
                 if let Some(x) =
                     crate::db::saved::read::<[String; 8]>(c, "趋势", &key, &trend_basis)
                 {
@@ -252,7 +252,7 @@ pub fn read(c: &Connection, a: &Value) -> Result<Value> {
                 }
             }
         }
-        let key = json!([p, aux, a["exactAux"], a["runningBalance"]]).to_string();
+        let key = json!([p, aux, a["exactAux"], a["runningBalance"], "逐笔发生"]).to_string();
         let data = if let Some(rows) =
             crate::db::saved::read::<Vec<(bool, Value)>>(c, kind, &key, &basis)
         {
@@ -366,7 +366,7 @@ pub fn save_trends(c: &Connection, a: &Value) -> Result<Value> {
     let rows: Vec<(i64, String, [String; 8])> = serde_json::from_value(a["rows"].clone())?;
     let tx = c.unchecked_transaction()?;
     for (p, code, values) in rows {
-        let key = json!([p, code, a["reclass"]]).to_string();
+        let key = json!([p, code, a["reclass"], "逐笔发生"]).to_string();
         crate::db::saved::write(&tx, "趋势", &key, &basis, p, &values)?;
     }
     tx.commit()?;

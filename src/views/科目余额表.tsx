@@ -325,7 +325,7 @@ export function accountCell(
       if (item.index == null) continue
       const key = item[0]
       if (
-        isChildCode(key, code) ||
+        (r.raw?.ancestors?.includes(key) ?? isChildCode(key, code)) ||
         (q.levelMode === 'upto' &&
           +item.raw![info.colKeys!.indexOf('level')] < q.level)
       )

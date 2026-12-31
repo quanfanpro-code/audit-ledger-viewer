@@ -603,17 +603,17 @@ fn verified_idle(c: &Connection, from: i64, to: i64) -> Result<Vec<Vec<String>>>
       AND b.included='[]' AND b.cover<=b.p AND (b.dr IS NOT NULL OR b.cr IS NOT NULL)
       AND a.d=ifnull(b.dr,0) AND a.t=ifnull(b.cr,0)
       AND NOT EXISTS(SELECT 1 FROM flows WHERE p BETWEEN {stop}+1 AND {year}+99)
-      AND NOT EXISTS(SELECT 1 FROM entries x WHERE x.k='B' AND x.p=b.p AND x.code>b.code AND x.code<b.code||char(1114111) AND is_child_code(b.code,x.code))"))
+      AND NOT EXISTS(SELECT 1 FROM entries x WHERE x.k='B' AND x.p=b.p AND ((x.row_role IS NOT NULL AND x.parent_code=b.code AND x.firstp=b.firstp AND x.rawp=b.rawp) OR (x.row_role IS NULL AND x.code>b.code AND x.code<b.code||char(1114111) AND is_child_code(b.code,x.code))))"))
 }
 // 上级不再参与加总，但仍是独立的控制数。逐层核对，避免两边同时漏行而仍然平衡。
-fn check_children(rows: &[Vec<String>], warnings: &mut BTreeSet<String>) -> Result<()> {
-    let mut seen = BTreeMap::new();
+fn check_children(directory:&balance::Paths,rows: &[Vec<String>], warnings: &mut BTreeSet<String>) -> Result<()> {
+    let seen=rows.iter().enumerate().map(|(i,r)|(r[0].as_str(),i)).collect::<BTreeMap<_,_>>();
     let mut totals = BTreeMap::<usize, [Option<i128>; 4]>::new();
     let amounts = |r: &[String]| -> Result<_> {
         Ok([signed(r, 4)?, amount(&r[6])?, amount(&r[7])?, signed(r, 8)?])
     };
-    for (i, r) in rows.iter().enumerate() {
-        if let Some(j) = balance::ancestors(&r[0])
+    for r in rows {
+        if let Some(j) = balance::path_for(directory,&r[0]).into_iter()
             .rev()
             .find_map(|s| seen.get(s).copied())
         {
@@ -622,7 +622,7 @@ fn check_children(rows: &[Vec<String>], warnings: &mut BTreeSet<String>) -> Resu
                 *sum = sum.zip(n).map(|(x, y)| x + i128::from(y));
             }
         }
-        seen.insert(r[0].as_str(), i);
+
     }
     for (j, sums) in totals {
         let r = &rows[j];
@@ -790,6 +790,10 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     let mut trace = vec![];
     let mut opening_trace = vec![];
     let mut warnings = BTreeSet::new();
+    let unknown:i64=c.query_row("SELECT count(distinct code) FROM entries WHERE k='B' AND parent_state='未知' AND p BETWEEN ? AND ?",[from,to],|r|r.get(0))?;
+    if unknown>0 { warnings.insert(format!("{unknown} 个科目缺少上级依据。仅列现有明细口径，不能认定一级科目完整。")); }
+    let gaps:i64=c.query_row("SELECT count(distinct code) FROM entries WHERE k='H' AND coverage IN ('部分','未知') AND p BETWEEN ? AND ?",[from,to],|r|r.get(0))?;
+    if gaps>0 { warnings.insert(format!("{gaps} 个科目的辅助明细未核平，请核对原表及未分配差额。")); }
     let mut balance_warnings = BTreeSet::new();
     let mut income_warnings = BTreeSet::new();
     let coverage = crate::analysis::report_period(c, a)?;
@@ -920,6 +924,8 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
     for &point in &points {
         let open = point == year || point == from - 1;
         let q = Query {
+            // 经营趋势与原账月度账使用同一批分录，再按映射扣除已确认结转。
+            page: if point==to && from==to && a["monthlyJournal"]==true { "月间".into() } else { String::new() },
             from: if point == to || point == from - 1 {
                 from
             } else {
@@ -945,15 +951,16 @@ fn run_inner(c: &Connection, a: &Value) -> Result<Value> {
         if rows.iter().any(|r| r[13].contains(balance::SOURCE)) {
             warnings.insert(balance::NOTICE.to_owned());
         }
+        let directory=balance::period_paths(c,q.from,q.to)?;
         if point == to {
-            check_children(&rows, &mut balance_warnings)?;
+            check_children(&directory,&rows, &mut balance_warnings)?;
         }
         let mut t = Totals::new();
         let mut raw = Totals::new();
         let mut local = Catalog::new();
         let mut unavailable = BTreeSet::new();
 
-        let parents = balance::parents(rows.iter().map(|r| r[0].as_str()));
+        let parents=rows.iter().flat_map(|r|balance::path_for(&directory,&r[0])).collect::<BTreeSet<_>>();
         for r in &rows {
             let code = &r[0];
             let mut name = &r[1];

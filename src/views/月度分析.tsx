@@ -39,7 +39,7 @@ export const MonthlyView = withPeriods((p) => {
     [year, choose] = useState(last),
     [month, change] = useState(12),
     [first, begin] = useState(years[0].year)
-  const [runningBalance, roll] = useState(false)
+  const [runningBalance, roll] = useState(true)
   const [trend, switchView] = useState(false),
     [line, draw] = useState(false),
     [wide, pivot] = useState(false),
@@ -461,7 +461,7 @@ export const MonthlyView = withPeriods((p) => {
         {trend
           ? '待核时保留原始发生，双击金额查看凭证'
           : runningBalance
-            ? '按分录推算余额，借正贷负'
+            ? '发生额按分录统计，余额从期初滚算，借正贷负'
             : '余额取原表，发生额按分录统计'}
         {items.length > 5 ? ' · 图表仅前五项' : ''}
         {message}

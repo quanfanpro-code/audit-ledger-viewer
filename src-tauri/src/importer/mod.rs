@@ -416,6 +416,14 @@ impl Batch {
         let mut known = true;
         let mut org_code = db::setting(&tx, "公司编码")?;
         ensure!(self.cards.len() == self.sheets.len(), "工作表已改变");
+        let mut batch_keys=std::collections::BTreeMap::new();
+        for handoff in self.sheets.iter().filter_map(|s|s.handoff.as_ref()){
+            let m=&handoff.meta;
+            let id=(&m["公司名称"],&m["账簿名称"],&m["年度"]);
+            if let Some(old)=batch_keys.insert(id,&m["生成批次"]){
+                ensure!(old==&m["生成批次"],"同一账簿同年混入不同生成批次");
+            }
+        }
         let mut first_error = None;
         for (i, (s, card)) in self.sheets.iter().zip(&mut self.cards).enumerate() {
             card.error.clear();
@@ -479,7 +487,7 @@ impl Batch {
                 (self.org, self.book, org_code) = before;
                 card.error = message(&e);
                 let why = format!("{} / {}：{}", s.file, s.sheet, card.error);
-                if card.error.contains(MIX) || e.is::<rusqlite::Error>() {
+                if s.handoff.is_some() || card.error.contains(MIX) || e.is::<rusqlite::Error>() {
                     anyhow::bail!(why);
                 }
                 first_error.get_or_insert(why);
@@ -541,6 +549,31 @@ impl Batch {
             }
         }
         let duplicates = self.versions(&tx)?;
+        {
+            tx.execute_batch("CREATE INDEX temp.stage_source ON stage(src,line)")?;
+            let mut save=tx.prepare("UPDATE stage SET row_role=?,parent_code=?,scope_group=?,coverage=?,origin=?,level_basis=?,parent_state=?,original_sides=?,gap=? WHERE src=? AND line=? AND k=?")?;
+            for (index,s) in self.sheets.iter().enumerate(){
+                if let Some(h)=&s.handoff{
+                    for (i,r) in h.identities.iter().enumerate().skip(1){
+                        let kind=if r[0]=="科目汇总"{"B"}else{"H"};
+                        let mut sides=String::new();
+                        if !r[8].is_empty(){
+                            let mut values:[i64;6]=serde_json::from_str(&r[8])?;
+                            let precision:u32=h.meta["金额精度"].parse()?;
+                            for v in &mut values{
+                                let scaled=i128::from(*v)*10000;
+                                let base=10i128.pow(precision);
+                                ensure!(scaled%base==0,"原始双边金额无法无损保存");
+                                *v=i64::try_from(scaled/base)?;
+                            }
+                            sides=serde_json::to_string(&values)?;
+                        }
+                        let n=save.execute(rusqlite::params![r[0],r[1],r[3],r[4],r[5],r[6],r[7],sides,r[9],-(index as i64+1),i+1,kind])?;
+                        ensure!(n==1,"{} 第{}行未唯一写入，已停止建账",s.file,i+1);
+                    }
+                }
+            }
+        }
         // 只补同一来源、同一口径的级次明细。已列主行（包括零余额）始终优先。
         let sources = self
             .cards

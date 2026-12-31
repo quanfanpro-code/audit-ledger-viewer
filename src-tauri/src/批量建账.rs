@@ -492,6 +492,43 @@ fn generate(files: &[PathBuf], target: &Path) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "只接受外部指定的独立输入及全新输出目录"]
+    fn 新版全户核验() -> Result<()> {
+        let src=PathBuf::from(std::env::var("CLEAN_SOURCE")?);
+        let dest=PathBuf::from(std::env::var("CHECK_OUTPUT")?);
+        fs::create_dir(&dest)?;
+        let mut folders=entries(&src)?;
+        folders.retain(|d|d.is_dir());
+        ensure!(!folders.is_empty(),"没有分户目录");
+        let mut failures=0;
+        for d in folders {
+            let title=name(&d)?;
+            let files=entries(&d)?.into_iter().filter(|p|supported(p)).collect::<Vec<_>>();
+            let run=||->Result<()> {
+                let mut balances=0;
+                let mut journals=0;
+                for f in &files{
+                    let sheets=read::read_book(f,true)?;
+                    ensure!(sheets.len()==1 && sheets[0].handoff.is_some(),"成品必须校验身份");
+                    let n=sheets[0].rows.len()-1;
+                    if sheets[0].sheet=="余额表"{balances+=n}else{journals+=n}
+                }
+                let target=dest.join(format!("{title}.auditbook"));
+                let report=generate(&files,&target)?;
+                ensure!(report["ok"]==true && report["note"]=="","{report}");
+                let c=db::open(&target).map_err(anyhow::Error::msg)?;
+                let actual:(usize,usize)=c.query_row("SELECT count(*) FILTER(WHERE k IN ('B','H')),count(*) FILTER(WHERE k='J') FROM entries",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                ensure!((balances,journals)==actual,"期望 {balances} {journals} 实际 {actual:?}");
+                println!("通过 {title} {balances} {journals}");
+                Ok(())
+            };
+            if let Err(e)=run(){println!("失败 {title} {e:#}");failures+=1;}
+        }
+        ensure!(failures==0,"{failures} 户失败");
+        Ok(())
+    }
+
+    #[test]
     fn 批量建账_散表按单位账簿分组且不猜测() -> Result<()> {
         let root = sample();
         let unit = root.join("甲目录");

@@ -565,7 +565,7 @@ pub fn stage(
     // 只在整表能区分主辅时使用级次，绝不逐行回退。
     let by_level = card.kind == "B"
         && if let Some(h) = &s.handoff {
-            h.meta["主辅判定"] == "科目级次列"
+            h.meta["主辅判定"] == "行标识"
         } else {
             map.get("科目级次").is_some_and(|&j| {
                 let mut seen = [false; 2];
@@ -696,15 +696,16 @@ pub fn stage(
                     if detail {
                         let (lo, hi) = (&h.meta["起始期间"], &h.meta["截止期间"]);
                         ensure!(
-                            lo.is_empty() || (&p.to_string() >= lo && &p.to_string() <= hi),
+                            p%100>12 || lo.is_empty() || (&p.to_string() >= lo && &p.to_string() <= hi),
                             "期间与账表说明不符"
                         );
                         if p % 100 > 12 {
                             let range = &h.meta["调整期范围"];
                             ensure!(
                                 h.meta["含调整期"] == "是"
-                                    && range.split(',').any(|s| s == rawp
-                                        || rawp.strip_prefix(&format!("{}-", p / 100)) == Some(s)),
+                                    && range.split(',').any(|s| s == rawp || (p%100<99 && s==p.to_string())
+                                        || rawp.strip_prefix(&format!("{}-", p / 100)) == Some(s)
+                                        || rawp.split_once('-').is_some_and(|(y,k)| s.strip_prefix(y)==Some(k))),
                                 "调整期与账表说明不符"
                             );
                         }
@@ -744,6 +745,7 @@ pub fn stage(
                     (k.ends_with("借") || k.ends_with("贷") || k.ends_with("金额"))
                         && high_precision(cell(*j))
                 });
+                ensure!(s.handoff.is_none() || !precise,"科目 {} 原始金额超过四位小数，不能无损入库",get("科目编码"));
                 let amt = |key: &str| amount(get(key));
                 let pair = |l: &str, r: &str| -> Result<_> { Ok((amt(l)?, amt(r)?)) };
                 let side = direction(get("方向"))?;
@@ -772,7 +774,9 @@ pub fn stage(
                     bal("期初")?.or(if month == 1 { bal("年初")? } else { None })
                 };
                 let k = if card.kind == "B"
-                    && if by_level {
+                    && if let Some(h)=&s.handoff {
+                        h.identities.get(i).context("缺少余额行标识")?[0]!="科目汇总"
+                    } else if by_level {
                         get("科目级次").is_empty()
                     } else {
                         !values.is_empty()
@@ -976,7 +980,7 @@ pub fn stage(
                         reference,
                         "",
                         "",
-                        if detail { "" } else { level },
+                        if detail { "" } else { s.handoff.as_ref().map_or(level,|h|h.identities[i][2].as_str()) },
                         rawp,
                         included,
                         by_level,

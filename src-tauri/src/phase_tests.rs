@@ -91,7 +91,9 @@ fn 四位取偶与投票边界和超时() {
         out.len()
     );
     assert_eq!(out.len(), 3000);
-    assert!(out.iter().any(|e| e.why.contains("超时")));
+    // 快速机器有可能在 200 毫秒内完成。用已到期的预算稳定覆盖超时分支。
+    assert!(out.iter().all(|e| e.why.contains("待核")));
+    assert!(split(&large,0).iter().all(|e| e.why.contains("超时")));
     assert_eq!(
         subset(
             &[4, 4, 4, 6],

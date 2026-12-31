@@ -1,4 +1,6 @@
 use super::*;
+#[path="核算验收.rs"]
+mod scopes;
 #[path = "任意调整期测试.rs"]
 mod adjustments;
 #[path = "business_tests.rs"]
