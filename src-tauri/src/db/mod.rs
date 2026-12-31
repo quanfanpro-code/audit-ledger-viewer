@@ -79,18 +79,7 @@ pub(crate) fn open_checked(path: &Path, existing: bool) -> Result<Connection, St
     if existing {
         let check = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
-        let version = check.query_row("SELECT version FROM schema_version WHERE id=1", [], |r| {
-            r.get::<_, i64>(0)
-        });
-        // WAL 会持久改写文件头，先拒绝不支持的版本。
-        if !matches!(version, Ok(1..=7)) {
-            return Err("无法识别账套版本，请核对文件".into());
-        }
-        let has_old_entries=check.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')) AND NOT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='row_role')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
-        if has_old_entries && check.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H'))",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
-            return Err("旧账未保存逐行核算依据，请保留原库，用新版清洗成果另建账套。".into());
-        }
-        upgrade = version.unwrap() < 7;
+        upgrade = check_existing(&check)?;
     }
     let mut db = Connection::open(path).map_err(|e| e.to_string())?;
     // 1.6.8 同样使用第七版表结构。首次按新口径刷新前也留一份校验通过的账套。
@@ -108,6 +97,55 @@ pub(crate) fn open_checked(path: &Path, existing: bool) -> Result<Connection, St
         migrate(&mut db, upgrade).map_err(|e| format!("账套初始化失败，请检查文件及版本。{e}"))?;
     } else {
         refresh_book(&mut db).map_err(|e| format!("账套辅助维度、结转或体检核对失败。{e}"))?;
+    }
+    Ok(db)
+}
+
+fn check_existing(check: &Connection) -> Result<bool, String> {
+    let version = check.query_row("SELECT version FROM schema_version WHERE id=1", [], |r| {
+        r.get::<_, i64>(0)
+    });
+    // WAL 会持久改写文件头，先拒绝不支持的版本。
+    if !matches!(version, Ok(1..=7)) {
+        return Err("无法识别账套版本，请核对文件".into());
+    }
+    let has_old_entries=check.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')) AND NOT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='row_role')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+    if has_old_entries && check.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE k IN ('B','H'))",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+        return Err("旧账未保存逐行核算依据，请保留原库，用新版清洗成果另建账套。".into());
+    }
+    Ok(version.unwrap() < 7)
+}
+
+// 只在获取了禁止写入和替换的 Windows 句柄后，才可跳过 SQLite 的旁文件和锁操作。
+pub(crate) fn cli_snapshot(path: &Path) -> Checked<Connection> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use rusqlite::OpenFlags as Flags;
+    ensure!(path.is_absolute() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("auditbook")), "请指定账套的完整路径");
+    let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)
+        .map_err(|e| anyhow::anyhow!("账套正被写入或无法读取，请关闭后重试。{e}"))?;
+    ensure!(hold.metadata()?.is_file(), "请选择账套文件");
+    for ext in ["-wal", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(ext);
+        match std::fs::metadata(side) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(m) => ensure!(m.len() == 0, "存在尚未合并的账套日志，请在桌面版正常关闭账套后重试"),
+        }
+    }
+    let mut uri = tauri::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("无法识别账套路径"))?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let src = Connection::open_with_flags(uri.as_str(), Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_URI)?;
+    let upgrade = check_existing(&src).map_err(anyhow::Error::msg)?;
+    let mut db = Connection::open("")?;
+    rusqlite::backup::Backup::new(&src, &mut db)?.run_to_completion(512, std::time::Duration::from_millis(5), None)?;
+    drop(src);
+    drop(hold);
+    resources::tune(&db, 1)?;
+    if upgrade {
+        migrate(&mut db, true)?;
+    } else {
+        refresh_book(&mut db)?;
     }
     Ok(db)
 }

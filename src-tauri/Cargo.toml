@@ -1,6 +1,6 @@
 [package]
 name = "audit-ledger-viewer"
-version = "2.1.5"
+version = "2.2.0"
 edition = "2021"
 
 [build-dependencies]
@@ -14,7 +14,7 @@ custom-protocol = ["tauri/custom-protocol"]
 sha2 = "0.11"
 rfd = { version = "0.15", default-features = false }
 tauri = { version = "2", features = [] }
-rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 anyhow = "1"

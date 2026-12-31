@@ -21,6 +21,9 @@ mod 界面契约测试;
 use tauri::{Manager, WebviewWindowBuilder};
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--cli") {
+        std::process::exit(workspace::cli::run(std::env::args_os().skip(2).collect()));
+    }
     tauri::Builder::default()
         .setup(|app| {
             // 用户目录不可写时，便携版改在程序旁保存 WebView2 缓存。

@@ -1829,7 +1829,7 @@ test('七轮07 项目筛选后双击按二月原凭证联查并可返回和清�
     await cell.dblclick()
     await page.waitForFunction(() => view.q.page === '辅助明细')
     const q = await page.evaluate(() => calls.findLast(x => x.op === 'query' && x.a.q.page === '辅助明细').a.q)
-    assert.deepEqual([q.dimFilters ?? [], q.auxPeriodKeys, q.side], [[], [[202502, '客户:甲']], '贷'])
+    assert.deepEqual([q.dimFilters ?? [], q.auxPeriodKeys, q.side], [[['项目', 'A']], [[202502, '客户:甲']], '贷'])
     await page.getByText('‹ 返回', { exact: true }).click()
     await cell.waitFor()
     assert.deepEqual(await page.evaluate(() => view.q.dimFilters), [['项目', 'A']])

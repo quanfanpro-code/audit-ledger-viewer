@@ -22,6 +22,8 @@ use tauri::{Manager, State};
 mod batch;
 #[path = "账套窗口.rs"]
 mod windows;
+#[path = "后台查账.rs"]
+pub(crate) mod cli;
 #[test]
 fn 账套窗口_占用保护与失败保留原账() -> Result<()> {
     let dir = std::env::current_dir()?.join(format!(
