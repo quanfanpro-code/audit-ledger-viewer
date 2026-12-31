@@ -505,6 +505,41 @@ fn 原貌_零净额双边不隐藏且合计保留原方向(){
 }
 
 #[test]
+fn 跨年核实_筛选按当年组合核对不补历史产品() {
+    let mut c = fresh();
+    let mut journal = String::from("日期,凭证号,科目编码,科目名称,借方,贷方,客户,项目");
+    for year in [2024, 2025] {
+        for m in 1..=12 {
+            journal.push_str(&format!("
+{year}{m:02}01,1,9001,其他,1,0,乙,"));
+        }
+    }
+    journal.push_str("
+20241101,2,1122,往来,6,0,甲,
+20250201,3,1122,往来,0,3,甲,新");
+    save(&mut c, vec![sheet("余额","期间,科目编码,科目名称,科目级次,客户,项目,期初余额,借方发生额,贷方发生额,期末余额
+202412,1122,往来,1,,,9,6,0,15
+202412,1122,往来,,甲,,9,6,0,15
+202512,1122,往来,1,,,15,0,3,12
+202512,1122,往来,,甲,,15,0,0,15
+202512,1122,往来,,甲,新,0,0,3,-3"), sheet("序时账",&journal)]);
+    c.execute("UPDATE entries SET firstp=p-11 WHERE k IN ('B','H')",[]).unwrap();
+    let run = |q: Value| db::balance::party_cross_summary(&c,&q).unwrap();
+    let q = json!({"party":"甲","from":202410,"to":202505});
+    let v=run(q.clone());
+    assert_eq!(v["flowComplete"],true,"{v}");
+    assert_eq!(v["openingComplete"],true,"{v}");
+    assert_eq!(v["openingDr"],"9.00");
+    assert_eq!(v["dr"],"6.00");
+    assert_eq!(v["cr"],"3.00");
+    let sub=run(json!({"party":"甲","from":202410,"to":202505,"dimFilters":[["项目","新"]]}));
+    assert_eq!(sub["openingComplete"],false,"{sub}");
+    assert_eq!(sub["flowComplete"],false,"{sub}");
+    c.execute("UPDATE entries SET dr=dr+10000 WHERE k='J' AND code='1122' AND p=202411",[]).unwrap();
+    assert_eq!(run(q)["flowComplete"],false);
+}
+
+#[test]
 fn 原貌_只取起止时点双边且保留同向负数() {
     let mut c=fresh();
     let balances=||sheet("余额","期间,科目编码,科目名称,科目级次,客户,期初余额,借方发生额,贷方发生额,期末余额
@@ -528,6 +563,7 @@ fn 原貌_只取起止时点双边且保留同向负数() {
     let mut c=fresh();
     save(&mut c,vec![balances(),sheet("序时账",&journal)]);
     assert_eq!(scalar(&c,"select count(distinct p) from flows"),24);
+    c.execute("update entries set firstp=p-11 where k='B'",[]).unwrap();
     c.execute("update entries set firstp=p-11,original_sides='[30000,50000,0,0,30000,50000]' where k='H'",[]).unwrap();
     assert!(sets(&c,"select evidence from issues where item='年初冲突' and code='1122'").unwrap().is_empty());
     let evidence = db::balance::build(&c,&Query{page:"跨科目汇总".into(),from:202503,to:202606,level:99,dim_filters:vec![("@party".into(),"甲".into())],..Default::default()},true).unwrap();
@@ -536,6 +572,13 @@ fn 原貌_只取起止时点双边且保留同向负数() {
     let v=db::balance::party_cross_summary(&c,&json!({"party":"甲","from":202503,"to":202606})).unwrap();
     assert_eq!(v["closingDr"],"3.00","{v}");
     assert_eq!(v["openingCr"],"5.00","{v}");
+    assert_eq!(v["flowComplete"],true,"{v}");
+    assert_eq!(v["dr"],"0.00","{v}");
+    assert_eq!(v["cr"],"0.00","{v}");
+    c.execute("UPDATE flows SET p=202402 WHERE p=202505",[]).unwrap();
+    c.execute("UPDATE entries SET p=202402 WHERE p=202505",[]).unwrap();
+    let missing=db::balance::party_cross_summary(&c,&json!({"party":"甲","from":202503,"to":202606})).unwrap();
+    assert_eq!(missing["flowComplete"],false);
     let table=query(&c,&Query{page:"辅助余额".into(),balance_mode:"辅助汇总".into(),from:202501,to:202612,..Default::default()}).unwrap();
     assert!(!table.row_meta.is_empty());
     for meta in table.row_meta.values() {
