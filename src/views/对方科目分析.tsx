@@ -78,25 +78,31 @@ function AccountPicker({
   onChange: (code: string) => void
 }) {
   const [opened, show] = useState(false),
+    [showSub, setShowSub] = useState(false),
     [query, search] = useState(''),
     [index, point] = useState(0)
   const trigger = useRef<HTMLButtonElement>(null)
   const options = useRef<HTMLDivElement>(null)
   const label = ([code, name]: string[]) => directory.label(code, name)
   const selected = items.find((r) => r[0] === value)
+  const pool = useMemo(() => {
+    if (showSub) return items
+    const top = items.filter((r) => (r[2] ? r[2] === '1' : !directory.root(r[0])))
+    return top.length ? top : items
+  }, [items, showSub, directory])
   const matches = useMemo(
     () =>
-      items.filter((r) =>
+      pool.filter((r) =>
         [r[0], r[1], directory.raw(r[0]), label(r)]
           .join(' ')
           .toLowerCase()
           .includes(query.trim().toLowerCase()),
       ),
-    [items, query, directory],
+    [pool, query, directory],
   )
   useEffect(() => {
     options.current?.children[index]?.scrollIntoView({ block: 'nearest' })
-  }, [index, opened, query])
+  }, [index, opened, query, showSub])
   function finish(row?: string[]) {
     if (row) onChange(row[0])
     show(false)
@@ -129,6 +135,13 @@ function AccountPicker({
               maxHeight: innerHeight - box.bottom - 12,
             }}
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                e.stopPropagation()
+                finish()
+              }
+            }}
           >
             <input
               autoFocus
@@ -166,6 +179,18 @@ function AccountPicker({
                   )
               }}
             />
+            <label className="subject-opt">
+              <input
+                type="checkbox"
+                checked={showSub}
+                onChange={(e) => {
+                  setShowSub(e.target.checked)
+                  point(0)
+                }}
+              />
+              <span>显示明细科目</span>
+              <small>{matches.length} 项</small>
+            </label>
             <div ref={options} className="book-list" role="listbox">
               {matches.map((r, i) => (
                 <button
@@ -212,19 +237,29 @@ export function Opponent(p: Props) {
       const tabId = p.tabId + '-list',
         info = await call<Info>('query', {
           tabId,
-          q: { page: '余额', level: 99 },
+          q: {
+            page: '余额',
+            level: 99,
+            idle: true,
+            ...(from ? { from } : {}),
+            ...(to ? { to } : {}),
+          },
         })
       const a = await readAll(tabId, info)
       if (live) {
         set(a)
-        choose((x) => x || a[0]?.[0] || '')
+        choose((x) =>
+          x && a.some((r) => r[0] === x)
+            ? x
+            : (a.find((r) => !r[2] || r[2] === '1')?.[0] ?? a[0]?.[0] ?? ''),
+        )
       }
     }
     list().catch((e) => live && warn(String(e)))
     return () => {
       live = false
     }
-  }, [p.revision, p.visible])
+  }, [p.revision, p.visible, from, to])
   useEffect(() => {
     if (!p.visible || !code) return
     let live = true

@@ -57,7 +57,14 @@ before(async () => {
         root.render(<>{queries.map((q,i)=><Pane key={i} i={i} initial={q}/>)}</>)
       }
       import {Pane as LedgerPane,BookAccounts,blank,fresh,makeTab} from './src/Workspace'
-      function Pane(props){return <BookAccounts book={props.book}><LedgerPane {...props}/></BookAccounts>}
+      import { Display, useDisplay } from './src/偏好'
+      function Pane(props){
+        const prefs = useDisplay()
+        const content = <BookAccounts book={props.book}><LedgerPane {...props}/></BookAccounts>
+        return window.selectionPrefs
+          ? <Display.Provider value={{...prefs,...window.selectionPrefs}}>{content}</Display.Provider>
+          : content
+      }
       window.stageView=(name,periods,years)=>{
         window.calls=[]
         window.link=null
@@ -223,6 +230,14 @@ before(async () => {
               total: items.length,
             }
           }
+          if (op === 'stats') {
+            const [[, col, , end]] = a.rects
+            if (col !== 5) return { count: end - col + 1, numbers: 0, amount4: null }
+            return {
+              count: 1, numbers: 1,
+              amount4: { sum: '600000', min: '600000', max: '600000', numbers: 1 },
+            }
+          }
           if (op === 'partyCrossSummary')
             return {
               rows: [
@@ -230,6 +245,10 @@ before(async () => {
                   code: '1122',
                   name: '应收',
                   dims: '客户:甲',
+                  openingDr: '100000000000000.0003',
+                  openingCr: '-0.0002',
+                  dr: '20.00',
+                  cr: '-20.00',
                   closingDr: '100.00',
                   closingCr: '0.00',
                 },
@@ -1217,6 +1236,124 @@ test('F11 旧精确条件可见可解除', async () => {
   )
 })
 
+async function ledgerStyles(t) {
+  const styles = []
+  t.after(async () => {
+    await page.locator('#app').evaluate((el) => el.classList.remove('real'))
+    for (const style of styles) await style.evaluate((el) => el.remove())
+  })
+  await page.locator('#app').evaluate((el) => el.classList.add('real'))
+  for (const file of ['style', 'workspace', 'views/账簿'])
+    styles.push(await page.addStyleTag({ path: 'src/' + file + '.css' }))
+  styles.push(await page.addStyleTag({ content: '#app {display:flex;height:680px;width:1180px}' }))
+}
+
+test('选中求和 余额表拖选、重叠加选、文本和原合计', async (t) => {
+  await ledgerStyles(t)
+  try {
+    await page.evaluate(() => {
+      window.balanceCheck = { dr: '60', cr: '-60' }
+      window.testCredit = '-60'
+      return ledger({ page: '余额', from: 202601 })
+    })
+    const cell = (key) => page.locator('[data-row="0"] [data-field="' + key + '"]')
+    const bar = page.locator('.selection-bar')
+    await cell('dr').waitFor()
+    assert.equal(await bar.count(), 0)
+    await cell('dr').hover()
+    await page.mouse.down()
+    const credit = await cell('cr').boundingBox()
+    await page.mouse.move(credit.x + credit.width / 2, credit.y + credit.height / 2)
+    await bar.locator('button').getByText('0.00', { exact: true }).waitFor()
+    await page.mouse.up()
+    await cell('opening').click({ modifiers: ['Control'] })
+    await cell('dr').click({ modifiers: ['Control'] })
+    assert.equal(await bar.count(), 1)
+    const text = await bar.innerText()
+    assert.match(text, /数值计数\s*3/)
+    assert.match(text, /最小\s*-60.00/)
+    assert.match(text, /最大\s*60.00/)
+    assert.match(text, /平均\s*13.33/)
+    assert.match(text, /求和\s*40.00/)
+    assert.deepEqual(await page.locator('.total-label').allInnerTexts(), ['全账套合计', '当前筛选合计'])
+    const totals = await page.locator('.totals').boundingBox()
+    assert.ok(totals.y + totals.height <= (await bar.boundingBox()).y + 1)
+    await cell('name').click()
+    assert.match(await bar.innerText(), /计数\s*1\s*无数值/)
+    assert.doesNotMatch(await bar.innerText(), /求和|平均|最大|最小|数值计数/)
+    await page.keyboard.press('Escape')
+    await bar.waitFor({ state: 'detached' })
+  } finally {
+    await page.mouse.up()
+    await page.evaluate(() => { window.balanceCheck = window.testCredit = undefined })
+  }
+})
+
+test('选中求和 分页账簿使用原金额列，凭证查阅不显示', async (t) => {
+  await ledgerStyles(t)
+  const bar = page.locator('.selection-bar')
+  for (const name of ['序时账', '明细', '辅助余额', '辅助明细']) {
+    await page.evaluate((page) => ledger({ page, from: 202601 }), name)
+    await page.locator('[data-row="0"] [data-field="dr"]').click()
+    await bar.locator('button').waitFor()
+    assert.match(await bar.innerText(), /求和\s*60.00/, name)
+    assert.doesNotMatch(await page.locator('.totals').innerText(), /求和/)
+    await bar.locator('button').click()
+    await bar.getByText('已复制').waitFor()
+    assert.equal(await page.evaluate(() => window.clip), '60.0000')
+    const field = name === '序时账' ? 'account' : 'dims'
+    await page.locator('[data-row="0"] [data-field="' + field + '"]').click()
+    await bar.getByText('无数值').waitFor()
+    assert.match(await bar.innerText(), /计数\s*1\s*无数值/)
+    assert.equal(await bar.locator('button').count(), 0)
+  }
+  await page.evaluate(() => ledger({ page: '凭证', voucher: '["202601","记","1"]' }))
+  await page.locator('.voucher-account').first().waitFor()
+  assert.equal(await bar.count(), 0)
+})
+
+test('选中求和 跨科目六列、Shift 连选、万元复制精确元值与深色窄窗', async (t) => {
+  await ledgerStyles(t)
+  try {
+    await page.evaluate(() => {
+      window.selectionPrefs = { 金额单位: '万元', 小数位: '4' }
+      return ledger({ page: '跨科目汇总', crossDim: '@party', dimFilters: [['@party', '甲']] })
+    })
+    const cell = (key) => page.locator('[data-row="0"] [data-field="' + key + '"]')
+    await cell('openingDr').click()
+    await cell('closingCr').click({ modifiers: ['Shift'] })
+    const bar = page.locator('.selection-bar')
+    assert.match(await bar.innerText(), /数值计数\s*6/)
+    assert.match(await bar.innerText(), /求和\s*10,000,000,000.0100\s*万元/)
+    assert.match(await page.locator('.total-label').innerText(), /已知余额合计/)
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = '深色'
+      document.getElementById('app').style.width = '360px'
+    })
+    assert.ok(await bar.evaluate((el) => {
+      const button = el.querySelector('button')
+      return el.scrollWidth <= el.clientWidth && button.scrollWidth <= button.clientWidth &&
+        button.getBoundingClientRect().right <= el.getBoundingClientRect().right
+    }))
+    await bar.locator('button').click()
+    await bar.getByText('已复制').waitFor()
+    assert.equal(await page.evaluate(() => window.clip), '100000000000100.0001')
+    await page.evaluate(() => {
+      window.originalWrite = navigator.clipboard.write
+      navigator.clipboard.write = async () => { throw Error('禁止写入') }
+    })
+    await bar.locator('button').click()
+    await bar.getByText('复制失败').waitFor()
+  } finally {
+    await page.evaluate(() => {
+      window.selectionPrefs = undefined
+      delete document.documentElement.dataset.theme
+      document.getElementById('app').style.width = ''
+      if (window.originalWrite) navigator.clipboard.write = window.originalWrite
+    })
+  }
+})
+
 test('F10 跨科目汇总借贷分列、切回恢复科目、下钻原始组合', async () => {
   await page.evaluate(() => ledger())
   await page.getByRole('button', { name: '跨科目汇总', exact: true }).click()
@@ -1872,8 +2009,10 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     api.invoke = async (cmd, args) => {
       const { op, a } = args
       if (op === 'accountNames') return [...accounts, ...groups.slice(1).filter(g => g.peerCode !== '1221').map(g => [g.peerCode, g.peer])]
-      if (a?.tabId?.endsWith('-list'))
+      if (a?.tabId?.endsWith('-list')) {
+        if (op === 'query') window.listQuery = a.q
         return op === 'query' ? { count: accounts.length, epoch: 1 } : accounts
+      }
       if (op === 'pairGroups') {
         if (a.accountScope === '2221') return {
           accountDirection: '贷',
@@ -1923,23 +2062,42 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     return rows
   }
   try {
-    const selectAccount=async code=>{
+    const selectAccount=async (code, sub = false)=>{
       await button('本方科目').click()
+      const toggle = page.getByLabel('显示明细科目')
+      if (sub !== (await toggle.isChecked())) await toggle.click()
       const search=page.getByPlaceholder('搜索科目编码或名称')
       await search.fill(code)
       await search.press('Enter')
     }
+    await page.waitForFunction(() => window.listQuery)
+    assert.deepEqual(
+      await page.evaluate(() => ({
+        idle: window.listQuery?.idle,
+        from: window.listQuery?.from,
+        to: window.listQuery?.to,
+      })),
+      { idle: true, from: 202601, to: 202601 },
+    )
     await button('本方科目').click()
     const search=page.getByPlaceholder('搜索科目编码或名称')
+    const showSub = page.getByLabel('显示明细科目')
     const candidates = page.locator('.subject-picker [role=option]')
+    assert.equal(await showSub.isChecked(), false)
+    const topOptions = await candidates.allTextContents()
+    assert.equal(topOptions.length, 3)
+    assert.ok(!topOptions.some((t) => /1002\.01/.test(t)))
+    await showSub.click()
     const allOptions = await candidates.allTextContents()
-    assert.ok(allOptions.length > 1)
+    assert.equal(allOptions.length, 5)
     await search.fill('甲户')
     assert.match(await page.getByRole('option',{name:/甲户/}).first().innerText(),/1002.01/)
     await search.fill('找不到的科目')
     assert.equal(await candidates.count(), 0)
     await search.fill('')
     assert.deepEqual(await candidates.allTextContents(), allOptions)
+    await showSub.click()
+    assert.deepEqual(await candidates.allTextContents(), topOptions)
     await search.press('Escape')
     assert.match(await button('本方科目').innerText(),/银行存款/)
     assert.equal(await levels.inputValue(), '1')
@@ -2003,7 +2161,7 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     assert.equal((await output())[0][4], '尚未确定')
     await button('返回去向汇总').click()
     await levels.selectOption('exact3')
-    await selectAccount('1002.01')
+    await selectAccount('1002.01', true)
     await button('下一页').click()
     assert.equal(await levels.inputValue(), '1')
     assert.equal(await rows.count(), 1)
@@ -2011,7 +2169,7 @@ test('对方分级按一级归集、保留展开链、逐级联查和跨页输�
     assert.equal(across.length, 201)
     assert.equal(across[200][0], '1002.01 银行存款 / 甲户')
     assert.equal(across[200][5], '无法计算')
-    await selectAccount('1002.02')
+    await selectAccount('1002.02', true)
     await row('4000').waitFor()
     assert.equal(await row('4000').locator('td').nth(3).innerText(), '50.00%')
     assert.equal(await page.locator('th').nth(2).innerText(), '借方流入')

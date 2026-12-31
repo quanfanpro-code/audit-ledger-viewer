@@ -140,6 +140,8 @@ impl Selection {
         let mut n = 0;
         let mut nums = 0u64;
         let mut amount = 0i128;
+        let mut amounts = 0u64;
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
         let mut other = 0.;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
@@ -194,8 +196,11 @@ impl Selection {
                         if matches!(label.as_str(), "数量" | "单价" | "科目级次") {
                             other += x;
                         } else {
-                            amount +=
-                                i128::from(crate::importer::parse::amount(v)?.unwrap_or_default());
+                            let value = crate::importer::parse::amount(v)?.unwrap_or_default();
+                            amount += i128::from(value);
+                            amounts += 1;
+                            min = min.min(value);
+                            max = max.max(value);
                         }
                         lo = lo.min(x);
                         hi = hi.max(x);
@@ -207,9 +212,15 @@ impl Selection {
         })?;
         let sum = amount as f64 / 10000. + other;
         let valid = nums != 0 && !mixed && !price;
-        Ok(
-            json!({"count":n,"numbers":nums,"sum":valid.then_some(sum),"avg":valid.then_some(sum/nums as f64),"min":lo,"max":hi,"lines":self.count}),
-        )
+        // 精确金额以万分之一元整数字符串传递，避免大额在前端丢失尾数。
+        let amount4 = (amounts > 0).then(|| {
+            json!({"sum":amount.to_string(),"min":min.to_string(),"max":max.to_string(),"numbers":amounts})
+        });
+        Ok(json!({
+            "count":n, "numbers":nums, "sum":valid.then_some(sum),
+            "avg":valid.then_some(sum/nums as f64), "min":lo, "max":hi,
+            "lines":self.count, "amount4":amount4
+        }))
     }
     pub fn copy(&self, c: &Connection, skip: usize) -> Result<String> {
         let mut out = String::new();

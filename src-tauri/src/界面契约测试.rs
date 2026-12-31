@@ -1081,6 +1081,31 @@ fn y02_精确科目保留期初() {
 }
 
 #[test]
+fn 选区金额_重叠红字大额保留万分位() {
+    let c = sample();
+    c.execute_batch("UPDATE entries SET dr=CASE id WHEN 1 THEN 1000000000000000003 WHEN 2 THEN -3 ELSE 1 END").unwrap();
+    let t = Arc::new(q(&c, json!({})));
+    let col = |s: &str| t.cols.iter().position(|v| v == s).unwrap();
+    let i = col("借方金额");
+    let r = Selection::new(&c, t.clone(), &[[0, i, 2, i], [1, i, 1, i]], "选区")
+        .unwrap()
+        .stats(&c)
+        .unwrap();
+    assert_eq!(r["numbers"], 3);
+    assert_eq!(r["amount4"]["sum"], "1000000000000000001");
+    assert_eq!(r["amount4"]["min"], "-3");
+    assert_eq!(r["amount4"]["max"], "1000000000000000003");
+    let j = col("科目编码");
+    let text = Selection::new(&c, t, &[[0, j, 2, j]], "选区")
+        .unwrap()
+        .stats(&c)
+        .unwrap();
+    assert_eq!(text["count"], 3);
+    assert_eq!(text["numbers"], 0);
+    assert!(text["amount4"].is_null());
+}
+
+#[test]
 fn y10_大额抵销保留一分() {
     let c = sample();
     c.execute_batch("UPDATE entries SET dr=CASE id WHEN 1 THEN 1000000000000000000 WHEN 2 THEN 100 ELSE -1000000000000000000 END").unwrap();

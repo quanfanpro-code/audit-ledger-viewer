@@ -1144,6 +1144,68 @@ function BookAccounts({
     </AccountContext.Provider>
   )
 }
+type SelectionStat = {
+  count: number
+  numbers: number
+  amount4: { numbers: number; sum: string; min: string; max: string } | null
+}
+
+function SelectionBar({ stat, pending }: { stat: SelectionStat; pending: boolean }) {
+  const prefs = useDisplay()
+  const [feedback, setFeedback] = useState<{ stat: SelectionStat; text: string }>()
+  useEffect(() => {
+    if (!feedback) return
+    const timer = setTimeout(() => setFeedback(undefined), 1500)
+    return () => clearTimeout(timer)
+  }, [feedback])
+  const { count, numbers, amount4 } = stat
+  const format = (raw: string) => amountText(raw, { ...prefs, 零值: '数字' })
+  const sum = BigInt(amount4?.sum ?? 0)
+  const raw = decimal4(sum)
+  const n = BigInt(amount4?.numbers ?? 0)
+  const average = n ? (sum + (sum < 0n ? -n : n) / 2n) / n : 0n
+  const label = feedback?.stat === stat ? feedback.text : '求和'
+  async function copySum() {
+    try {
+      await writeTable(raw)
+      setFeedback({ stat, text: '已复制' })
+    } catch {
+      setFeedback({ stat, text: '复制失败' })
+    }
+  }
+  return (
+    <div className="selection-bar" aria-label="选区统计" role="group" aria-busy={pending}>
+      <div className="selection-count">
+        <span>计数 <b>{count.toLocaleString()}</b></span>
+        {numbers > 0
+          ? <span>数值计数 <b>{numbers.toLocaleString()}</b></span>
+          : <span>{pending ? '计算中' : '无数值'}</span>}
+      </div>
+      {amount4 && (
+        <>
+          {numbers !== amount4.numbers && <span>仅统计金额</span>}
+          <div className="selection-values">
+            <span>最小 <b>{format(decimal4(BigInt(amount4.min)))}</b></span>
+            <span>最大 <b>{format(decimal4(BigInt(amount4.max)))}</b></span>
+            <span>平均 <b>{format(decimal4(average))}</b></span>
+          </div>
+          <button
+            type="button"
+            title={pending ? undefined : `点击复制 ${raw} 元`}
+            disabled={pending}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={copySum}
+          >
+            <span role="status">{pending ? '计算中' : label}</span>
+            <strong>{format(raw)}</strong>
+            {prefs.金额单位}
+          </button>
+        </>
+      )}
+    </div>
+  )
+}
+
 function Pane({
   templates,
   importPreview,
@@ -1195,7 +1257,7 @@ function Pane({
     [error, err] = useState(''),
     [message, msg] = useState(''),
     [zoom, scale] = useState(tab.zoom)
-  const [stat, stats] = useState<Record<string, number>>(),
+  const [stat, stats] = useState<SelectionStat & { rects: Rect[] }>(),
     [source, locate] = useState<Source>()
   const [mode, scope] = useState('全部筛选结果'),
     [job, task] = useState(''),
@@ -1217,6 +1279,8 @@ function Pane({
   const auxiliary = page.startsWith('辅助') || cross
   const journal = ['序时账', '明细', '辅助明细'].includes(page)
   const isBalance = page === '余额' || page === '辅助余额'
+  const selectionEnabled = !stage && (isBalance || journal || cross)
+  const lastStats = useRef(0)
   function run(fn: () => Promise<void>, title = '正在处理…') {
     err('')
     setBusy(title)
@@ -1494,7 +1558,7 @@ function Pane({
       info?.cols[fields.indexOf(k)] ||
       k,
   )
-  function mapped() {
+  function mapped(forStats = false) {
     if (shown === fields) return rects
     return rects.flatMap(([a, b, c, d]) => {
       const rows = info?.rows
@@ -1502,9 +1566,9 @@ function Pane({
         .flatMap((r) => (r.index == null ? [] : [r.index]))
       if (rows && !rows.length) return []
       const mapped: Rect[] = []
-      for (const k of shown
-        .slice(b, d + 1)
-        .flatMap((k) => (k === 'account' ? ['code', 'name'] : [k]))) {
+      // 合并显示的会计科目只计一格，复制和导出仍保留编码、名称两列。
+      const accountKeys = forStats ? ['code'] : ['code', 'name']
+      for (const k of shown.slice(b, d + 1).flatMap((k) => k === 'account' ? accountKeys : [k])) {
         const j = fields.indexOf(k),
           last = mapped.at(-1)
         if (last && last[3] + 1 === j) last[3] = j
@@ -1542,7 +1606,7 @@ function Pane({
       lines.push(
         columns.map((j) => {
           if (!all && !ranges.some(([, b, , d]) => b <= j && j <= d)) return ''
-          count++
+          if (r[j]) count++
           if (!skip && amountKeys.includes(shown[j]) && r[j]) {
             const value = units4(r[j])
             sum += value
@@ -1554,48 +1618,50 @@ function Pane({
         }),
       )
     })
-    const value = Number(decimal4(sum))
     return {
       columns,
       lines,
       stat: {
-        sum: value,
         count,
         numbers,
-        avg: numbers ? value / numbers : 0,
-        min: Number(decimal4(min ?? 0n)),
-        max: Number(decimal4(max ?? 0n)),
+        amount4: min == null || max == null
+          ? null
+          : { numbers, sum: String(sum), min: String(min), max: String(max) },
       },
     }
   }
-  useEffect(() => {
-    stats(undefined)
-    if (!visible || !epoch || !rects.length) return
+  useLayoutEffect(() => {
+    if (!selectionEnabled || !visible || !epoch || !rects.length) {
+      stats(undefined)
+      return
+    }
     if (info?.rows) {
-      stats(localSelection().stat)
+      stats({ ...localSelection().stat, rects })
       return
     }
     let active = true
-    const id = setTimeout(
-      () =>
-        void call<Record<string, number>>('stats', {
-          tabId,
-          epoch,
-          rects: mapped(),
+    // 连续拖选时定期更新，避免一直等到松开鼠标。
+    const id = setTimeout(() => {
+      lastStats.current = performance.now()
+      void call<SelectionStat>('stats', {
+        tabId,
+        epoch,
+        rects: mapped(true),
+      })
+        .then((x) => {
+          if (active) stats({ ...x, rects })
         })
-          .then((x) => {
-            if (active) stats(x)
-          })
-          .catch((e) => {
-            if (active) err(String(e))
-          }),
-      130,
-    )
+        .catch((e) => {
+          if (!active) return
+          stats(undefined)
+          err(String(e))
+        })
+    }, Math.max(0, lastStats.current + 80 - performance.now()))
     return () => {
       active = false
       clearTimeout(id)
     }
-  }, [rects, epoch, visible])
+  }, [rects, epoch, visible, selectionEnabled])
   function openVoucher(key: string, record: RecordRow) {
     if (!journal || !info) {
       if (page !== '凭证') navigate('凭证', { voucher: key })
@@ -2013,14 +2079,7 @@ function Pane({
       ) : (
         <>
           {message && <span>{message}</span>}
-          {stat
-            ? ['sum', 'avg', 'count', 'numbers', 'max', 'min'].map((k, i) => (
-                <span key={k}>
-                  {['求和', '平均', '计数', '数值计数', '最大', '最小'][i]}{' '}
-                  {k === 'count' || k === 'numbers' ? stat[k] : fmt(stat[k])}
-                </span>
-              ))
-            : !message && <small>{hint}</small>}
+          {!message && <small>{hint}</small>}
         </>
       )}
     </div>
@@ -2692,6 +2751,9 @@ function Pane({
               />
             )}
           </div>
+          {selectionEnabled && visible && selected && stat && (
+            <SelectionBar stat={stat} pending={stat.rects !== rects} />
+          )}
           {!info && <footer>{status}</footer>}
         </div>
       )}
