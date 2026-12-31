@@ -4013,6 +4013,33 @@ test('第二批 月间待核保留借贷发生、待核金额和凭证联查', a
   }
 })
 
+test('余额表收展等待期间保留已有行，结果就绪后直接显示', async () => {
+  try {
+    await page.evaluate(async () => {
+      window.branchRows = []
+      await ledger({ page: '余额' })
+    })
+    await page.getByLabel('展开 1122').waitFor()
+    await page.evaluate(() => {
+      window.lostRows = false
+      window.rowObserver = new MutationObserver(() => {
+        if (!document.querySelector('.grid [data-row-id]') || document.querySelector('.busy'))
+          window.lostRows = true
+      })
+      window.rowObserver.observe(document.body, { childList: true, subtree: true })
+    })
+    await page.getByLabel('展开 1122').click()
+    await page.getByLabel('收起 1122').click()
+    await page.getByLabel('展开 1122').waitFor()
+    assert.equal(await page.evaluate(() => window.lostRows), false)
+  } finally {
+    await page.evaluate(() => {
+      window.rowObserver?.disconnect()
+      window.branchRows = window.rowObserver = window.lostRows = undefined
+    })
+  }
+})
+
 test('空辅助展开与筛选区分未挂客户和全部为空', async () => {
   try {
     await page.evaluate(async () => {

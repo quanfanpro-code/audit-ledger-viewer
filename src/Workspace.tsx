@@ -1288,13 +1288,13 @@ function Pane({
       .catch((e) => err(String(e)))
       .finally(() => setBusy(''))
   }
-  async function load(next: View) {
+  async function load(next: View, keepRows = false) {
     clearTimeout(timer.current)
     const n = ++ticket.current
     setView(next)
     selection.current = next.rects
     stats(undefined)
-    setInfo(undefined)
+    if (!keepRows) setInfo(undefined)
     msg('')
     let query = next.q
     const catalog =
@@ -1420,13 +1420,15 @@ function Pane({
         })
     scope(next.rects.length ? '选区' : '全部筛选结果')
   }
-  function go(next: View) {
+  function go(next: View, keepRows = false) {
     const id = ticket.current + 1
     err('')
-    setBusy('正在查询…')
-    void load(next)
+    if (!keepRows) setBusy('正在查询…')
+    void load(next, keepRows)
       .catch((e) => {
-        if (ticket.current === id) err(String(e))
+        if (ticket.current !== id) return
+        if (keepRows) setInfo(undefined)
+        err(String(e))
       })
       .finally(() => {
         if (ticket.current === id) setBusy('')
@@ -1470,7 +1472,7 @@ function Pane({
     clearTimeout(timer.current)
     if (composing.current) return
     if (delay) timer.current = window.setTimeout(() => go(next), 400)
-    else go(next)
+    else go(next, page === '余额' && !!patch.custom && !!(patch.expand || patch.auxOpen))
   }
 
   useLayoutEffect(() => {
@@ -2715,6 +2717,7 @@ function Pane({
                   if (selected) void output(true, undefined, headers, true)
                 }}
                 live={{
+                  rows: page === '余额' ? info.rows : undefined,
                   columns: names,
                   colKeys: shown,
                   compact: journal || isBalance || cross,

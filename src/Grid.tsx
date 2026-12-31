@@ -47,6 +47,7 @@ export type Total = {
 }
 export type Position = { top: number; left: number }
 export type LiveGrid = {
+  rows?: RecordRow[]
   compact?: boolean
   compare?: boolean
   widths?: Record<string, number>
@@ -298,7 +299,8 @@ export function Grid({
   )
   const [extra, measure] = useState(0)
   const bodyH = height - HEADER - footerH
-  const rowAt = (i: number) => cache.get(Math.floor(i / PAGE))?.[i % PAGE]
+  const rowAt = (i: number) =>
+    live?.rows ? live.rows[i] : cache.get(Math.floor(i / PAGE))?.[i % PAGE]
   const drag = useRef<{
     x: number
     y: number
@@ -339,7 +341,7 @@ export function Grid({
   useLayoutEffect(() => {
     const el = box.current!
 
-    const observer = new ResizeObserver(() => {
+    const resize = () => {
       if (el.clientHeight) {
         setHeight(el.clientHeight)
         el.style.setProperty(
@@ -347,7 +349,9 @@ export function Grid({
           Math.max(0, el.clientWidth - 24) + 'px',
         )
       }
-    })
+    }
+    if (live?.rows) resize()
+    const observer = new ResizeObserver(resize)
     observer.observe(el)
     return () => observer.disconnect()
   }, [])
@@ -394,6 +398,8 @@ export function Grid({
     return () => el.removeEventListener('wheel', wheel)
   }, [limit, range, rowH])
   useEffect(() => {
+    // 余额表收展前已取齐行，直接显示，避免重建表格后再等一帧。
+    if (live?.rows) return
     let active = true
     for (const p of [page, page + 1, page - 1]) {
       if (p < 0 || p * PAGE >= count || cache.has(p) || pending.current.has(p))
@@ -423,7 +429,7 @@ export function Grid({
       active = false
       pending.current.clear()
     }
-  }, [epoch, page, count])
+  }, [epoch, page, count, live?.rows])
   useEffect(
     () => () => {
       if (drag.current) cancelAnimationFrame(drag.current.frame)
