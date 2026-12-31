@@ -428,7 +428,7 @@ export function VoucherPaper({
     rows = info.rows!,
     prefs = useDisplay()
   const [extra, show] = useState(false),
-    [all, expand] = useState<boolean | undefined>(),
+    [expanded, expand] = useState(true),
     [folds, fold] = useState<string[]>([]),
     [edit, remark] = useState(false),
     [order, setOrder] = useState<string[]>([]),
@@ -454,7 +454,6 @@ export function VoucherPaper({
     : rows
   const reordered = ordered.some((r, i) => r !== rows[i])
   const source = rows.find((r) => hit && r.markKey === hit.source)
-  const expanded = all ?? rows.length <= 30
   const total = (key: string) =>
     rows.reduce((s, r) => s + units4(get(r, key)), 0n)
   const dr = total('dr'),
@@ -638,9 +637,7 @@ export function VoucherPaper({
                     ? r.auxiliary
                     : get(r, 'dims'),
                 ).filter(Boolean)
-              const visible =
-                folds.includes(id) !==
-                (expanded || (all === undefined && source === r))
+              const visible = folds.includes(id) !== expanded
               const dropActive =
                 drag && drag.to !== drag.from && drag.to !== drag.from + 1
               const rowClass = [

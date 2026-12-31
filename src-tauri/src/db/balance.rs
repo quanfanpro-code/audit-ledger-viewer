@@ -3783,6 +3783,11 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
             path.insert(0, s.to_owned());
         }
     }
+    // 读表时按级次建立父子关系，显示时按完整路径让下级紧跟上级。
+    t.rows.sort_by(|a, b| {
+        paths[&a[0]].iter().chain([&a[0]])
+            .cmp(paths[&b[0]].iter().chain([&b[0]]))
+    });
     let full = totals(&t, &paths)?;
     if !t.incomplete_flows.is_empty() {
         t.note = "发生额资料不全，仅列已知数".into();

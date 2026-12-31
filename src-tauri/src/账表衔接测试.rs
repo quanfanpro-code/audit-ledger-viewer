@@ -26,6 +26,43 @@ fn 级次混合与旧模板升级() {
     assert_eq!(x["unassigned"]["pending"], false, "{x}");
 }
 #[test]
+fn 展开按完整路径紧跟上级并保留手动排序() {
+    let mut c = fresh();
+    save(&mut c, vec![sheet(
+        "余额",
+        "期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额
+202601,4000,甲,0,12,0,12
+202601,7000,乙,0,8,0,8
+202601,3000,子,0,12,0,12
+202601,6000,孙,0,12,0,12",
+    )]);
+    c.execute(
+        "UPDATE entries SET row_role='科目汇总',
+         parent_code=CASE code WHEN '3000' THEN '4000' WHEN '6000' THEN '3000' ELSE '' END,
+         parent_state=CASE WHEN code IN ('3000','6000') THEN '有上级' ELSE '根' END,
+         extra=CASE code WHEN '3000' THEN '2' WHEN '6000' THEN '3' ELSE '1' END WHERE k='B'",
+        [],
+    ).unwrap();
+    let mut q = Query {
+        page: "余额".into(),
+        balance_mode: "原表".into(),
+        from: 202601,
+        to: 202601,
+        level: 1,
+        ..Default::default()
+    };
+    let codes = |q: &Query| {
+        db::balance::view(&c, q).unwrap().rows.into_iter().map(|r| r[0].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(codes(&q), ["4000", "7000"]);
+    q.expand.push("4000".into());
+    assert_eq!(codes(&q), ["4000", "3000", "7000"]);
+    q.expand.push("3000".into());
+    assert_eq!(codes(&q), ["4000", "3000", "6000", "7000"]);
+    q.sort = vec![(0, true)];
+    assert_eq!(codes(&q), ["7000", "6000", "4000", "3000"]);
+}
+#[test]
 fn 原生表级次无区分() {
     for level in ["", "1"] {
         let mut c = fresh();

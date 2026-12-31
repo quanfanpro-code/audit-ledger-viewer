@@ -235,8 +235,9 @@ fn 原账查阅_原级次优先且期间独立切换() {
     assert_eq!(ytd.meta["fullTotals"]["dr"], "2.00");
     assert_eq!(ytd.meta["fullTotals"]["closingDr"], "10.00");
     let detail = read("202601:202611", 2);
-    assert_eq!(detail.rows[2][1], "银行存款/甲户");
-    assert_eq!(detail.rows[2][6], "");
+    assert_eq!(detail.rows[1][1], "银行存款/甲户");
+    assert_eq!(detail.rows[1][6], "");
+    assert_eq!(detail.rows[2][1], "乙户");
     assert_eq!(read("202611:202611", 1).rows[0][5], "9.00");
 }
 

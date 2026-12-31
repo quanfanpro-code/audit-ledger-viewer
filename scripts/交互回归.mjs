@@ -1354,6 +1354,32 @@ test('选中求和 跨科目六列、Shift 连选、万元复制精确元值与�
   }
 })
 
+test('窄工具栏和长辅助项都保留 200 像素搜索框', async () => {
+  await page.evaluate(() => ledger())
+  await page.getByRole('button', { name: '跨科目汇总', exact: true }).click()
+  const css = await Promise.all(
+    ['style', 'views/账簿', 'workspace'].map((f) => readFile('src/' + f + '.css', 'utf8')),
+  )
+  const sheet = await page.addStyleTag({ content: css.join(' ') })
+  const bar = page.locator('.filters.core')
+  try {
+    await bar.evaluate((el) => {
+      el.parentElement.classList.add('real')
+      el.style.width = '720px'
+    })
+    await auxItem().evaluate((el) => el.add(new Option('长名称'.repeat(20))))
+    assert.equal(await page.getByLabel('搜索辅助项').evaluate((el) => el.offsetWidth), 200)
+    assert.ok(await auxItem().evaluate((el) => el.offsetWidth <= 320))
+    assert.ok(await bar.evaluate((el) => el.scrollWidth > el.clientWidth))
+  } finally {
+    await bar.evaluate((el) => {
+      el.style.width = ''
+      el.parentElement.classList.remove('real')
+    })
+    await sheet.evaluate((el) => el.remove())
+  }
+})
+
 test('F10 跨科目汇总借贷分列、切回恢复科目、下钻原始组合', async () => {
   await page.evaluate(() => ledger())
   await page.getByRole('button', { name: '跨科目汇总', exact: true }).click()
@@ -2831,8 +2857,8 @@ test('升级 勾稽体检的明细、核对依据和核实窗口使用同一科�
   }
 })
 
-test('升级 凭证查阅支持整行拖拽重排分录与恢复原序', async () => {
-  await page.evaluate(() => {
+async function showVoucherRows(extra = 0) {
+  await page.evaluate((extra) => {
     window.drilled = []
     const colKeys = ['memo', 'code', 'name', 'dims', 'dr', 'cr', 'day', 'voucherMark']
     const makeRow = (id, memo, code, name, dims, dr, cr) =>
@@ -2846,6 +2872,9 @@ test('升级 凭证查阅支持整行拖拽重排分录与恢复原序', async (
       makeRow('r3', '甲业务销项', '2221.01.02', '销项税额', '', '', '42171.58'),
       makeRow('r4', '乙业务借方', '1122', '应收账款', '客户:乙公司', '26775.00', ''),
     ]
+    for (let i = 0; i < extra; i++) {
+      rows.push(makeRow('x' + i, '业务', '1122', '应收账款', '客户:丙公司', '', ''))
+    }
     const info = {
       epoch: 1,
       count: rows.length,
@@ -2879,8 +2908,24 @@ test('升级 凭证查阅支持整行拖拽重排分录与恢复原序', async (
       actions: () => ({}),
       error: () => {},
     })
-  })
+  }, extra)
   await page.locator('.voucher-paper tbody tr').first().waitFor()
+}
+
+test('长凭证默认展开所有辅助并保留逐行和全部收起', async () => {
+  await showVoucherRows(36)
+  const details = page.locator('.voucher-paper .voucher-dims')
+  assert.equal(await details.count(), 39)
+  await page.getByLabel('切换本行辅助').first().click()
+  assert.equal(await details.count(), 38)
+  await page.getByText('收起全部辅助', { exact: true }).click()
+  assert.equal(await details.count(), 0)
+  await page.getByText('展开全部辅助', { exact: true }).click()
+  assert.equal(await details.count(), 39)
+})
+
+test('升级 凭证查阅支持整行拖拽重排分录与恢复原序', async () => {
+  await showVoucherRows()
   const order = () =>
     page
       .locator('.voucher-paper tbody tr')

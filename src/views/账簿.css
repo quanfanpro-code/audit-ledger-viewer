@@ -75,9 +75,12 @@
   padding: 0 5px;
 }
 .real .core > input {
-  flex: 1 1 96px;
-  min-width: 65px;
-  max-width: 200px;
+  flex: 0 0 200px;
+}
+.real .core > select[aria-label='辅助具体项'] {
+  flex: 0 1 auto;
+  min-width: 120px;
+  max-width: 320px;
 }
 .core > label {
   display: inline-flex;
@@ -115,8 +118,7 @@
   color: var(--accent);
   border-color: var(--accent);
 }
-.real .filters.core .aux-code,
-.real .filters.core input[aria-label='科目速切'] {
+.real .filters.core .aux-code {
   width: min(260px, 26vw);
   flex: 0 1 auto;
   max-width: 260px;

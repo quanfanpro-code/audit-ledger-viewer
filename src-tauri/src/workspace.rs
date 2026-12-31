@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tauri::State;
+use tauri::{Manager, State};
 #[path = "批量建账.rs"]
 mod batch;
 #[path = "账套窗口.rs"]
@@ -477,6 +477,11 @@ impl Session {
                 next.window.previous = next.path.clone()
             }
             *self = next;
+            if let Some(window) = job.app.as_ref().and_then(|app| app.get_webview_window("main")) {
+                // 与账套名单同名，只有成功切换才更新当前窗口。
+                let title = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("超级小账套");
+                let _ = window.set_title(title);
+            }
             return Ok(summary);
         }
         if op == "copyStart" {
