@@ -448,7 +448,20 @@ fn markup(text: &str, file: &str) -> Result<Vec<Sheet>> {
 
 use std::collections::BTreeMap;
 #[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct AuxOrigin {
+    #[serde(rename = "对应")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(rename = "占位")]
+    pub marks: BTreeMap<String, [String; 2]>,
+    #[serde(rename = "空列")]
+    pub empty: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
 pub struct Handoff {
+    #[serde(default)]
+    pub(super) origins: BTreeMap<usize, AuxOrigin>,
     #[serde(default)]
     pub identities: Vec<Vec<String>>,
     pub meta: BTreeMap<String, String>,
@@ -577,9 +590,29 @@ impl Handoff {
         }
         ensure!(fixed.next().is_none(), "{err}");
         let mut last = "";
+        let mut prev = 1;
         for r in &rows[19 + header.len()..] {
+            if r[0] == "辅助原貌" {
+                let n = r[1].parse::<usize>().context(err)?;
+                ensure!(n > prev && !r[2].is_empty() &&
+                    s.rows.get(n-1).and_then(|row|row.get(if j {4}else{0})) == Some(&r[2]),
+                    "辅助原貌与主表行号或科目不符");
+                let raw: AuxOrigin = serde_json::from_str(&r[3]).context(err)?;
+                let valid = |key:&str| !key.trim().is_empty() && !key.contains(['；',':','\0']);
+                let mut used = std::collections::BTreeSet::new();
+                for (k, label) in &raw.labels {
+                    ensure!(valid(label) && h.fields.contains(&format!("维度:{k}")) && used.insert(label),"{err}");
+                }
+                for key in raw.marks.keys().chain(&raw.empty) {
+                    ensure!(valid(key) && used.insert(key), "{err}");
+                }
+                ensure!(!used.is_empty() && raw.marks.values().all(|v| v.iter().any(|s| !s.is_empty())), "{err}");
+                h.origins.insert(n-1,raw);
+                prev=n;
+                continue;
+            }
             ensure!(
-                r[0] == "科目主辅助"
+                prev == 1 && r[0] == "科目主辅助"
                     && r[1].as_str() > last
                     && !r[2].is_empty()
                     && !r[3].is_empty(),

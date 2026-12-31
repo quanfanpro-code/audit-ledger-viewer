@@ -253,6 +253,7 @@ pub struct Table {
     pub(super) aux_transfers: HashMap<(String, String), std::collections::BTreeSet<(i64, String)>>,
     pub(super) running_starts: HashMap<(String, String), Vec<(i64, Option<i64>)>>,
     pub incomplete_flows: HashSet<(String, String)>,
+    pub(super) balance_sides: HashMap<(String, String), [Option<[i64; 2]>; 2]>,
     pub cols: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub ids: Vec<(i64, Option<i64>)>,
@@ -1062,7 +1063,7 @@ fn query_inner(c: &Connection, q: &Query, audit_limit: &str) -> Result<Table> {
                 if meta.get("auxiliary").is_some() {
                     continue;
                 }
-                let Some(keys) = meta["auxPeriodKeys"].as_array_mut() else {
+                let Some(keys) = meta.get_mut("auxPeriodKeys").and_then(Value::as_array_mut) else {
                     continue;
                 };
                 let Some(p) = keys.first().and_then(|k| k[0].as_i64()) else {

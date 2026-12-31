@@ -627,7 +627,32 @@ pub fn stage(
                 }
             }
             let mut parse = || -> Result<String> {
-                let (values, pairs, hint) = parse_aux(&dims, cell, get("类别"));
+                let (mut values, mut pairs, hint) = parse_aux(&dims, cell, get("类别"));
+                let origin = s.handoff.as_ref().and_then(|h| h.origins.get(&i));
+                if let Some(raw) = origin.filter(|o| !o.labels.is_empty()) {
+                    let mut original: BTreeMap<String,[String;2]> = if pairs.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        serde_json::from_str(&pairs)?
+                    };
+                    for (old, new) in &raw.labels {
+                        ensure!(!values.contains_key(new), "辅助对应列重复");
+                        // 标记只参与组合比对。确有占位的空槽没有真实姓名或编码。
+                        if !values.contains_key(old) && raw.marks.contains_key(old) {
+                            continue;
+                        }
+                        let v = values.remove(old).context("辅助原貌的对应列没有值")?;
+                        let pair = original.remove(old).context("辅助原貌缺少对应列")?;
+                        if let Some(mark) = raw.marks.get(old) {
+                            ensure!(mark.iter().zip(&pair).all(|(m,v)|m.is_empty() || v.is_empty()), "辅助占位与原值冲突");
+                        }
+                        values.insert(new.clone(), v);
+                        original.insert(new.clone(),pair);
+                    }
+                    if !original.is_empty() {
+                        pairs=serde_json::to_string(&original)?;
+                    }
+                }
                 if code.is_empty() && !detail && !values.is_empty() {
                     code = &last_code
                 }
@@ -806,11 +831,21 @@ pub fn stage(
                     .map(|k| format!("{k}:{}", get(k)))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let ds = values
-                    .iter()
+                let mut parts = values.iter()
                     .map(|(k, v)| format!("{k}:{}", super::dims::encode(v)))
-                    .collect::<Vec<_>>()
-                    .join("；");
+                    .collect::<Vec<_>>();
+                if let Some(raw) = origin {
+                    for (k,pair) in &raw.marks {
+                        let label=raw.labels.get(k).unwrap_or(k);
+                        parts.push(super::dims::missing(label,Some(pair)));
+                    }
+                    for k in &raw.empty {
+                        ensure!(!values.contains_key(k),"辅助空列与原值冲突");
+                        parts.push(super::dims::missing(k,None));
+                    }
+                    parts[values.len()..].sort();
+                }
+                let ds = parts.join("；");
                 let second = if both && month > 1 && !annual && (first == p || card.cumulative) {
                     Some(if card.cumulative {
                         (p, bal("期初")?, amt("借")?, amt("贷")?)
@@ -855,7 +890,10 @@ pub fn stage(
                     clash,
                     precise,
                     if let Some(h) = &s.handoff {
-                        h.choices.get(code).map(|v| (v.0.clone(), 3))
+                        h.choices.get(code).map(|v| {
+                            let key=origin.and_then(|raw|raw.labels.get(&v.0)).unwrap_or(&v.0);
+                            (key.clone(), 3)
+                        })
                     } else if legacy {
                         hint.map(|key| {
                             let rank = if matches!(key.as_str(), "主表项目" | "补充资料") {

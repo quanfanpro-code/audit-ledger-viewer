@@ -45,7 +45,7 @@ export function dimParts(raw: string) {
   return raw.split('；')
 }
 export function dimText(raw: string) {
-  return raw.replaceAll('\uE0001', '；').replaceAll('\uE0000', '\uE000')
+  return raw.replaceAll('\uE0002', '').replaceAll('\uE0001', '；').replaceAll('\uE0000', '\uE000')
 }
 export function auxLink(raw: string, existing: Pair[] = []) {
   const parts = dimParts(raw.split(' 【辅助信息不一致')[0])
@@ -90,7 +90,7 @@ export async function crossSummary(q: Filter, epoch: number): Promise<Info> {
     debit: 0,
     credit: 0,
     note:
-      (result.complete ? '余额合计' : '已知余额合计') +
+      (result.complete ? '余额合计' : '已知余额合计 · 部分借贷余额缺少依据') +
       (result.flowComplete === false ? ' · 发生额资料不全' : ''),
   }
 }

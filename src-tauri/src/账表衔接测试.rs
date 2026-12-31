@@ -491,6 +491,148 @@ fn 字母调整期与原表双边追溯() {
     assert_eq!(scalar(&c,"select count(*) from entries where k='J' and rawp='2025-AA'"),2);
 }
 #[test]
+fn 原貌_零净额双边不隐藏且合计保留原方向(){
+    let mut c=fresh();
+    save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额
+202601,7001,示例,0,0,0,0
+202601,7002,示例,-5,0,0,-5")]);
+    c.execute("update entries set original_sides=case code when '7001' then '[400000,400000,0,0,400000,400000]' else '[-50000,0,0,0,-50000,0]' end where k='B'",[]).unwrap();
+    let q=db::query::Query{page:"余额".into(),balance_mode:"原表".into(),hide_all_zero:true,level:1,from:202601,to:202601,..Default::default()};
+    let t=db::balance::view(&c,&q).unwrap();
+    assert_eq!(t.rows.len(),2,"{:?}",t.rows);
+    assert_eq!(t.meta["filteredTotals"]["openingDr"],"35.00","{}",t.meta);
+    assert_eq!(t.meta["filteredTotals"]["openingCr"],"40.00");
+}
+
+#[test]
+fn 原貌_只取起止时点双边且保留同向负数() {
+    let mut c=fresh();
+    let balances=||sheet("余额","期间,科目编码,科目名称,科目级次,客户,期初余额,借方发生额,贷方发生额,期末余额
+202512,1122,往来,1,,-2,0,0,-2
+202512,1122,往来,,甲,-2,0,0,-2
+202612,1122,往来,1,,-2,0,0,-2
+202612,1122,往来,,甲,-2,0,0,-2");
+    save(&mut c,vec![balances()]);
+    c.execute("update entries set firstp=p-11,original_sides='[-20000,0,0,0,-20000,0]' where k='H'",[]).unwrap();
+    let v=db::balance::party_cross_summary(&c,&json!({"party":"甲","from":202501,"to":202612})).unwrap();
+    assert_eq!(v["openingDr"],"-2.00","{v}");
+    assert_eq!(v["closingCr"],"0.00","{v}");
+    let v=db::balance::party_cross_summary(&c,&json!({"party":"甲","from":202503,"to":202606})).unwrap();
+    assert!(v["openingDr"].is_null() && v["closingCr"].is_null(),"{v}");
+    let mut journal=String::from("日期,凭证号,科目编码,科目名称,借方,贷方,客户");
+    for year in [2025,2026] {
+        for m in 1..=12 {
+            journal.push_str(&format!("\n{year}{m:02}01,2,9001,其他,1,0,乙"));
+        }
+    }
+    let mut c=fresh();
+    save(&mut c,vec![balances(),sheet("序时账",&journal)]);
+    assert_eq!(scalar(&c,"select count(distinct p) from flows"),24);
+    c.execute("update entries set firstp=p-11,original_sides='[30000,50000,0,0,30000,50000]' where k='H'",[]).unwrap();
+    assert!(sets(&c,"select evidence from issues where item='年初冲突' and code='1122'").unwrap().is_empty());
+    let evidence = db::balance::build(&c,&Query{page:"跨科目汇总".into(),from:202503,to:202606,level:99,dim_filters:vec![("@party".into(),"甲".into())],..Default::default()},true).unwrap();
+    assert_eq!(evidence.rows[0][5],"2.00","{:?}",evidence.rows);
+    assert_eq!(evidence.rows[0][9],"2.00","{:?}",evidence.rows);
+    let v=db::balance::party_cross_summary(&c,&json!({"party":"甲","from":202503,"to":202606})).unwrap();
+    assert_eq!(v["closingDr"],"3.00","{v}");
+    assert_eq!(v["openingCr"],"5.00","{v}");
+    let table=query(&c,&Query{page:"辅助余额".into(),balance_mode:"辅助汇总".into(),from:202501,to:202612,..Default::default()}).unwrap();
+    assert!(!table.row_meta.is_empty());
+    for meta in table.row_meta.values() {
+        assert!(meta.get("auxPeriodKeys").is_none_or(Value::is_array),"{meta}");
+    }
+}
+
+#[test]
+fn 原貌_只承接边界与原时点之间无发生的双边(){
+    for (missing,offset) in [(false,false),(true,false),(false,true)] {
+        let mut c=fresh();
+        let mut entries=String::from("日期,凭证号,科目编码,科目名称,借方,贷方,客户");
+        for i in 1..=6 {
+            if !missing || i!=6 {
+                entries.push_str(&format!("\n20250{i}09,2,9001,其他,1,0,乙"));
+            }
+        }
+        entries.push_str("\n20250409,3,1122,往来,7,0,甲");
+        if offset {
+            entries.push_str("\n20250102,4,1122,往来,1,0,甲\n20250103,5,1122,往来,-1,0,甲");
+        }
+        save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,科目级次,客户,期初余额,借方发生额,贷方发生额,期末余额
+202506,1122,往来,1,,-2,7,0,5
+202506,1122,往来,,甲,-2,7,0,5"),sheet("序时账",&entries)]);
+        c.execute("update entries set firstp=202501,original_sides='[-20000,0,70000,0,80000,30000]' where k='H'",[]).unwrap();
+        let run=|from,to| db::balance::party_cross_summary(&c,&json!({"party":"甲","from":from,"to":to})).unwrap();
+        let v=run(202502,202505);
+        assert_eq!(v["openingDr"],if offset {Value::Null} else {json!("-2.00")},"{v}");
+        assert_eq!(v["closingCr"],if missing {Value::Null} else {json!("3.00")},"{v}");
+        if !missing && !offset {
+            assert_eq!(run(202502,202503)["closingDr"],"-2.00");
+            assert_eq!(run(202505,202505)["openingDr"],"8.00");
+        }
+    }
+}
+
+#[test]
+fn 原貌_明确占位不归给未设置该列的对象(){
+    let mut index = db::balance::AuxIndex::default();
+    index.insert(2026, "9", "部门:甲");
+    let marker=importer::dims::missing("分类",Some(&[String::new(),"~".into()]));
+    let marked=format!("部门:甲；{marker}");
+    assert_eq!(index.resolve(2026, "9", &marked, |_|true),None);
+    index.insert(2026, "9", &marked);
+    assert_eq!(index.resolve(2026, "9", &marked, |_|true),Some(marked.as_str()));
+    let blank=format!("部门:甲；{}",importer::dims::missing("分类",None));
+    assert_eq!(index.resolve(2026, "9", &blank, |_|true),None);
+}
+
+#[test]
+fn 原貌_未标注辅助与占位值联查(){
+    let mut w=rust_xlsxwriter::Workbook::new();
+    let s=w.add_worksheet();
+    s.set_name("序时账").unwrap();
+    let cols="日期 凭证类型 凭证号 摘要 科目编码 科目名称 借方金额 贷方金额 主辅助编码 主辅助名称 一级编码 一级科目 期间 未标注辅助1编码 未标注辅助1名称 未标注辅助2编码 未标注辅助2名称";
+    s.write_row(0,0,cols.split_whitespace()).unwrap();
+    for i in 1..=2{
+        s.write_row(i,0,["2025-02-03","记","1","业务","5001","试算","10","0","","甲","5001","试算","202502","","甲"]).unwrap();
+    }
+    let s=w.add_worksheet();
+    s.set_name("账表说明").unwrap().set_hidden(true);
+    s.write_row(0,0,["区块","键","值","备注"]).unwrap();
+    let keys="协议版本 来源工具 表类型 公司名称 公司编码 账簿名称 年度 起始期间 截止期间 发生额口径 含调整期 调整期范围 主辅判定 金额精度 主表工作表 原始辅助余额表 币种 生成批次";
+    for (n,(k,v)) in keys.split_whitespace().zip(["2","ledger-cleaner","序时账","示例","","","2025","202501","202512","序时账逐笔","否","","逐笔分录","2","序时账","","人民币","样例"]).enumerate(){
+        s.write_row(n as u32+1,0,["元信息",k,v,""]).unwrap();
+    }
+    s.write(1,2,2).unwrap().write(14,2,2).unwrap();
+    for (n,k) in cols.split_whitespace().enumerate(){
+        let role=match n{13=>"维度编码:未标注辅助1",14=>"维度名称:未标注辅助1",15=>"维度编码:未标注辅助2",16=>"维度名称:未标注辅助2",_=>k};
+        s.write_row(n as u32+19,0,["列角色",k,role]).unwrap();
+        s.write(n as u32+19,3,(n+1) as i32).unwrap();
+    }
+    s.write_row(36,0,["辅助原貌","2","5001",r#"{"对应":{"未标注辅助1":"项目"}}"#]).unwrap();
+    s.write_row(37,0,["辅助原貌","3","5001",r#"{"对应":{"未标注辅助1":"项目","未标注辅助2":"分类"},"占位":{"未标注辅助2":["","~"]}}"#]).unwrap();
+    let p=path("xlsx");
+    w.save(&p).unwrap();
+    let mut c=fresh();
+    save(&mut c,read(&p).unwrap());
+    assert_eq!(scalar(&c,"select count(*) from entries where dims='项目:甲'"),1);
+    assert_eq!(scalar(&c,"select count(distinct dims) from entries where k='J'"),2);
+    assert_eq!(scalar(&c,"select count(*) from entries where main='甲'"),2);
+    let marker=importer::dims::missing("分类",Some(&[String::new(),"~".into()]));
+    assert_eq!(c.query_row("select count(*) from entries where dims=?",[format!("项目:甲；{marker}")],|r|r.get::<_,i64>(0)).unwrap(),1);
+    w.worksheet_from_name("账表说明").unwrap().write(37,3,r#"{"对应":{"未标注辅助1":"项目","未标注辅助2":"分类"}}"#).unwrap();
+    let no_mark_file=path("xlsx");
+    w.save(&no_mark_file).unwrap();
+    let no_mark=read(&no_mark_file).unwrap();
+    let mut other=fresh();
+    let mut invalid=Batch::new(&other,no_mark).unwrap();
+    assert!(invalid.preview(&mut other).is_err());
+    w.worksheet_from_name("账表说明").unwrap().write(37,2,"5002").unwrap();
+    let broken=path("xlsx");
+    w.save(&broken).unwrap();
+    assert!(read(&broken).is_err());
+}
+
+#[test]
 fn 原表净额为零仍能查双边(){
     let mut c=fresh();
     save(&mut c,vec![sheet("余额","期间,科目编码,科目名称,期初余额,借方发生额,贷方发生额,期末余额\n202601,7001,示例,0,10,0,10")]);

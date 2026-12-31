@@ -16,18 +16,34 @@ pub fn decode(value: &str) -> Cow<'_, str> {
     }
     Cow::Owned(
         value
+            .replace("\u{e000}2", "")
             .replace("\u{e000}1", "；")
             .replace("\u{e000}0", "\u{e000}"),
     )
 }
 
 // 内部键在拆项和比较时始终保留编码，只在交付单值或展示文本时还原。
+// 原貌标记没有“键:值”中的冒号，参与完整组合比对，不作为客户或项目取数。
+pub fn missing(key: &str, mark: Option<&[String; 2]>) -> String {
+    let label = match mark {
+        Some([code,name]) => format!("{key}（占位编码 {code}，名称 {name}）"),
+        None => format!("{key}（空）"),
+    };
+    format!("{ESC}2{}", encode(&label.replace(':', "：")))
+}
+
+// 空列和占位已经排在所有真实维度之后，必须完全一致才能按部分维度归集。
+pub fn same_marks(a: &str, b: &str) -> bool {
+    let tail = |s: &str| s.find("\u{e000}2").unwrap_or(s.len());
+    a[tail(a)..] == b[tail(b)..]
+}
+
 pub fn parts(raw: &str) -> impl Iterator<Item = &str> {
     raw.split('；')
 }
 
 pub fn sql_text(expr: &str) -> String {
-    format!("replace(replace({expr},'{ESC}1','；'),'{ESC}0','{ESC}')")
+    format!("replace(replace(replace({expr},'{ESC}2',''),'{ESC}1','；'),'{ESC}0','{ESC}')")
 }
 
 pub fn unparsed(raw: &str, part: &str) -> bool {

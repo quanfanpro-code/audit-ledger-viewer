@@ -1794,12 +1794,22 @@ function Pane({
       return
     }
     const restrictions = { rawPeriod: q.rawPeriod, adjustments: q.adjustments }
+    // 空白和零金额单元格只用于进入下一层，不新增借贷筛选。
+    const side = !Number(row[j])
+      ? q.side
+      : ['dr', '借方发生'].includes(field)
+        ? '借'
+        : ['cr', '贷方发生'].includes(field)
+          ? '贷'
+          : q.side
     if (cross) {
       const dim = q.crossDim || '@party'
       navigate(
         '辅助余额',
         {
           ...restrictions,
+          balanceMode: '辅助汇总',
+          side,
           code,
           exactCode: true,
           aux: q.aux,
@@ -1822,7 +1832,14 @@ function Pane({
         : range && range.rawPeriod && /^\d{4}$/.test(range.rawPeriod)
           ? { from: +range.rawPeriod * 100 + 1, to: +range.rawPeriod * 100 + 12, rawPeriod: undefined }
           : restrictions
-      const periods = source.auxPeriodKeys
+      if (page === '辅助余额' && range && (source.sourceLines?.length ?? 0) > 1) {
+        const zero = (key: string) => /^-?0(\.0+)?$/.test(source[fields.indexOf(key)])
+        if ((side !== '贷' ? zero('dr') : true) && (side !== '借' ? zero('cr') : true)) {
+          msg('本行所查方向没有发生额。同组合其他行的分录请从有发生额的行查看。')
+          return
+        }
+      }
+      const periods = source.auxPeriodKeys ?? []
       const detail = !!periods?.length || !!row.auxiliary || page === '辅助余额'
       const members = periods?.length
         ? [...new Set(periods.map(([, key]) => key))]
@@ -1836,7 +1853,7 @@ function Pane({
               ? info?.children?.get(code)?.dimBy
               : undefined,
           ...period,
-          ...(detail && !periods?.length
+          ...(detail && !members?.length
             ? auxLink(
                 row.auxiliary ??
                   (page === '辅助余额' && row.rowId
@@ -1851,15 +1868,12 @@ function Pane({
                 aux: members[0],
                 auxKeys: members,
                 auxPeriodKeys: periods,
+                dimFilters: q.dimFilters,
                 exactAux: true,
               }
             : {}),
           exactCode: detail || row.rowKind === 'unassigned',
-          side: ['dr', '借方发生'].includes(field)
-            ? '借'
-            : ['cr', '贷方发生'].includes(field)
-              ? '贷'
-              : '',
+          side,
         },
         subject,
       )

@@ -156,6 +156,9 @@ pub fn abs(v: Option<i64>) -> String {
 }
 #[derive(Default, Clone)]
 struct Point {
+    sides: Option<[i64; 6]>,
+    multiple: bool,
+    net_only: bool,
     annual: bool,
     open: Option<i64>,
     close: Option<i64>,
@@ -182,6 +185,8 @@ struct Point {
 #[derive(Default)]
 struct Account {
     roll_entries: bool,
+    // 余额表覆盖期内的分录，含所查区间之后的月份，只用于核对边界。
+    activity: BTreeMap<i64,(i128,i128)>,
     name: String,
     name_rank: Option<(bool, i64, bool)>,
     points: BTreeMap<(i64, String), Point>,
@@ -192,6 +197,41 @@ struct Account {
     child_adjustments: BTreeSet<i64>,
 }
 impl Account {
+    // 同一对象只取起止时点。完整的原始双方余额不能被净额覆盖，
+    // 若原表合并了多笔相抵项目，期间有变动时不能倒猜借贷各是多少。
+    fn sides(&self, period: i64, opening: bool, net: Option<i64>,
+        periods: &BTreeSet<(i64,String)>) -> Option<[i64; 2]> {
+        let n=net?;
+        let cut=period-i64::from(opening);
+        let mut uncertain=false;
+        for ((p,_),x) in &self.points {
+            if !x.b || x.cover<0 || x.first>period || *p<period {continue;}
+            let Some([od,oc,dr,cr,ed,ec])=x.sides else {
+                uncertain |= x.net_only;
+                continue;
+            };
+            let start=od.checked_sub(oc);
+            let end=ed.checked_sub(ec);
+            if opening && x.first==period && net.is_some() && start==net { return Some([od,oc]); }
+            if !opening && *p==period && net.is_some() && end==net { return Some([ed,ec]); }
+            // 借贷分开核平。只沿没有发生且逐月有资料的一侧承接，不用相等的净额猜方向。
+            let flows=self.activity.range(x.first..=*p).fold((0,0),|(d,c),(_,v)|(d+v.0,c+v.1));
+            if flows==(i128::from(dr),i128::from(cr)) && !x.conflict && !x.assigned
+                && x.first/100==*p/100 && *p%100<=12 && x.included.is_empty() && x.cover<=*p
+                && self.inactive.range(x.first..=*p).next().is_none() {
+                let quiet=|lo,hi| (lo..=hi).all(|m| periods.contains(&normal(m)) && !self.activity.contains_key(&m));
+                let left=start==net && quiet(x.first,cut);
+                let right=end==net && quiet(cut+1,*p);
+                if left && right && [od,oc]!=[ed,ec] {return None;}
+                if left {return Some([od,oc]);}
+                if right {return Some([ed,ec]);}
+            }
+            uncertain |= x.multiple || od!=0 && oc!=0 || ed!=0 && ec!=0 ||
+                [od,oc,ed,ec].iter().any(|v| *v<0);
+        }
+        if uncertain {None} else {Some([n.max(0),n.min(0).checked_neg()?])}
+    }
+
     fn next_activity(&self, p: i64) -> i64 {
         let end = p / 100 * 100 + 13;
         self.points
@@ -1021,6 +1061,7 @@ impl AuxIndex {
                 let mut ranges = BTreeMap::<_, Vec<_>>::new();
                 for child in group {
                     if child == ds
+                        || !dims::same_marks(ds,child)
                         || !dimensions(ds).all(|v| dimensions(child).any(|s| s == v))
                         || dimensions(child).count() <= size
                     {
@@ -1400,6 +1441,7 @@ impl AuxIndex {
                 .flatten()
                 .filter(move |key| {
                     dimensions(key).next() == Some(part)
+                        && dims::same_marks(key,dims)
                         && dimensions(key).all(|v| dimensions(dims).any(|s| s == v))
                 })
                 .map(String::as_str)
@@ -1879,7 +1921,7 @@ fn build_inner(
     } else {
         String::new()
     };
-    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included,id,row_role FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,length(rawp)=4,id"))?;
+    let mut stmt=c.prepare(&format!("SELECT code,{dim},p,name,opening,closing,dr,cr,firstp,cover,src,line,qty,unit,price,rawp,included,id,row_role,original_sides FROM entries h WHERE k='{kind}' AND {basis}{skip} ORDER BY (cover>=0) DESC,{priority}(firstp={from}) DESC,(firstp=p) DESC,length(rawp)=4,id"))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let key: (String, String) = (r.get(0)?, r.get(1)?);
@@ -1923,10 +1965,19 @@ fn build_inner(
                 (p, rawp.clone())
             })
             .or_default();
+        let sides=r.get::<_,Option<String>>(19)?.filter(|s| !s.is_empty())
+            .map(|text|serde_json::from_str::<[i64;6]>(&text)).transpose()?;
         if x.b && aux && r.get::<_,Option<String>>(18)?.is_some() &&
            x.src==r.get::<_,i64>(10)? && x.first==r.get::<_,i64>(8)? {
             // 原表展示保留每一行。推算按对象累计，列出组成该对象的所有源行。
             let add=|a:i64,b:i64|a.checked_add(b).context("辅助明细汇总金额超限");
+            x.multiple=true;
+            if let (Some(total),Some(values))=(&mut x.sides,sides) {
+                for (v,n) in total.iter_mut().zip(values) {*v=add(*v,n)?;}
+            } else {
+                x.sides=None;
+                x.net_only=true;
+            }
             x.d=add(x.d,r.get::<_,Option<i64>>(6)?.unwrap_or_default())?;
             x.t=add(x.t,r.get::<_,Option<i64>>(7)?.unwrap_or_default())?;
             x.open=x.open.zip(r.get(4)?).map(|(a,b)|add(a,b)).transpose()?;
@@ -1947,6 +1998,8 @@ fn build_inner(
             group.map_or([r.get(4)?, r.get(6)?, r.get(7)?, r.get(5)?], |g| g.amounts);
         x.open = open;
         x.annual = annual;
+        x.sides=sides;
+        x.net_only=sides.is_none() && r.get::<_,Option<String>>(18)?.is_some();
         x.close = close.filter(|_| !annual || entire_year);
         x.has_flow = (!annual || entire_year) && (d.is_some() || t.is_some());
         x.d = d.unwrap_or(0);
@@ -2031,7 +2084,7 @@ fn build_inner(
     let mut monthly_checks = BTreeMap::new();
     let sql = if aux {
         let dim = flow_dims;
-        format!("SELECT code,{dim},p,CASE WHEN min(name)=max(name) THEN min(name) ELSE '{NAME_CONFLICT}' END,sum(dr),sum(cr),min(src),min(line),CASE WHEN count(*) FILTER(WHERE (ifnull(dr,0)<>0 OR ifnull(cr,0)<>0) AND nullif(trim(qty),'') IS NULL)=0 THEN sum(CAST(qty AS REAL)) END,min(unit),max(unit),rawp FROM entries WHERE {types} AND {cond} GROUP BY code,{dim},rawp")
+        format!("SELECT code,{dim},p,CASE WHEN min(name)=max(name) THEN min(name) ELSE '{NAME_CONFLICT}' END,sum(dr),sum(cr),min(src),min(line),CASE WHEN count(*) FILTER(WHERE (ifnull(dr,0)<>0 OR ifnull(cr,0)<>0) AND nullif(trim(qty),'') IS NULL)=0 THEN sum(CAST(qty AS REAL)) END,min(unit),max(unit),rawp,max(ifnull(dr,0)<>0 OR ifnull(cr,0)<>0) FROM entries WHERE {types} AND {cond} GROUP BY code,{dim},rawp")
     } else {
         format!(
             "SELECT code,'',p,name,dr,cr,src,line,qty,min_unit,max_unit,rawp FROM flows WHERE {cond}"
@@ -2062,7 +2115,7 @@ fn build_inner(
                 })
         };
         if aux && !accounts.get(&key).is_some_and(covers) {
-            if empty_keys
+            if dims::same_marks("",&key.1) && empty_keys
                 .get(&key.0)
                 .is_some_and(|dim| dim_value(&key.1, dim).is_none())
                 && accounts
@@ -2090,9 +2143,16 @@ fn build_inner(
                 }
             }
         }
+        let d = i128::from(r.get::<_, Option<i64>>(4)?.unwrap_or_default());
+        let t = i128::from(r.get::<_, Option<i64>>(5)?.unwrap_or_default());
+        if matches!(q.page.as_str(),"跨科目汇总"|"辅助余额"|"余额") && (!aux || r.get::<_,bool>(12)?) {
+            if let Some(a)=accounts.get_mut(&key) {
+                let pair=a.activity.entry(p).or_default();
+                pair.0+=d;
+                pair.1+=t;
+            }
+        }
         if !cross_year && p / 100 == to / 100 && p % 100 <= 12 {
-            let d = i128::from(r.get::<_, Option<i64>>(4)?.unwrap_or_default());
-            let t = i128::from(r.get::<_, Option<i64>>(5)?.unwrap_or_default());
             let accumulate = |sums: &mut (i128, i128)| {
                 sums.0 += d;
                 sums.1 += t;
@@ -3017,9 +3077,18 @@ fn build_inner(
         {
             continue;
         }
+        let mut both=false;
+        if matches!(q.page.as_str(),"跨科目汇总"|"辅助余额"|"余额") &&
+            a.points.values().any(|x| x.sides.is_some() || x.net_only) {
+            let sides=[a.sides(from,true,open,&periods),a.sides(to,false,close,&periods)];
+            both=sides.iter().flatten().any(|x| *x!=[0,0]);
+            if let Some([d,c])=sides[0] {open=d.checked_sub(c);}
+            if let Some([d,c])=sides[1] {close=d.checked_sub(c);}
+            table.balance_sides.insert(key.clone(),sides);
+        }
         if q.zero && close == Some(0)
             || q.idle && dr == 0 && cr == 0
-            || q.hide_all_zero && available && (open, dr, cr, close) == (Some(0), 0, 0, Some(0))
+            || q.hide_all_zero && available && !both && (open, dr, cr, close) == (Some(0), 0, 0, Some(0))
         {
             continue;
         }
@@ -3256,9 +3325,15 @@ fn totals(table: &Table, paths: &Paths) -> Result<Value> {
             *ok &= value.is_some();
         }
         let [a, dr, cr, b] = amount.0.map(Option::unwrap_or_default);
+        let [o,e]=table.balance_sides.get(&(r[0].clone(),String::new())).copied()
+            .unwrap_or([Some([a.max(0), -a.min(0)]),Some([b.max(0), -b.min(0)])]);
+        included[0]&=o.is_some();
+        included[3]&=e.is_some();
+        let [od,oc]=o.unwrap_or_default();
+        let [ed,ec]=e.unwrap_or_default();
         for (s, x) in sums
             .iter_mut()
-            .zip([a.max(0), -a.min(0), dr, cr, b.max(0), -b.min(0)])
+            .zip([od,oc,dr,cr,ed,ec])
         {
             *s = s.checked_add(x).context("全账合计超限")?;
         }
@@ -3464,6 +3539,8 @@ fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
         let close = r.get(7)?;
         let src: i64 = r.get(11)?;
         let line: i64 = r.get(12)?;
+        let raw_sides=text(17)?;
+        let six=(!raw_sides.is_empty()).then(||serde_json::from_str::<[i64;6]>(&raw_sides)).transpose()?;
         if aux
             && (!q.matches_aux(&ds)
                 || !q.matches_dims(&ds)
@@ -3475,7 +3552,7 @@ fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
                     || dims::decode(&ds).contains(&q.search))
                 || q.zero && close == Some(0)
                 || q.idle && (dr, cr) == (Some(0), Some(0))
-                || q.hide_all_zero && [open, dr, cr, close] == [Some(0); 4])
+                || q.hide_all_zero && [open, dr, cr, close] == [Some(0); 4] && six.is_none_or(|v|v==[0;6]))
         {
             continue;
         }
@@ -3502,12 +3579,20 @@ fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
             );
             paths.insert(code.clone(), path.clone());
         }
-        let raw_sides=text(17)?;
-        if !raw_sides.is_empty() {
-            let sides:[i64;6]=serde_json::from_str(&raw_sides)?;
+        if let Some(sides)=six {
+            if !aux {
+                t.balance_sides.insert((code.clone(),String::new()),[Some([sides[0],sides[1]]),Some([sides[4],sides[5]])]);
+            }
             let id=if aux {json!([code,ds,src.to_string(),line.to_string()])}else{json!([code,""])};
             t.row_meta.entry(id.to_string()).or_default()["originalSides"]=json!(sides.map(money));
         }
+        let display=|net,i:usize| match six.map(|v|[v[i],v[i+1]]) {
+            Some([d,0]) if d<0 => ("借".into(),money(d)),
+            Some([0,c]) if c<0 => ("贷".into(),money(c)),
+            _ => (dir(net),abs(net)),
+        };
+        let (od,oa)=display(open,0);
+        let (ed,ea)=display(close,4);
         let n = level.unwrap_or(path.len() + 1);
         levels.insert(code.clone(), n);
         let basis = if text(14)? == "按原表辅助明细汇总" {
@@ -3520,12 +3605,12 @@ fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
             name,
             if text(16)?=="未知" {"0".into()}else{n.to_string()},
             ds,
-            dir(open),
-            abs(open),
+            od,
+            oa,
             dr.map(money).unwrap_or_default(),
             cr.map(money).unwrap_or_default(),
-            dir(close),
-            abs(close),
+            ed,
+            ea,
             text(8)?,
             text(9)?,
             text(10)?,
@@ -3536,11 +3621,20 @@ fn original(c: &Connection, q: &Query, aux: bool) -> Result<(Table, Paths)> {
     }
     if aux {
         t.sort(q);
+        let mut same=BTreeMap::<_,Vec<usize>>::new();
+        for r in &t.rows {
+            same.entry((r[0].clone(),r[3].clone())).or_default().push(r[15].parse()?);
+        }
         for row in &mut t.rows {
             let id = json!([row[0], row[3], row[14], row[15]]).to_string();
             let meta=t.row_meta.entry(id.clone()).or_default();
             meta["auxiliary"]=json!(row[3]);
             meta["auxKeys"]=json!([row[3]]);
+            let lines=&same[&(row[0].clone(),row[3].clone())];
+            if lines.len()>1 {
+                meta["sourceLines"]=json!(lines);
+                if t.note.is_empty() {t.note="同一科目有多行辅助组合相同，仅能按组合联查分录。".into();}
+            }
             t.row_ids.push(id);
             row[3] = super::query::clean_dims_display(&row[3]);
         }
@@ -3573,11 +3667,9 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
                     meta["auxiliary"] = json!(ds);
                 }
             }
-            if r[3].is_empty() {
-                let meta = t.row_meta.entry(id.clone()).or_default();
-                if meta["auxKeys"].is_null() {
-                    meta["auxKeys"] = json!([""]);
-                }
+            let meta = t.row_meta.entry(id.clone()).or_default();
+            if meta["auxKeys"].is_null() {
+                meta["auxKeys"] = json!([r[3]]);
             }
             t.row_ids.push(id);
             r[3] = super::query::clean_dims_display(&r[3]);
@@ -3726,6 +3818,7 @@ pub fn view(c: &Connection, q: &Query) -> Result<Table> {
                 && val(&r[6])? == 0
                 && val(&r[7])? == 0
             || q.hide_all_zero && Amounts::read(r)?.0 == [Some(0); 4]
+                && !t.balance_sides.get(&(code.clone(),String::new())).is_some_and(|s| s.iter().flatten().any(|v|*v!=[0,0]))
         {
             continue;
         }
@@ -4046,40 +4139,15 @@ struct CrossAmounts {
     missing: [bool; 3],
 }
 impl CrossAmounts {
-    fn add(&mut self, Amounts([open, dr, cr, close]): Amounts) -> Result<()> {
-        for (i, known) in [
-            open.is_some(),
-            dr.is_some() && cr.is_some(),
-            close.is_some(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            self.missing[i] |= !known;
-        }
-        let debit = |n: i64| n.max(0);
-        let credit = |n: i64| n.min(0);
-        for (i, v) in [
-            open.map(debit),
-            open.map(credit),
-            dr,
-            cr,
-            close.map(debit),
-            close.map(credit),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if let Some(n) = v {
-                let sum = self.sums[i].unwrap_or(0);
-                self.sums[i] = Some(
-                    if i == 1 || i == 5 {
-                        sum.checked_sub(n)
-                    } else {
-                        sum.checked_add(n)
-                    }
-                    .context("跨科目金额超限")?,
-                );
+    fn add(&mut self, Amounts([open, dr, cr, close]): Amounts, sides: Option<&[Option<[i64;2]>;2]>) -> Result<()> {
+        let [o,e] = sides.copied().unwrap_or_else(||[open,close].map(|v|v.map(|n|[n.max(0),-n.min(0)])));
+        self.missing[0] |= o.is_none();
+        self.missing[1] |= dr.is_none() || cr.is_none();
+        self.missing[2] |= e.is_none();
+        let values=[o.map(|x|x[0]), o.map(|x|x[1]), dr, cr, e.map(|x|x[0]), e.map(|x|x[1])];
+        for (sum, value) in self.sums.iter_mut().zip(values) {
+            if let Some(n) = value {
+                *sum = Some(sum.unwrap_or(0).checked_add(n).context("跨科目金额超限")?);
             }
         }
         Ok(())
@@ -4126,7 +4194,6 @@ pub fn party_cross_summary(c: &Connection, a: &Value) -> Result<Value> {
     let (first,last)=bounds(c,&q)?;
     let tree=period_paths(c,first,last)?;
     let branches=table.rows.iter().flat_map(|r|path_for(&tree,&r[0])).collect::<BTreeSet<_>>();
-    let mut sides=c.prepare_cached("SELECT original_sides FROM entries WHERE k='H' AND code=? AND dims=? AND firstp=? AND p=? AND original_sides<>''")?;
     let mut groups = BTreeMap::<&str, (&str, CrossAmounts)>::new();
     let mut total = CrossAmounts::default();
     for r in &table.rows {
@@ -4139,23 +4206,9 @@ pub fn party_cross_summary(c: &Connection, a: &Value) -> Result<Value> {
             .entry(code)
             .or_insert_with(|| (&r[1], Default::default()))
             .1;
-        let mut raw=sides.query(rusqlite::params![code,r[3],first,last])?;
-        let mut six=[0i64;6];
-        let mut found=false;
-        while let Some(row)=raw.next()?{
-            found=true;
-            let values:[i64;6]=serde_json::from_str(&row.get::<_,String>(0)?)?;
-            for (n,v) in six.iter_mut().zip(values){*n=n.checked_add(v).context("双边合计超限")?;}
-        }
-        let [od,oc,d,t,ed,ec]=six;
-        if found && amounts.0==[od.checked_sub(oc),Some(d),Some(t),ed.checked_sub(ec)]{
-            for a in [&mut *group,&mut total]{
-                for (n,v) in a.sums.iter_mut().zip(six){*n=Some(n.unwrap_or(0).checked_add(v).context("跨科目汇总超限")?);}
-            }
-        }else{
-            group.add(amounts)?;
-            total.add(amounts)?;
-        }
+        let sides=table.balance_sides.get(&(r[0].clone(),r[3].clone()));
+        group.add(amounts,sides)?;
+        total.add(amounts,sides)?;
         if table
             .incomplete_flows
             .contains(&(r[0].clone(), r[3].clone()))

@@ -62,7 +62,15 @@ pub(super) fn verify(book:&[Sheet], note:&Sheet, places:usize)->Result<Vec<Vec<S
             id[2]==n.to_string() && a[0]==id[2] && !id[3].is_empty() && r[0]==id[3],
             "余额表第{n}行归属错误，请重新清洗");
         let mut signed=normalized(&id[..7],&[0,2,6],0..0,places)?;
-        signed.push(json!(normalized(r,&[10],4..10,places)?));
+        let cells=normalized(r,&[10],4..10,places)?;
+        if !a[6].is_empty() {
+            let [od,oc,d,c,ed,ec]:[i64;6]=serde_json::from_str(&a[6])?;
+            let val=|j:usize| cells[j].as_str().unwrap_or("0").parse::<i64>();
+            ensure!(od.checked_sub(oc)==val(4)?.checked_sub(val(5)?) &&
+                d==val(6)? && c==val(7)? && ed.checked_sub(ec)==val(8)?.checked_sub(val(9)?),
+                "余额表第{n}行原始借贷金额与主表不符");
+        }
+        signed.push(json!(cells));
         ensure!(hash(json!(signed))==id[7],"余额表第{n}行内容已变更");
         let control=id[4]=="科目汇总";
         ensure!(control!=r[10].is_empty() && control==a[1].is_empty(),"第{n}行属性矛盾");

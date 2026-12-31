@@ -107,7 +107,7 @@ export function project(
         (k === 'opening' || k === 'closing') &&
         get(k === 'opening' ? 'openDir' : 'dir') === '贷'
       )
-        return '-' + value
+        return value.startsWith('-') ? value.slice(1) : '-' + value
       return value
     }),
     {
