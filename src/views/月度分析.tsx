@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { useEffect, useState } from 'react'
 import { call } from '../Import'
 import type { Report } from '../Stage'
@@ -376,7 +377,7 @@ export const MonthlyView = withPeriods((p) => {
             按分录推算余额
           </label>
         )}
-        <select
+        <搜索下拉框
           aria-label="时间模式"
           value={mode}
           onChange={(e) => time(e.target.value)}
@@ -384,8 +385,8 @@ export const MonthlyView = withPeriods((p) => {
           <option value="single">单年逐月</option>
           <option value="continuous">多年连续</option>
           <option value="same_month">历年同月并排对比</option>
-        </select>
-        <select
+        </搜索下拉框>
+        <搜索下拉框
           aria-label="年度"
           value={mode === 'single' ? year : first}
           onChange={(e) =>
@@ -395,18 +396,18 @@ export const MonthlyView = withPeriods((p) => {
           {years.map((x) => (
             <option key={x.year}>{x.year}</option>
           ))}
-        </select>
+        </搜索下拉框>
         {mode !== 'single' && '至 ' + last}
         {mode === 'same_month' && (
-          <select value={month} onChange={(e) => change(+e.target.value)}>
+          <搜索下拉框 value={month} onChange={(e) => change(+e.target.value)}>
             {Array.from({ length: 12 }, (_, i) => (
               <option key={i} value={i + 1}>
                 {i + 1}月
               </option>
             ))}
-          </select>
+          </搜索下拉框>
         )}
-        <select
+        <搜索下拉框
           aria-label="图表指标"
           value={field}
           onChange={(e) => setField(+e.target.value)}
@@ -416,7 +417,7 @@ export const MonthlyView = withPeriods((p) => {
               {h}
             </option>
           ))}
-        </select>
+        </搜索下拉框>
         {['柱状图', '折线图'].map((s, i) => (
           <button
             key={s}

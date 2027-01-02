@@ -1,4 +1,5 @@
-﻿import { useEffect, useState } from 'react'
+﻿import { 搜索下拉框 } from '../components/搜索下拉框'
+import { useEffect, useState } from 'react'
 import { call } from '../Import'
 import { writeTable } from '../ledger'
 import './原表查阅.css'
@@ -76,7 +77,7 @@ export function OriginalSheet({
       >
         <header>
           <h3>原表查阅</h3>
-          <select
+          <搜索下拉框
             aria-label="选择原表"
             disabled={saving}
             value={id ?? ''}
@@ -91,7 +92,7 @@ export function OriginalSheet({
                 {file} / {sheet}　{created}　#{key}
               </option>
             ))}
-          </select>
+          </搜索下拉框>
           <button disabled={saving} onClick={close}>
             关闭
           </button>

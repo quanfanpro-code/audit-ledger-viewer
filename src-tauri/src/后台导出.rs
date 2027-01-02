@@ -6,7 +6,12 @@ use std::path::{Path, PathBuf};
 
 // 后台导出入口：仅处理 export、exportOriginal、pack 三个操作。
 // a.path 只是指定的新结果文件，不参与任何计算或分析请求。
-pub(super) fn run(s: &mut Session, op: &str, a: &Value) -> Result<Value> {
+pub(super) fn run(
+    s: &mut Session,
+    op: &str,
+    a: &Value,
+    trial: Option<&crate::aging::Calculated>,
+) -> Result<Value> {
     ensure!(a.is_object(), "导出参数必须为对象");
     let path = out_path(a)?;
     let mut a = a.clone();
@@ -16,7 +21,7 @@ pub(super) fn run(s: &mut Session, op: &str, a: &Value) -> Result<Value> {
         fields.insert("tabId".into(), json!(""));
     }
     match op {
-        "export" => export(s, &mut a, &path),
+        "export" => export(s, &mut a, &path, trial),
         "exportOriginal" => export_original(s, &a, &path),
         "pack" => pack(s, &a, &path),
         _ => bail!("未知导出操作"),
@@ -148,18 +153,45 @@ fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     super::super::Desk::default().write_export(path, data, || Ok(()))
 }
 
+// 账龄工作簿落盘：生成端已校验工作簿，临时文件写完同步后回读核实磁盘字节一致，
+// 失败不留下目标文件。
+fn write_new_aging(path: &Path, data: &[u8]) -> Result<()> {
+    ensure!(!path.exists(), "目标文件已存在，请另选新文件名，以免覆盖");
+    super::super::Desk::default().write_export_readback(path, data, || Ok(()))
+}
+
 fn shown(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn export(s: &mut Session, a: &mut Value, path: &Path) -> Result<Value> {
+fn export(s: &mut Session, a: &mut Value, path: &Path, trial: Option<&crate::aging::Calculated>) -> Result<Value> {
     let finance = flag(a, "finance")?;
     let pairs = flag(a, "pairs")?;
     let batch = flag(a, "batch")?;
+    let aging = match a.get("aging") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) | Some(Value::Object(_)) => true,
+        Some(_) => bail!("aging 只能为布尔值或对象"),
+    };
     if let Some(v) = a.get("snapshot") {
         ensure!(v.is_object() || v.is_null(), "snapshot 必须为对象");
     }
     let snapshot = a["snapshot"].is_object();
+    if aging {
+        let conflict = finance
+            || pairs
+            || batch
+            || snapshot
+            || a.get("q").is_some_and(|v| !v.is_null())
+            || a.get("mode").is_some_and(|v| !v.is_null())
+            || a.get("rects").is_some_and(|v| !v.is_null())
+            || a.get("exportScope").is_some_and(|v| !v.is_null());
+        ensure!(
+            !conflict,
+            "账龄导出不能与财务分析、对方科目、快照、选区或批量来源同时使用"
+        );
+        return export_aging(s, a, path, trial);
+    }
     if batch {
         ensure!(finance, "合并导出仅用于财务分析");
     }
@@ -171,6 +203,97 @@ fn export(s: &mut Session, a: &mut Value, path: &Path) -> Result<Value> {
     } else {
         export_selection(s, a, path)
     }
+}
+
+// 账龄工作簿导出：只读复用当前已保存结果或本次请求的临时试算载荷，不重新计算。
+fn export_aging(
+    s: &mut Session,
+    a: &Value,
+    path: &Path,
+    trial: Option<&crate::aging::Calculated>,
+) -> Result<Value> {
+    check_ext(path, "xlsx")?;
+    let mut req = match a.get("aging") {
+        Some(Value::Object(obj)) => {
+            let mut base = Value::Object(obj.clone());
+            if let (Some(dst), Some(src)) = (base.as_object_mut(), a.as_object()) {
+                for (k, v) in src {
+                    if !matches!(k.as_str(), "aging" | "path" | "tabId") {
+                        ensure!(dst.get(k).is_none_or(|value| value == v), "账龄导出参数 {k} 内外不一致");
+                        dst.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            base
+        }
+        _ => a.clone(),
+    };
+    if let Some(obj) = req.as_object_mut() {
+        obj.remove("aging");
+        obj.remove("tabId");
+    }
+    ensure!(
+        !a.get("trial").is_some_and(Value::is_object)
+            && !req.get("trial").is_some_and(Value::is_object),
+        "账龄导出不接受内联试算对象；请先执行 agingTrial，并在同一请求内用 trial 标记或 source=trial 导出"
+    );
+    for key in req.as_object().context("账龄导出参数必须为对象")?.keys() {
+        ensure!(matches!(key.as_str(), "source" | "trial" | "resultId" | "startDate" | "cutoffDate"
+            | "cutoffDates" | "rowsPerSheet" | "format" | "revision" | "epoch" | "ticket"), "账龄导出只支持整份结果，不支持参数 {key}");
+    }
+    ensure!(req.get("format").is_none_or(|v| v == "xlsx"), "账龄导出仅支持 xlsx 格式");
+    if let Some(source) = req.get("source") {
+        ensure!(source == "trial" || source == "saved", "账龄导出来源只能为 saved 或 trial");
+    }
+    if let Some(trial) = req.get("trial") {
+        ensure!(trial.is_boolean(), "账龄导出 trial 须为布尔值");
+        ensure!(req.get("source").is_none_or(|s| (s == "trial") == (trial == true)), "账龄导出来源与试算标记冲突");
+    }
+    let want_trial = req["trial"] == true || req["source"].as_str() == Some("trial");
+    let conn = s.db.as_ref().context("请先打开账套")?;
+    let data = if want_trial {
+        let calc = trial.context("本次请求没有临时试算结果，请先执行 agingTrial")?;
+        // 同一请求、同一账套内的真实试算可直接导出：允许省略 resultId，由本次
+        // 试算编号补入请求与工作簿；用户显式提供时必须是非空字符串且严格一致。
+        let rid = match req.get("resultId") {
+            None => calc.result_id.clone(),
+            Some(v) => {
+                let text = v.as_str().context("结果编号 resultId 必须为非空字符串")?;
+                ensure!(
+                    !text.trim().is_empty() && text.trim() == text,
+                    "结果编号 resultId 必须为非空字符串，不能为空白或带首尾空白"
+                );
+                ensure!(
+                    calc.result_id == text,
+                    "试算结果编号不符，请使用本次试算返回的 resultId"
+                );
+                text.to_owned()
+            }
+        };
+        req["resultId"] = json!(rid);
+        // 直接把真实试算结构交给导出层核验与制表，避免整包 JSON 序列化再解析。
+        crate::aging::excel::export_calculated(conn, &req, calc, &|| false)?
+    } else {
+        let rid = match req.get("resultId") {
+            Some(v) => {
+                let text = v.as_str().context("结果编号 resultId 必须为非空字符串")?;
+                ensure!(
+                    !text.trim().is_empty() && text.trim() == text,
+                    "结果编号 resultId 必须为非空字符串，不能为空白或带首尾空白"
+                );
+                text.to_owned()
+            }
+            None => bail!("账龄导出须指定结果编号 resultId"),
+        };
+        let current = crate::aging::store::read_header(conn)?;
+        ensure!(
+            current.as_ref().is_some_and(|h| h.id == rid),
+            "结果编号 {rid} 不符或已失效，请先读取当前状态再导出"
+        );
+        crate::aging::excel::export_bytes(conn, &req, None, &|| false)?
+    };
+    write_new_aging(path, &data)?;
+    Ok(json!({"path": shown(path), "trial": want_trial}))
 }
 
 fn export_finance(s: &mut Session, a: &Value, path: &Path) -> Result<Value> {

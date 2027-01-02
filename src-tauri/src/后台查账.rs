@@ -65,6 +65,48 @@ const READ_OPS: &[&str] = &[
     "auditMembers",
     "pairGroups",
     "pairs",
+    "aging",
+    "agingTrial",
+];
+// 账龄查询的视图与字段白名单：日期一律按日传入，金额在结果中为精确字符串。
+const AGING_VIEWS: &[&str] = &[
+    "status",
+    "subjects",
+    "parties",
+    "sources",
+    "reviews",
+    "reconcile",
+    "opening",
+];
+const AGING_FIELDS: &[&str] = &[
+    "view",
+    "source",
+    "resultId",
+    "startDate",
+    "cutoffDate",
+    "limitsDays",
+    "includeBills",
+    "subjectScope",
+    "code",
+    "party",
+    "partyName",
+    "codeName",
+    "band",
+    "direction",
+    "side",
+    "olderThanDays",
+    "search",
+    "index",
+    "all",
+    "full",
+];
+const AGING_TRIAL_FIELDS: &[&str] = &[
+    "startDate",
+    "cutoffDate",
+    "cutoffDates",
+    "limitsDays",
+    "includeBills",
+    "subjectScope",
 ];
 const EXPORT_OPS: &[&str] = &["export", "exportOriginal", "pack"];
 const QUERY_FIELDS: &[&str] = &[
@@ -147,9 +189,11 @@ const QUERY_FIELDS: &[&str] = &[
 ];
 
 #[derive(Default)]
-struct StepState {
-    epoch: Option<u64>,
-    ticket: Option<u64>,
+pub(crate) struct StepState {
+    pub(crate) epoch: Option<u64>,
+    pub(crate) ticket: Option<u64>,
+    // 同一账套同一组步骤内的真实类型临时试算结果，只读，不写回账套。
+    pub(crate) aging_trial: Option<Arc<crate::aging::Calculated>>,
 }
 
 struct CliOptions {
@@ -162,10 +206,24 @@ fn error_text(e: &anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+// 账龄按日传参：只接受 YYYY-MM-DD 的有效日历日期，不接受年月数字。
+fn aging_date(v: &Value, name: &str) -> Result<chrono::NaiveDate> {
+    let s = v
+        .as_str()
+        .with_context(|| format!("{name} 必须为 YYYY-MM-DD 字符串"))?;
+    ensure!(
+        s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-',
+        "{name} 必须为 YYYY-MM-DD 格式"
+    );
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .with_context(|| format!("{name} 不是有效日期：{s}"))
+}
+
 fn help_data() -> Value {
     json!({
         "program": "超级小账套后台只读查账",
         "version": env!("CARGO_PKG_VERSION"),
+        "exportable": "是否为正式可交付结果（非核查预览）。核查预览仍可带“预览稿”标识导出供核查。试算不写回。",
         "queryFields": QUERY_FIELDS,
         "example": {"book":"C:/示例/示例.auditbook","steps":[{"op":"info"},{"op":"query","a":{"q":{"page":"序时账"}}},{"op":"page","a":{"index":0}}]},
         "usage": [
@@ -183,9 +241,30 @@ fn help_data() -> Value {
         "pages": QUERY_PAGES,
         "ops": READ_OPS,
         "exports": EXPORT_OPS,
+        "agingViews": AGING_VIEWS,
+        "agingFields": AGING_FIELDS,
+        "agingTrialFields": AGING_TRIAL_FIELDS,
+        "agingGuide": {
+            "status": "先查 state。not_calculated 尚未计算；ready 已保存，含 resultId、completedAt、cutoffDate，多期另见 cutoffDates、sections。版本过期、损坏或依据失效报错，不能当成未计算或零。",
+            "results": "subjects、parties、sources、reconcile 默认 source=saved，必传 resultId 和 cutoffDate；source=trial 仅引用同账同请求的试算，多期须指定截止日。trial 表示试算未写回；preview 表示仅供核查，不能当正式结果。",
+            "subjects": "按科目和方向汇总，search 搜编码或名称；可按 code、party、direction（借/贷/debit/credit，别名 side 用借/贷）、olderThanDays（严格超过）筛选。spanned 为跨阈值无法判定金额。",
+            "parties": "按单位和方向汇总，search 搜单位，其他筛选同 subjects；跨科目会合并，逐科目请传 code。closing 期末，band0 起按 bandLabels 分档，opening 其中期初带入。",
+            "sources": "至少指定 code 或 party，支持方向和天数筛选；band=-1 全部余额，-2 期初带入，非负为档号。partyName/codeName 用于标题。dir、rawCode、rawName、voucherKey 随行返回，期初无凭证可为空。",
+            "reconcile": "对抵前原账与对抵后列示按科目、方向核对。accounts 逐户；subjectStart/subjectCutoff 含 raw、code、top、basis（原表或滚算）、control、parts、gap；partyCutoff 分户差异；startGaps 含 unknown；yearBridges 跨年断档、yearObservations 单侧零余额观察，含 raw/unit/year/previous/opening/gap/status/blocking；startDetails、cutoffDetails、blockers、notes、offsets、reclass 为明细和说明。无依据的 null 不作零。offsets、reclass 的底层整数金额单位为万分之一元。",
+            "reviews": "待核实与判断记录按 rowKind 区分；无有效结果可独立查看历史，留意 staleResult、staleMessage。不能写入判断。",
+            "opening": "期初设置预览，支持 startDate、limitsDays、includeBills、subjectScope；日初余额 balance、分档及依据 source。独立预览不绑定已保存编号。",
+            "agingTrial": "必填 startDate，cutoffDate 与非空不重复的 cutoffDates 二选一，不得早于起算日。可选 includeBills 布尔、subjectScope 数组、limitsDays 为 1 到 36500 的严格递增整数数组（空数组为一档）。返回摘要和 resultId，多期见 sections，明细另查。",
+            "paging": "六个表格视图 index 为从零起的行偏移，每页最多 512 行。all:true 或 full:true 从头取全，pages 按 index/returned 分组。count/total、totals 为整个筛选范围，returned、hasMore 为本页信息。按 cols/colKeys/colTypes 解读 rows 的 rowId 和 cells。",
+            "export": "export 的 a.path 为新建绝对 .xlsx 路径，aging 为 true 或参数对象。只导出整份结果，不接受筛选、混合来源或冲突标记；返回 path、trial，预览标记见工作簿参数说明。"
+        },
         "notes": [
             "只读拒绝新增、导入、改账、勾选、确认、手工拆分、保存映射、修改配置和后台拆分任务。",
             "班福分析 benford 可传四位整数 year 筛选样本月份，省略时返回全账。",
+            "账龄 aging 默认读取已保存结果，view 选择状态、科目、单位、来源、核对、核实记录或期初；未计算不补算，失效拒读。",
+            "账龄 agingTrial 是明确要求的临时试算：只读、不写账龄表，结果只在本请求内通过 source=trial 引用，不更新桌面计算时间。",
+            "账龄导出 export 的 aging 分支：始终导出完整工作簿，包含当前结果已计算的全部截止日，每个截止日一张独立结果页及明细，不提供单选期间；已保存结果必须指定当前结果编号 resultId；可选 cutoffDate 仅核对所给日期是否为已计算截止日，不缩小导出范围；可选 cutoffDates 须为非空日期数组且与当前结果已计算截止日列表完全一致（顺序一致），不能导出未计算期间，cutoffDate 与 cutoffDates 不得同时传入；日期参数均须为合法的 YYYY-MM-DD 字符串，省略合法，空白、数字、null、非法日期、非数组、空数组及单日期与列表冲突均拒绝；同一请求、同一账套内先执行 agingTrial 后，可用 trial:true 或 source:\"trial\" 直接导出本次试算，省略 resultId 时自动使用本次试算真实编号，显式指定则须为与本次试算严格一致的非空编号；内联试算对象、跨请求、跨账套、伪造编号和已有同名文件均拒绝。",
+            "账龄 opening 是期初设置预览，不计算也不写回；未指定 resultId 时不附带已保存结果编号，可按指定起算日独立预览；显式 resultId 时必须与当前结果一致且起算日、截止日与结果相符；只有 source=trial 的试算期初带试算标记与试算编号。",
+            "账龄日期参数一律使用 YYYY-MM-DD；表格金额为精确十进制字符串；分页 index 从 0 开始，每页 512 行。",
             "报表强制只读，拒绝保存、编辑和关闭只读标记。",
             "查询条件只接受 Query 字段及别名，未知字段、未知页面和越权写操作会报错。",
             "每个步骤和每本账套分别报告成功或错误；任意错误以非零状态退出。",
@@ -440,12 +519,138 @@ fn validate_read_args(op: &str, a: &mut Value) -> Result<()> {
                 );
             }
         }
+        "aging" => {
+            let view = a
+                .get("view")
+                .and_then(Value::as_str)
+                .context("账龄查询缺少 view，请选择 status/subjects/parties/sources/reviews/reconcile/opening")?;
+            ensure!(
+                AGING_VIEWS.contains(&view),
+                "不支持的账龄视图：{view}"
+            );
+            if let Some(source) = a.get("source") {
+                ensure!(
+                    source == "saved" || source == "trial",
+                    "账龄来源 source 只能为 saved 或 trial"
+                );
+            }
+            if let Some(v) = a.get("resultId") {
+                ensure!(v.is_string(), "结果标识 resultId 必须为字符串");
+            }
+            for field in ["startDate", "cutoffDate"] {
+                if let Some(v) = a.get(field) {
+                    aging_date(v, field)?;
+                }
+            }
+            if let Some(v) = a.get("olderThanDays") {
+                ensure!(
+                    v.is_u64(),
+                    "账龄筛选 olderThanDays 必须为非负整数天数"
+                );
+            }
+            if let Some(v) = a.get("index") {
+                ensure!(v.is_u64(), "分页起始位置 index 必须为非负整数");
+            }
+            if let Some(v) = a.get("full") {
+                ensure!(v.is_boolean(), "取全标记 full 必须为布尔值");
+            }
+            if let Some(v) = a.get("all") {
+                ensure!(v.is_boolean(), "取全标记 all 必须为布尔值");
+            }
+            if let Some(v) = a.get("side") {
+                ensure!(
+                    v.as_str().is_some_and(|s| matches!(s, "" | "借" | "贷")),
+                    "方向 side 只能为空、借或贷"
+                );
+            }
+            if let Some(v) = a.get("direction") {
+                ensure!(
+                    v.as_str().is_some_and(|s| matches!(s, "" | "借" | "贷" | "debit" | "credit")),
+                    "方向 direction 只能为空、借、贷、debit 或 credit"
+                );
+            }
+            if let Some(v) = a.get("band") {
+                ensure!(
+                    v.as_i64().is_some_and(|n| n >= -2),
+                    "档位 band 必须为 -2、-1 或非负整数"
+                );
+            }
+            for field in ["code", "party", "partyName", "codeName", "search"] {
+                if let Some(v) = a.get(field) {
+                    ensure!(v.is_string(), "{field} 必须为字符串");
+                }
+            }
+            if let Some(v) = a.get("limitsDays") {
+                aging_limits(v)?;
+            }
+            if let Some(v) = a.get("includeBills") {
+                ensure!(v.is_boolean(), "票据开关 includeBills 必须为布尔值");
+            }
+            if let Some(v) = a.get("subjectScope") {
+                ensure!(v.is_array(), "subjectScope 必须为数组");
+            }
+        }
+        "agingTrial" => {
+            let start = aging_date(
+                a.get("startDate").context("临时试算缺少 startDate（YYYY-MM-DD）")?,
+                "startDate",
+            )?;
+            let has_single = a.get("cutoffDate").is_some();
+            let has_list = a.get("cutoffDates").is_some();
+            ensure!(
+                !(has_single && has_list),
+                "cutoffDate 与 cutoffDates 只能二选一"
+            );
+            let cutoffs = if has_single {
+                vec![aging_date(
+                    a.get("cutoffDate").context("临时试算缺少 cutoffDate（YYYY-MM-DD）")?,
+                    "cutoffDate",
+                )?]
+            } else if has_list {
+                let list = a
+                    .get("cutoffDates")
+                    .and_then(Value::as_array)
+                    .context("cutoffDates 必须为日期数组")?;
+                ensure!(!list.is_empty(), "cutoffDates 不能为空");
+                let mut dates = Vec::with_capacity(list.len());
+                for d in list {
+                    dates.push(aging_date(d, "cutoffDates")?);
+                }
+                dates
+            } else {
+                anyhow::bail!("临时试算须指定 cutoffDate 或 cutoffDates（单日字段与列表二选一）");
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for d in &cutoffs {
+                ensure!(start <= *d, "起算日不能晚于截止日");
+                ensure!(seen.insert(*d), "cutoffDates 不得重复（{d}）");
+            }
+            if let Some(v) = a.get("limitsDays") {
+                aging_limits(v)?;
+            }
+            if let Some(v) = a.get("includeBills") {
+                ensure!(v.is_boolean(), "票据开关 includeBills 必须为布尔值");
+            }
+            if let Some(v) = a.get("subjectScope") {
+                ensure!(v.is_array(), "subjectScope 必须为数组");
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 
-fn prepare_step(session: &Session, state: &StepState, op: &str, raw: Value) -> Result<Value> {
+fn aging_limits(v: &Value) -> Result<()> {
+    let days = v
+        .as_array()
+        .context("分档上限 limitsDays 必须为天数数组")?;
+    let limits = days.iter().map(|day| day.as_i64().context("分档上限必须为整数天数"))
+        .collect::<Result<Vec<_>>>()?;
+    crate::aging::buckets::Buckets::from_limits(&limits)?;
+    Ok(())
+}
+
+pub(crate) fn prepare_step(session: &Session, state: &StepState, op: &str, raw: Value) -> Result<Value> {
     if !READ_OPS.contains(&op) && !EXPORT_OPS.contains(&op) {
         anyhow::bail!("只读查账不允许操作：{op}");
     }
@@ -458,21 +663,555 @@ fn prepare_step(session: &Session, state: &StepState, op: &str, raw: Value) -> R
                     matches!(key.as_str(), "index" | "structured" | "epoch"),
                     "不支持的分页参数 {key}"
                 ),
+                "aging" => ensure!(
+                    AGING_FIELDS.contains(&key.as_str()),
+                    "账龄查询不支持参数 {key}"
+                ),
+                "agingTrial" => ensure!(
+                    AGING_TRIAL_FIELDS.contains(&key.as_str()),
+                    "账龄试算不支持参数 {key}"
+                ),
                 _ => (),
             }
         }
     }
     let mut a = normalize_args(session, state, raw)?;
     if EXPORT_OPS.contains(&op) {
+        if op == "export" {
+            crate::aging::excel::validate_aging_export_date_args(&a)?;
+        }
         return Ok(a);
     }
     validate_read_args(op, &mut a)?;
+    // 试算结果只属于当前账套的当前请求：来源为 trial 时必须有已完成的试算。
+    if op == "aging" && a["source"] == "trial" && state.aging_trial.is_none() {
+        anyhow::bail!("本请求没有可用的临时试算结果，请先执行 agingTrial");
+    }
     Ok(a)
+}
+
+const AGING_PAGE: usize = 512;
+
+struct AgingCol {
+    key: String,
+    label: String,
+    typ: &'static str,
+}
+
+struct CliRow {
+    id: String,
+    cells: Vec<String>,
+    kind: Value,
+    voucher: Value,
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn amount_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn band_labels(limits: &[i64]) -> Vec<String> {
+    // 与页面/查询视图共用同一套分档标签：空上限为一档“不限账龄”，默认六档用年。
+    crate::aging::query::pretty_band_labels(limits)
+}
+
+fn aging_limits_for(session: &Session, a: &Value, state: &StepState) -> Vec<i64> {
+    if a["source"].as_str() == Some("trial") {
+        if let Some(t) = state.aging_trial.as_ref() {
+            // 空上限是合法的一档不限账龄，必须原样保留，不能回退成默认六档。
+            return t.limits_days.clone();
+        }
+    } else if let Some(db) = session.db.as_ref() {
+        if let Ok(Some(h)) = crate::aging::store::read_header(db) {
+            return h.limits_days;
+        }
+    }
+    crate::aging::buckets::DEFAULT_LIMITS.to_vec()
+}
+
+fn push_row(cols: &[AgingCol], mut cells: Vec<String>) -> Vec<String> {
+    cells.resize(cols.len(), String::new());
+    cells
+}
+
+fn build_aging_table(
+    view: &str,
+    rows_src: &[Value],
+    limits: &[i64],
+) -> Result<(Vec<AgingCol>, Vec<CliRow>)> {
+    let mut cols: Vec<AgingCol> = Vec::new();
+    let mut out: Vec<CliRow> = Vec::new();
+    match view {
+        "reviews" => {
+            for (key, label, typ) in [
+                ("kind", "记录类型", "text"),
+                ("id", "事项编号", "text"),
+                ("time", "时间", "text"),
+                ("object", "对象", "text"),
+                ("code", "科目编码", "code"),
+                ("codeName", "科目名称", "text"),
+                ("amount", "金额", "amount"),
+                ("decision", "决定", "text"),
+                ("basis", "依据", "text"),
+                ("status", "状态", "text"),
+                ("from", "转出单位", "text"),
+                ("to", "转入单位", "text"),
+                ("date", "日期", "text"),
+                ("voucherTo", "转入凭证", "text"),
+                ("originalDate", "原挂账日", "text"),
+                ("originalVoucher", "原凭证", "text"),
+                ("share", "份额", "amount"),
+            ] {
+                cols.push(AgingCol { key: key.into(), label: label.into(), typ });
+            }
+            for (i, wrap) in rows_src.iter().enumerate() {
+                let pending = wrap["__kind"] == "pending";
+                let r = &wrap["data"];
+                let kind = if pending { "待核实".to_owned() } else { "判断记录".to_owned() };
+                let id_text = text_of(&r["id"]);
+                let cells = if pending {
+                    vec![
+                        kind.clone(),
+                        id_text.clone(),
+                        String::new(),
+                        text_of(&r["from"]),
+                        text_of(&r["code"]),
+                        text_of(&r["codeName"]),
+                        amount_text(&r["amount"]),
+                        String::new(),
+                        text_of(&r["basis"]),
+                        "待核实".to_owned(),
+                        text_of(&r["from"]),
+                        text_of(&r["to"]),
+                        text_of(&r["date"]),
+                        text_of(&r["voucherTo"]),
+                        text_of(&r["originalDate"]),
+                        text_of(&r["originalVoucher"]),
+                        amount_text(&r["share"]),
+                    ]
+                } else {
+                    vec![
+                        kind.clone(),
+                        id_text.clone(),
+                        text_of(&r["time"]),
+                        text_of(&r["object"]),
+                        text_of(&r["code"]),
+                        text_of(&r["codeName"]),
+                        amount_text(&r["amount"]),
+                        text_of(&r["decision"]),
+                        text_of(&r["basis"]),
+                        text_of(&r["status"]),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        amount_text(&r["share"]),
+                    ]
+                };
+                out.push(CliRow {
+                    id: format!("reviews:{i}:{}:{id_text}", if pending { "P" } else { "R" }),
+                    cells: push_row(&cols, cells),
+                    kind: json!(kind),
+                    voucher: Value::Null,
+                });
+            }
+        }
+        "opening" => {
+            cols.push(AgingCol { key: "code".into(), label: "科目编码".into(), typ: "code" });
+            cols.push(AgingCol { key: "name".into(), label: "科目名称".into(), typ: "text" });
+            cols.push(AgingCol { key: "party".into(), label: "往来单位".into(), typ: "text" });
+            cols.push(AgingCol { key: "dir".into(), label: "方向".into(), typ: "text" });
+            cols.push(AgingCol { key: "balance".into(), label: "日初余额".into(), typ: "amount" });
+            let labels = band_labels(limits);
+            let nbands = rows_src
+                .iter()
+                .map(|r| r["bands"].as_array().map_or(0, Vec::len))
+                .max()
+                .unwrap_or(0)
+                .max(labels.len());
+            for i in 0..nbands {
+                cols.push(AgingCol {
+                    key: format!("band{i}"),
+                    label: labels.get(i).cloned().unwrap_or_else(|| format!("第{}档", i + 1)),
+                    typ: "amount",
+                });
+            }
+            cols.push(AgingCol { key: "source".into(), label: "期初依据".into(), typ: "text" });
+            for (i, r) in rows_src.iter().enumerate() {
+                let code = text_of(&r["code"]);
+                let party = text_of(&r["party"]);
+                let dir = text_of(&r["dir"]);
+                let mut cells = vec![
+                    code.clone(),
+                    text_of(&r["name"]),
+                    party.clone(),
+                    dir.clone(),
+                    amount_text(&r["balance"]),
+                ];
+                let bands: Vec<String> = r["bands"]
+                    .as_array()
+                    .map(|l| l.iter().map(amount_text).collect())
+                    .unwrap_or_default();
+                for j in 0..nbands {
+                    cells.push(bands.get(j).cloned().unwrap_or_default());
+                }
+                cells.push(text_of(&r["source"]));
+                out.push(CliRow {
+                    id: format!("opening:{i}:{code}:{party}:{dir}"),
+                    cells: push_row(&cols, cells),
+                    kind: Value::Null,
+                    voucher: Value::Null,
+                });
+            }
+        }
+        _ => anyhow::bail!("不支持的账龄视图：{view}"),
+    }
+    Ok((cols, out))
+}
+
+fn aging_table_json(
+    view: &str,
+    meta: &Value,
+    cols: &[AgingCol],
+    full_rows: &[CliRow],
+    req: &Value,
+    all_rows: bool,
+    result_id: Option<&str>,
+    preview: Option<bool>,
+) -> Result<Value> {
+    let mut totals = serde_json::Map::new();
+    for c in cols.iter().filter(|c| view != "reviews" && c.typ == "amount") {
+        let j = cols.iter().position(|x| x.key == c.key).unwrap();
+        let mut sum: i128 = 0;
+        for row in full_rows {
+            let text = row.cells.get(j).map(String::as_str).unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            sum += crate::aging::money::parse(text)? as i128;
+        }
+        let sealed = crate::aging::money::seal(sum)?;
+        totals.insert(c.key.clone(), json!(crate::aging::money::fmt(sealed)));
+    }
+    let total = full_rows.len();
+    let start = if all_rows {
+        0
+    } else {
+        req["index"].as_u64().unwrap_or(0) as usize
+    };
+    let page: Vec<&CliRow> = if all_rows {
+        full_rows.iter().collect()
+    } else {
+        full_rows.iter().skip(start).take(AGING_PAGE).collect()
+    };
+    let mut rows_json = Vec::with_capacity(page.len());
+    let mut pages = Vec::new();
+    if all_rows {
+        let mut pos = 0usize;
+        while pos < total {
+            let n = (total - pos).min(AGING_PAGE);
+            pages.push(json!({"index": pos, "returned": n}));
+            pos += n;
+        }
+    }
+    for row in &page {
+        let mut obj = json!({
+            "rowId": row.id,
+            "cells": row.cells,
+        });
+        if !row.kind.is_null() {
+            obj["rowKind"] = row.kind.clone();
+        }
+        if !row.voucher.is_null() {
+            obj["voucherKey"] = row.voucher.clone();
+        }
+        rows_json.push(obj);
+    }
+    let mut out = meta.as_object().cloned().unwrap_or_default();
+    for k in ["rows", "pending", "records", "total", "count", "index", "returned", "hasMore", "pages"] {
+        out.remove(k);
+    }
+    out.insert("view".into(), json!(view));
+    let has_result_id = out
+        .get("resultId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_result_id {
+        match result_id {
+            Some(rid) => {
+                out.insert("resultId".into(), json!(rid));
+            }
+            None => {
+                out.remove("resultId");
+            }
+        }
+    }
+    out.insert(
+        "cols".into(),
+        json!(cols.iter().map(|c| c.label.clone()).collect::<Vec<_>>()),
+    );
+    out.insert(
+        "colKeys".into(),
+        json!(cols.iter().map(|c| c.key.clone()).collect::<Vec<_>>()),
+    );
+    out.insert(
+        "colTypes".into(),
+        json!(cols
+            .iter()
+            .map(|c| (c.key.clone(), json!(c.typ)))
+            .collect::<serde_json::Map<_, _>>()),
+    );
+    out.insert("totals".into(), Value::Object(totals));
+    out.insert("count".into(), json!(total));
+    out.insert("total".into(), json!(total));
+    out.insert("index".into(), json!(start));
+    out.insert("returned".into(), json!(page.len()));
+    out.insert("hasMore".into(), json!(start + page.len() < total));
+    out.insert("rows".into(), Value::Array(rows_json));
+    if all_rows {
+        out.insert("pages".into(), json!(pages));
+    }
+    if let Some(preview) = preview {
+        out.insert("preview".into(), json!(preview));
+    }
+    Ok(Value::Object(out))
+}
+
+fn is_standard_aging_table(v: &Value) -> bool {
+    v["cols"].as_array().is_some_and(|c| !c.is_empty())
+        && v["colKeys"].as_array().is_some_and(|c| !c.is_empty())
+        && v["colTypes"].is_object()
+        && v["totals"].is_object()
+        && v["rows"].as_array().is_some_and(|rows| {
+            rows.iter().all(|r| {
+                r["rowId"].as_str().is_some_and(|s| !s.is_empty()) && r["cells"].is_array()
+            })
+        })
+}
+
+fn aging_view_query(
+    session: &mut Session,
+    desk: &Desk,
+    a: &Value,
+    state: &StepState,
+) -> Result<Value> {
+    let view = a["view"].as_str().unwrap_or("status");
+    let source = a["source"].as_str().unwrap_or("saved");
+    if source == "saved" && matches!(view, "subjects" | "parties" | "sources" | "reconcile") {
+        ensure!(
+            a["resultId"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "读取已保存账龄结果须指定结果编号 resultId"
+        );
+        ensure!(
+            a["cutoffDate"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "读取已保存账龄结果须指定截止日 cutoffDate"
+        );
+    }
+    if let Some(v) = a.get("resultId") {
+        let text = v.as_str().context("结果标识 resultId 必须为字符串")?;
+        ensure!(!text.trim().is_empty(), "结果编号 resultId 不能为空");
+        ensure!(text.trim() == text, "结果编号 resultId 不能带首尾空白");
+    }
+    // 已保存 opening 是期初设置预览，不是已保存结果表格：未显式指定 resultId
+    // 时不得挂当前结果编号；显式指定时按真实有效性严格核对当前编号与日期，不静默替换。
+    let mut saved_opening_rid: Option<String> = None;
+    if source == "saved" && view == "opening" {
+        let db = session.db.as_ref().context("请先打开账套")?;
+        if let Some(rid) = a["resultId"].as_str() {
+            let (current, dates) = match crate::aging::store::current_result(db) {
+                Ok(Some((h, ds))) => (Some(h), ds),
+                Ok(None) => (None, Vec::new()),
+                Err(e) => anyhow::bail!("结果编号 {rid} 不符或已失效：{e}"),
+            };
+            ensure!(
+                current.as_ref().is_some_and(|h| h.id == rid),
+                "结果编号 {rid} 不符或已失效，请先读取当前状态再查询"
+            );
+            if let Some(h) = current.as_ref() {
+                if let Some(given) = a["startDate"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    ensure!(
+                        given == h.start_date,
+                        "起算日 {given} 与结果起算日 {} 不符，不能用其他起算日替代",
+                        h.start_date
+                    );
+                }
+            }
+            if let Some(cut) = a["cutoffDate"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(
+                    !dates.is_empty(),
+                    "当前账套尚未计算账龄结果，期初预览不接受截止日 {cut}"
+                );
+                ensure!(
+                    dates.iter().any(|d| d == cut),
+                    "本结果未计算截止日 {cut}（已有截止日：{}），不能用其他日期替代",
+                    dates.join("、")
+                );
+            }
+            saved_opening_rid = Some(rid.to_owned());
+        } else if let Some(cut) = a["cutoffDate"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            // 不带编号的独立期初预览不依赖失效结果：有效结果或无结果时仍核对截止日，
+            // 旧结果已失效时不以其旧截止日阻断独立预览。
+            match crate::aging::store::current_result(db) {
+                Ok(Some((_, dates))) => ensure!(
+                    dates.iter().any(|d| d == cut),
+                    "本结果未计算截止日 {cut}（已有截止日：{}），不能用其他日期替代",
+                    dates.join("、")
+                ),
+                Ok(None) => anyhow::bail!("当前账套尚未计算账龄结果，期初预览不接受截止日 {cut}"),
+                Err(_) => {}
+            }
+        }
+    }
+    // 试算来源只取同一请求、同一账套的真实类型试算结果，不再复制整包 JSON；
+    // 已保存来源走只读查询，标准表（科目/单位/来源/核对）直接透传，不重复分页。
+    let raw = if source == "trial" {
+        let calc = state
+            .aging_trial
+            .as_ref()
+            .context("本请求没有可用的临时试算结果，请先执行 agingTrial")?;
+        let db = session.db.as_ref().context("请先打开账套")?;
+        crate::aging::query_trial(db, a, calc)?
+    } else {
+        session.act("aging", a.clone(), desk)?
+    };
+    if view == "status" {
+        return Ok(raw);
+    }
+    if is_standard_aging_table(&raw) {
+        return Ok(raw);
+    }
+    ensure!(
+        matches!(view, "reviews" | "opening"),
+        "不支持的账龄视图：{view}"
+    );
+    // 期初视图的列名必须与本次返回的分档快照一致：试算取试算快照、已保存取已存设置，
+    // 不能因尚无已保存结果头就回落默认六档而把三档数据挂上六档列名。
+    let limits = if view == "opening" {
+        match raw["limitsDays"].as_array() {
+            Some(list) => list.iter().filter_map(Value::as_i64).collect::<Vec<i64>>(),
+            None => aging_limits_for(session, a, state),
+        }
+    } else {
+        aging_limits_for(session, a, state)
+    };
+    let (rows_src, mut meta, total) = if view == "reviews" {
+        let mut rows = Vec::new();
+        if let Some(list) = raw["pending"].as_array() {
+            for x in list {
+                rows.push(json!({"__kind": "pending", "data": x}));
+            }
+        }
+        if let Some(list) = raw["records"].as_array() {
+            for x in list {
+                rows.push(json!({"__kind": "record", "data": x}));
+            }
+        }
+        let total = rows.len();
+        (rows, raw.clone(), total)
+    } else {
+        let rows: Vec<Value> = raw["rows"].as_array().cloned().unwrap_or_default();
+        let total = raw["total"]
+            .as_u64()
+            .map(|v| v as usize)
+            .unwrap_or(rows.len());
+        (rows, raw.clone(), total)
+    };
+    let mut trial_result_id: Option<String> = None;
+    if source == "trial" {
+        let calc = state
+            .aging_trial
+            .as_ref()
+            .context("本请求没有可用的临时试算结果，请先执行 agingTrial")?;
+        ensure!(!calc.result_id.is_empty(), "试算结果缺少结果编号");
+        // 按实际请求的截止日取对应段预览；多期未指定时按各段任一预览。
+        let cutoff = a["cutoffDate"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let selected = cutoff.and_then(|d| {
+            calc.sections.iter().find(|p| {
+                p.header
+                    .as_ref()
+                    .is_some_and(|h| h.cutoff_date == d)
+            })
+        });
+        let preview = match selected {
+            Some(p) => {
+                p.header.as_ref().is_some_and(|h| h.preview)
+                    || crate::aging::payload_preview(p)
+            }
+            None => calc.sections.iter().any(|p| {
+                p.header.as_ref().is_some_and(|h| h.preview)
+                    || crate::aging::payload_preview(p)
+            }),
+        };
+        meta["trial"] = json!(true);
+        meta["preview"] = json!(preview);
+        meta["startDate"] = json!(calc.start_date);
+        meta["resultId"] = json!(calc.result_id);
+        trial_result_id = Some(calc.result_id.clone());
+    }
+    let saved_opening_without_id =
+        source != "trial" && view == "opening" && saved_opening_rid.is_none();
+    let result_id: Option<String> = if source == "trial" {
+        trial_result_id
+    } else if view == "opening" {
+        saved_opening_rid.clone()
+    } else {
+        // 已保存 reviews 独立核实记录无需编号也可查看；仅在当前结果真实有效时挂编号，
+        // 失效、清理残留或空编号一律不插入。
+        session
+            .db
+            .as_ref()
+            .and_then(|db| {
+                crate::aging::store::current_result(db)
+                    .ok()
+                    .flatten()
+                    .map(|(h, _)| h.id)
+            })
+            .filter(|s| !s.is_empty())
+    };
+    if source == "saved" && result_id.is_some() {
+        let db = session.db.as_ref().context("请先打开账套")?;
+        let status = match a["cutoffDate"].as_str() {
+            Some(date) => crate::aging::store::status_at(db, date)?,
+            None => crate::aging::store::status(db)?,
+        };
+        meta["trial"] = json!(false);
+        meta["preview"] = status["preview"].clone();
+    }
+    let (cols, mut full) = build_aging_table(view, &rows_src, &limits)?;
+    if full.len() != total {
+        full.truncate(total);
+    }
+    let all_rows = a["all"] == true || a["full"] == true;
+    let result_id_arg = if saved_opening_without_id {
+        None
+    } else {
+        result_id.as_deref()
+    };
+    aging_table_json(view, &meta, &cols, &full, a, all_rows, result_id_arg, None)
 }
 
 fn execute_step(
     session: &mut Session,
-    state: &StepState,
+    state: &mut StepState,
     op: &str,
     raw: Value,
     desk: &Desk,
@@ -495,7 +1234,24 @@ fn execute_step(
         }
     }
     if EXPORT_OPS.contains(&op) {
-        return export::run(session, op, &a);
+        return export::run(
+            session,
+            op,
+            &a,
+            state.aging_trial.as_deref(),
+        );
+    }
+    // 账龄只读查询：已保存结果直接读；试算结果只从本组 StepState 取用并转为标准表。
+    if op == "aging" {
+        return aging_view_query(session, desk, &a, state);
+    }
+    if op == "agingTrial" {
+        let db = session.db.as_ref().context("请先打开账套")?;
+        let calc = crate::aging::calculate_typed_cancellable(db, &a, &|| false)?;
+        let summary = calc.summary_json()?;
+        // 完整试算载荷留在步骤状态，只序列化必要摘要；不写回账套。
+        state.aging_trial = Some(Arc::new(calc));
+        return Ok(summary);
     }
     let year = if op == "benford" {
         a.get("year").and_then(Value::as_u64)
@@ -528,7 +1284,12 @@ fn step_error(op: &str, message: impl Into<String>) -> Value {
     json!({"op": op, "ok": false, "error": message.into()})
 }
 
-fn run_one_step(session: &mut Session, state: &mut StepState, desk: &Desk, step: &Value) -> Value {
+pub(crate) fn run_one_step(
+    session: &mut Session,
+    state: &mut StepState,
+    desk: &Desk,
+    step: &Value,
+) -> Value {
     let Some(obj) = step.as_object() else {
         return step_error("", "步骤必须为 JSON 对象");
     };
@@ -565,7 +1326,7 @@ fn run_one_step(session: &mut Session, state: &mut StepState, desk: &Desk, step:
     }
 }
 
-fn open_session(path: &Path) -> Result<Session> {
+pub(crate) fn open_session(path: &Path) -> Result<Session> {
     ensure!(path.is_file(), "账套文件不存在，请重新选择");
     let key = windows::file_key(path, false)?;
     let lease = windows::Lease::acquire(key)?;
@@ -757,11 +1518,24 @@ pub(crate) fn run(args: Vec<std::ffi::OsString>) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn 工作包四_帮助说明核对明细分页与错误() {
+        let help = help_data().to_string();
+        for key in ["yearBridges", "yearObservations", "basis", "startDetails", "cutoffDetails",
+                    "subjectCutoff", "not_calculated", "版本", "all:true", "full:true", "preview"] {
+            assert!(help.contains(key), "帮助缺少 {key}");
+        }
+        for key in ["direction", "side"] {
+            assert!(prep("aging", json!({"view":"parties",key:42})).is_err());
+        }
+    }
+
     fn prep(op: &str, a: Value) -> Result<Value> {
         let session = Session::default();
         let state = StepState {
             epoch: Some(9),
             ticket: Some(4),
+            aging_trial: None,
         };
         prepare_step(&session, &state, op, a)
     }
@@ -1104,5 +1878,40 @@ mod tests {
         let value = process_request(json!({"folder": dir.to_string_lossy()}));
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"], json!([]));
+    }
+
+    #[test]
+    fn 五丙_m6_份额独立且不混算() {
+        let rows = [
+            json!({"__kind":"pending","data":{"id":"p","amount":"10.0000"}}),
+            json!({"__kind":"record","data":{"id":"r","amount":"20.0000","share":"5.0000"}}),
+        ];
+        let (cols, data) = build_aging_table("reviews", &rows, &[]).unwrap();
+        let x = aging_table_json(
+            "reviews",
+            &json!({"pendingAmount":"10.0000"}),
+            &cols,
+            &data,
+            &json!({}),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(x["rows"][1]["cells"][16], "5.0000");
+        assert_eq!(x["totals"], json!({}));
+        assert_eq!(x["pendingAmount"], "10.0000");
+    }
+
+    #[test]
+    fn 五丙_m9_帮助说明预览可导出() {
+        for limits in [json!([]), json!([1, 36500])] {
+            aging_limits(&limits).unwrap();
+        }
+        for limits in [json!([0]), json!([36501])] {
+            assert!(aging_limits(&limits).is_err());
+        }
+        let help = help_data().to_string();
+        assert!(help.contains("exportable") && help.contains("预览稿"));
     }
 }

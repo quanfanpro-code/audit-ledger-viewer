@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { useAccounts } from '../format'
 import { useState, useId } from 'react'
 import { Drawer } from '../components/Drawer'
@@ -105,7 +106,7 @@ function AmountFilter({
           close()
         }}
       >
-        <select
+        <搜索下拉框
           aria-label="金额条件"
           value={mode}
           onChange={(e) => set(e.target.value)}
@@ -114,7 +115,7 @@ function AmountFilter({
           <option value="range">区间金额</option>
           <option value="abs">绝对值区间</option>
           <option value="signed_pair">正负同查</option>
-        </select>
+        </搜索下拉框>
         <label>
           {range ? '最低金额' : '金额'}
           <input
@@ -269,7 +270,7 @@ export function JournalTools({
       >
         红字
       </button>
-      <select
+      <搜索下拉框
         aria-label="借贷方向"
         value={q.side}
         onChange={(e) => update({ side: e.target.value })}
@@ -277,7 +278,7 @@ export function JournalTools({
         <option value="">借 / 贷</option>
         <option>借</option>
         <option>贷</option>
-      </select>
+      </搜索下拉框>
       {q.unassigned && (
         <button onClick={() => update({ unassigned: undefined })}>
           {q.unassigned === '原始组合' ? '全部辅助为空' : '未挂' + q.unassigned} ×

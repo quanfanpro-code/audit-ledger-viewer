@@ -1,0 +1,282 @@
+.ss {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+  vertical-align: middle;
+  min-width: 0;
+  max-width: min(100%, 324px);
+  line-height: normal;
+  font-weight: 400;
+}
+
+.ss > select {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  opacity: 0;
+  z-index: 1;
+  cursor: pointer;
+}
+
+.ss > select:disabled {
+  cursor: default;
+}
+
+.ss > .ss-face {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 0;
+  box-sizing: border-box;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--input-edge, var(--edge));
+  border-radius: 4px;
+  background: var(--input-bg, var(--surface));
+  color: var(--text);
+  font: 400 12px/1 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ss[data-disabled='true'] > .ss-face {
+  color: var(--disabled);
+  cursor: default;
+}
+
+.ss[data-open='true'] > .ss-face,
+.ss > select:focus-visible + .ss-face {
+  border-color: var(--focus);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.ss > .ss-face > .ss-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 24px;
+}
+
+.ss > .ss-face > .ss-arrow {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 2px 2px 0;
+  border: solid currentColor;
+  border-width: 0 1.4px 1.4px 0;
+  transform: rotate(45deg);
+  opacity: 0.65;
+}
+
+.ss[data-open='true'] > .ss-face > .ss-arrow {
+  margin-bottom: -2px;
+  transform: rotate(225deg);
+}
+
+.ss-pop[popover] {
+  position: fixed;
+  inset: auto;
+  z-index: 2147483000;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 5px 16px var(--shadow);
+  font: 400 12px/1.4 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+}
+
+.ss-pop:focus {
+  outline: none;
+}
+
+.ss-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 27px;
+  margin: 6px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--input-bg, var(--surface));
+  color: var(--muted);
+}
+
+.ss-search:focus-within {
+  border-color: var(--focus);
+}
+
+.ss-search svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.ss-pop .ss-search input {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: 400 12px/1.4 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  box-shadow: none;
+}
+
+.ss-pop .ss-search input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.ss-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.ss-clear:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.ss-list {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 2px 0 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  scrollbar-width: thin;
+}
+
+.ss-opt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  min-height: 28px;
+  padding: 5px 10px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.ss-opt > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ss-opt[aria-selected='true'] {
+  background: var(--selected);
+  color: var(--accent);
+}
+
+.ss-opt[aria-selected='true']::after {
+  content: '';
+  flex: none;
+  width: 5px;
+  height: 10px;
+  margin: 0 4px 0 0;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.ss-opt.active,
+.ss-opt:not([aria-disabled='true']):hover {
+  background: var(--hover);
+}
+
+.ss-opt.active {
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.ss-opt[aria-selected='true'].active,
+.ss-opt[aria-selected='true']:hover {
+  background: var(--selected);
+}
+
+.ss-opt[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.ss-opt[aria-disabled='true']:hover {
+  background: transparent;
+}
+
+.ss-group {
+  padding: 5px 10px 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+.ss-none {
+  padding: 13px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.ss-foot {
+  flex: none;
+  padding: 4px 6px 5px;
+  border-top: 1px solid var(--line);
+}
+
+.ss-foot button {
+  width: 100%;
+  height: 26px;
+  margin: 0;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 400;
+}

@@ -78,6 +78,9 @@
 .audit-filter select {
   max-width: min(100%, 176px);
 }
+.audit-filter .ss {
+  max-width: min(100%, 176px);
+}
 .audit-batch {
   margin: -3px 0 10px;
   gap: 6px 10px;

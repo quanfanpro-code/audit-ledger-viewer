@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './搜索下拉框'
 import { useState } from 'react'
 import { Drawer } from './Drawer'
 const month = (v: number) =>
@@ -121,21 +122,21 @@ export function PeriodPicker({
       {open && (
         <Drawer title="选择期间" close={() => show(false)}>
           <div className="period-range">
-            <select
+            <搜索下拉框
               aria-label="起始月份"
               value={a}
               onChange={(e) => begin(+e.target.value)}
             >
               {months}
-            </select>
+            </搜索下拉框>
             至
-            <select
+            <搜索下拉框
               aria-label="截止月份"
               value={b}
               onChange={(e) => finish(+e.target.value)}
             >
               {months}
-            </select>
+            </搜索下拉框>
             <button
               disabled={a > b}
               className="primary"

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { Filter, Info } from '../Workspace'
 import type { Account, Change } from './序时账与明细'
 import { call } from '../Import'
+import { 搜索下拉框 } from '../components/搜索下拉框'
 
 import type { RecordRow } from '../Grid'
 export const crossFields = [
@@ -111,6 +112,7 @@ export function AuxTools({
   const dim = cross ? q.crossDim || '@party' : active
   const account = useAccounts()
   const [keyword, search] = useState('')
+  const [loadedKeyword, setLoadedKeyword] = useState('')
   const [cursor, move] = useState({ scope: '', offset: 0 })
   const [data, show] = useState<Directory>({ dims: [], items: [], total: 0 })
   const [error, warn] = useState('')
@@ -152,15 +154,20 @@ export function AuxTools({
       offset,
     })
       .then((result) => {
-        if (live)
+        if (live) {
+          setLoadedKeyword(keyword)
           show((old) =>
             offset
               ? { ...result, items: [...old.items, ...result.items] }
               : result,
           )
+        }
       })
       .catch((e) => {
-        if (live) warn(String(e))
+        if (live) {
+          setLoadedKeyword(keyword)
+          warn(String(e))
+        }
       })
     return () => {
       live = false
@@ -206,7 +213,7 @@ export function AuxTools({
         </button>
       ))}
       {!cross && (
-        <select
+        <搜索下拉框
           aria-label="辅助科目"
           className="aux-code"
           value={q.code}
@@ -221,9 +228,9 @@ export function AuxTools({
               {account.label(a.code, a.name)}
             </option>
           ))}
-        </select>
+        </搜索下拉框>
       )}
-      <select
+      <搜索下拉框
         aria-label="辅助维度"
         value={dim}
         onChange={(e) => {
@@ -245,35 +252,53 @@ export function AuxTools({
               {label(k)}
             </option>
           ))}
-      </select>
+      </搜索下拉框>
       {dim && (
         <>
-          <input
-            aria-label="搜索辅助项"
-            placeholder="搜索辅助项"
-            value={keyword}
-            onChange={(e) => {
-              more(0)
-              search(e.target.value)
-            }}
-          />
-          <select
+          <搜索下拉框
             aria-label="辅助具体项"
             value={current}
             onChange={(e) => choose(dim, e.target.value)}
+            localFilter={false}
+            remotePending={keyword !== loadedKeyword}
+            onSearch={(text) => {
+              more(0)
+              search(text)
+            }}
+            footer={
+              data.total > data.items.length ? (
+                <button type="button" onClick={() => more(data.items.length)}>
+                  继续加载
+                </button>
+              ) : undefined
+            }
           >
-            <option value="">
+            <option value="" hidden={keyword.trim() !== ''}>
               全部{label(dim)}（{data.total}）
             </option>
-            {[...new Set([current, ...data.items])].filter(Boolean).map((x) => (
-              <option key={x} value={x}>
-                {x}
-              </option>
-            ))}
-          </select>
-          {data.total > data.items.length && (
-            <button onClick={() => more(data.items.length)}>继续加载</button>
-          )}
+            {[...new Set(
+              keyword.trim()
+                ? [
+                    ...data.items,
+                    ...(current && !data.items.includes(current) ? [current] : []),
+                  ]
+                : [current, ...data.items],
+            )]
+              .filter(Boolean)
+              .map((x) => (
+                <option
+                  key={x}
+                  value={x}
+                  hidden={
+                    keyword.trim() !== '' &&
+                    x === current &&
+                    !data.items.includes(x)
+                  }
+                >
+                  {x}
+                </option>
+              ))}
+          </搜索下拉框>
         </>
       )}
       {filters.map(([k, v]) => (

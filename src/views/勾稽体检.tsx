@@ -1,4 +1,5 @@
-﻿import { useEffect, useMemo, useRef, useState } from 'react'
+﻿import { 搜索下拉框 } from '../components/搜索下拉框'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Props } from '../Stage'
 import {
   useAccounts,
@@ -733,7 +734,7 @@ function Detail({
       {group.rows.length > 1 && (
         <label>
           同组依据
-          <select
+          <搜索下拉框
             value={index}
             onChange={(e) => {
               select(+e.target.value)
@@ -746,7 +747,7 @@ function Detail({
                 {row[6] && '第 ' + row[6] + ' 行'}
               </option>
             ))}
-          </select>
+          </搜索下拉框>
         </label>
       )}
       <div className="audit-fact">
@@ -1329,7 +1330,7 @@ export function Checks(p: Props) {
             reset('全部')
           }}
         />
-        <select
+        <搜索下拉框
           aria-label="核对类别"
           value={category}
           onChange={(e) => {
@@ -1341,8 +1342,8 @@ export function Checks(p: Props) {
           {categories.map((k) => (
             <option key={k}>{k}</option>
           ))}
-        </select>
-        <select
+        </搜索下拉框>
+        <搜索下拉框
           aria-label="按原核对结果筛选"
           value={status}
           onChange={(e) => {
@@ -1354,7 +1355,7 @@ export function Checks(p: Props) {
           {states.map((s) => (
             <option key={s}>{s}</option>
           ))}
-        </select>
+        </搜索下拉框>
       </div>
       {batchTools && (
         <div className="audit-flex audit-batch">

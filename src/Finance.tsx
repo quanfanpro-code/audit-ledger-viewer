@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './components/搜索下拉框'
 import {
   Chart,
   DonutChart,
@@ -21,6 +22,12 @@ export const types =
   '报表结构分析 收入成本分析 期间费用分析 盈利能力分析 偿债能力分析 营运能力分析 成长能力分析 往来及集中度分析 趋势及异常波动分析 杜邦分析'.split(
     ' ',
   )
+// 下拉等展示用列表：原类型与序号保持不变，仅在往来及集中度分析后展示账龄分析。
+export const analysisChoices = [
+  ...types.slice(0, 8),
+  '账龄分析',
+  ...types.slice(8),
+]
 type Cell = [number, number | null, boolean, string, string, Node['state']]
 type Obj = {
   key: string
@@ -143,13 +150,13 @@ const choices = (
   label?: string,
   titles?: Record<string, string>,
 ) => (
-  <select aria-label={label} value={value} onChange={(e) => fn(e.target.value)}>
+  <搜索下拉框 aria-label={label} value={value} onChange={(e) => fn(e.target.value)}>
     {list.map((k) => (
       <option key={k} value={k}>
         {titles?.[k] ?? k}
       </option>
     ))}
-  </select>
+  </搜索下拉框>
 )
 const month = (n: number, set: (n: number) => void, label: string) => (
   <input
@@ -168,10 +175,10 @@ function Rules({ rules, set }: { rules: Rule[]; set: (x: Rule[]) => void }) {
     set(x)
   }
   const join = (s: string, set: (x: string) => void) => (
-    <select value={s} onChange={(e) => set(e.target.value)}>
+    <搜索下拉框 value={s} onChange={(e) => set(e.target.value)}>
       <option value="且">全部满足（且）</option>
       <option value="或">任一满足（或）</option>
-    </select>
+    </搜索下拉框>
   )
   return (
     <div className="rulebox">
@@ -438,7 +445,7 @@ function StructureChart({
   return (
     <>
       <div className="line">
-        <select
+        <搜索下拉框
           aria-label="结构图期间"
           value={current}
           disabled={options.length < 2}
@@ -450,7 +457,7 @@ function StructureChart({
               {label(p)}
             </option>
           ))}
-        </select>
+        </搜索下拉框>
         {[
           ...(canPie ? ['饼图', '两期双饼对比'] : []),
           '占比条形图',
@@ -894,6 +901,7 @@ export function Finance({
   tabId,
   initialTab,
   changeCategory,
+  openTab,
   active,
   start,
   end,
@@ -935,7 +943,7 @@ export function Finance({
   if (last !== 9999 && (years.length < 2 || !years.includes(last)))
     setLast(9999)
   const yearSelect = (isStart: boolean) => (
-    <select
+    <搜索下拉框
       aria-label={isStart ? '起始年度' : '截止年度'}
       value={isStart ? first : last}
       onChange={(e) => {
@@ -950,7 +958,7 @@ export function Finance({
           {y}年
         </option>
       ))}
-    </select>
+    </搜索下拉框>
   )
   const [structureCategory, setCategory] = useState('资产结构')
   const [structureBase, setBase] = useState('')
@@ -1641,10 +1649,15 @@ export function Finance({
         <button onClick={close}>返回查账</button>
         <strong>财务分析</strong>
         {choices(
-          types,
+          analysisChoices,
           types[kind],
           (s) => {
             if (s === types[kind]) return
+            // 下拉选到账龄直接打开专页，不进入原类别计算和重置流程。
+            if (s === '账龄分析') {
+              openTab?.('账龄分析')
+              return
+            }
             setData(undefined)
             showPlot(true)
             changeCategory?.(s)
@@ -1739,7 +1752,7 @@ export function Finance({
           />
           开启年化
         </label>
-        <select
+        <搜索下拉框
           aria-label="重分类口径"
           value={String(reclass)}
           onChange={(e) =>
@@ -1753,7 +1766,7 @@ export function Finance({
           <option value="undefined">随报表重分类</option>
           <option value="true">各期统一重分类</option>
           <option value="false">原账</option>
-        </select>
+        </搜索下拉框>
         <button disabled={busy || !ready} onClick={() => void load(true)}>
           刷新
         </button>
@@ -1817,7 +1830,7 @@ export function Finance({
               '结构类别',
             )}
             主分母
-            <select
+            <搜索下拉框
               aria-label="主分母"
               disabled={
                 d.options.structure.categories[d.options.structure.category]
@@ -1835,7 +1848,7 @@ export function Finance({
                   </option>
                 ),
               )}
-            </select>
+            </搜索下拉框>
             <label>
               <input
                 type="checkbox"
@@ -1959,15 +1972,15 @@ export function Finance({
               rank,
               setRank,
             )}
-            <select
+            <搜索下拉框
               aria-label="排名口径"
               value={rankMode}
               onChange={(e) => rankBy(e.target.value)}
             >
               <option value="latest">末期固定排名</option>
               <option value="per_year">各年独立排名</option>
-            </select>
-            <select
+            </搜索下拉框>
+            <搜索下拉框
               value={limit}
               onChange={(e) => {
                 setLimit(+e.target.value)
@@ -1977,7 +1990,7 @@ export function Finance({
               <option value="5">前五名</option>
               <option value="10">前十名</option>
               <option value="0">全部排名</option>
-            </select>
+            </搜索下拉框>
             <details>
               <summary>客商名称归并</summary>
               <div className="rulebox">
@@ -2304,7 +2317,7 @@ export function Finance({
                   </button>
                 ))
               : ([7, 9].includes(kind) || (kind === 2 && feePie)) && (
-                  <select
+                  <搜索下拉框
                     aria-label={kind === 9 ? '杜邦期间' : '分析期间'}
                     value={period}
                     onChange={(e) => {
@@ -2318,7 +2331,7 @@ export function Finance({
                         {x.label}
                       </option>
                     ))}
-                  </select>
+                  </搜索下拉框>
                 )}
             <button onClick={() => showPlot(!plot)}>
               {plot ? '仅看明细表' : '显示图表'}

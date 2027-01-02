@@ -1,0 +1,495 @@
+/* 账龄分析页作用域样式，沿用全局 .stage 基础样式，仅补充本页需要的布局与表格细节。 */
+:is(.age,.aging-sub) .line input[type='date'] {
+  width: 140px;
+  min-width: 0;
+}
+:is(.age,.aging-sub) .line input[type='search'] {
+  width: 160px;
+}
+:is(.age,.aging-sub) .line button {
+  white-space: nowrap;
+}
+:is(.age,.aging-sub) .line .dim,
+:is(.age,.aging-sub) .band .soft {
+  color: var(--muted);
+  font-size: 12px;
+}
+:is(.age,.aging-sub) .warntext {
+  color: var(--warning, #915300);
+}
+:is(.age,.aging-sub) button.warn {
+  color: var(--warning, #985200);
+  background: var(--warning-bg, #fff5dc);
+  border-color: color-mix(in srgb, currentColor 30%, transparent);
+}
+.aging-sub button.ledger-link,
+:is(.age,.aging-sub) button.link {
+  background: none;
+  color: var(--accent);
+  border: none;
+  height: auto;
+  min-height: 0;
+  padding: 0 2px;
+  cursor: pointer;
+  font-size: inherit;
+}
+.aging-sub button.ledger-link:hover,
+:is(.age,.aging-sub) button.link:hover {
+  text-decoration: underline;
+}
+:is(.age,.aging-sub) .empty {
+  padding: 26px;
+  text-align: center;
+  color: var(--muted);
+}
+:is(.age,.aging-sub) .empty strong {
+  font-size: 15px;
+}
+:is(.age,.aging-sub) .empty button {
+  margin: 10px;
+}
+:is(.age,.aging-sub) .feedback,
+:is(.age,.aging-sub) .fault {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+:is(.age,.aging-sub) .sheet {
+  scrollbar-width: thin;
+  min-height: 120px;
+}
+.age .check-notes,
+.age .check-detail caption {
+  text-align: left;
+  padding: 6px 8px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.age .check-detail caption {
+  font-weight: 600;
+  background: var(--canvas);
+}
+.age .sheet .check-detail td {
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.age .check-detail td.num {
+  white-space: nowrap;
+}
+:is(.age,.aging-sub) .sheet table :is(td, th) {
+  padding: 3px 8px;
+}
+:is(.age,.aging-sub) .sheet th {
+  font-weight: 600;
+}
+:is(.age,.aging-sub) .gridtop th {
+  border-bottom-color: var(--edge, #c4d7ee);
+}
+:is(.age,.aging-sub) .sheet .num {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-num);
+}
+:is(.age,.aging-sub) .sheet td.num {
+  min-width: 84px;
+  text-align: right;
+}
+:is(.age,.aging-sub) .gridtop th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+:is(.age,.aging-sub) .sheet th[role='button'] {
+  cursor: pointer;
+}
+:is(.age,.aging-sub) .sheet th[role='button']:hover {
+  color: var(--accent);
+}
+:is(.age,.aging-sub) .gridtop td.live {
+  cursor: pointer;
+}
+:is(.age,.aging-sub) .gridtop td.live:hover {
+  background: var(--selected, #dbeefe);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+:is(.age,.aging-sub) .gridtop td.quiet {
+  color: var(--disabled, #b6c2d2);
+  cursor: default;
+}
+:is(.age,.aging-sub) .sheet td[aria-selected='true'] {
+  background: var(--selected, #dbeefe) !important;
+  color: var(--accent);
+  font-weight: bold;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+:is(.age,.aging-sub) .sheet tr:hover td:first-child {
+  background: var(--hover, #e6f2ff);
+}
+:is(.age,.aging-sub) .sheet tr:hover td.note {
+  color: var(--accent);
+}
+:is(.age,.aging-sub) .sheet .sides span {
+  display: block;
+  white-space: nowrap;
+}
+:is(.age,.aging-sub) .gridtop td:first-child {
+  z-index: 1;
+  min-width: 195px;
+  max-width: 260px;
+}
+:is(.age,.aging-sub) .gridtop th:first-child {
+  z-index: 3;
+}
+:is(.age,.aging-sub) .sheet thead th {
+  z-index: 2;
+}
+:is(.age,.aging-sub) .sheet tfoot td,
+:is(.age,.aging-sub) .sheet tfoot td:first-child {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  font-weight: bold;
+  border-top: 1px solid var(--edge, #c4d7ee);
+  background: var(--heading, #e9f0fa);
+  cursor: default;
+}
+:is(.age,.aging-sub) .sheet tfoot td:first-child {
+  z-index: 3;
+}
+:is(.age,.aging-sub) .totalcell {
+  color: var(--accent);
+}
+:is(.age,.aging-sub) .sheet .note {
+  font-size: 12px;
+  max-width: 140px;
+}
+:is(.age,.aging-sub) .sheet td:focus-visible {
+  outline: 2px solid var(--focus, #2a6fdb);
+}
+:is(.age,.aging-sub) .fold {
+  min-width: 22px;
+  padding: 0 4px;
+  margin-right: 4px;
+  height: 24px;
+}
+:is(.age,.aging-sub) .child .indent {
+  display: inline-block;
+  width: 22px;
+}
+:is(.age,.aging-sub) .money {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+:is(.age,.aging-sub) .drawer h3 {
+  font-size: 14px;
+  margin: 16px 0 8px;
+}
+:is(.age,.aging-sub) .drawer p {
+  line-height: 1.8;
+  margin: 8px 0;
+  white-space: normal;
+  max-width: 100%;
+}
+:is(.age,.aging-sub) .drawer .pair {
+  flex-wrap: wrap;
+  padding: 8px 0;
+}
+:is(.age,.aging-sub) .drawer .pair input[type='number'] {
+  width: 90px;
+  height: 26px;
+  padding: 2px 6px;
+}
+:is(.age,.aging-sub) .drawer .rule-actions {
+  display: flex;
+  gap: 10px;
+  flex: none;
+}
+:is(.age,.aging-sub) .drawer .choice {
+  display: flex;
+  align-items: start;
+  gap: 6px;
+  margin: 9px 0;
+  line-height: 1.6;
+}
+:is(.age,.aging-sub) .drawer .choice input {
+  flex: none;
+  height: auto;
+  margin: 4px;
+}
+:is(.age,.aging-sub) .drawer .choice span {
+  flex: 1;
+}
+:is(.age,.aging-sub) .drawer .choice small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+:is(.age,.aging-sub) .drawer .operations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 20px;
+}
+:is(.age,.aging-sub) .drawer .hint {
+  line-height: 1.65;
+}
+:is(.age,.aging-sub) .drawer .subnote {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.75;
+}
+:is(.age,.aging-sub) .age-footer {
+  flex: none;
+  border-top: 1px solid var(--line, #e4eaf2);
+  color: var(--muted);
+  font-size: 12px;
+  padding: 6px 12px;
+}
+
+/* 期初账龄设置：宽表弹窗，保留完整分档与底部操作区。 */
+dialog.pop.aging-settings {
+  width: min(1100px, 94vw);
+  max-height: 90vh;
+  color: var(--text, #344e72);
+  background: var(--surface, white);
+  border: 1px solid var(--edge, #c4d7ee);
+  border-radius: 8px;
+  padding: 16px 18px;
+}
+/* 弹窗内部滚动、底部操作区固定可见：1000×640 等矮视口下保存/取消按钮不被表格挤出屏幕。 */
+dialog.pop.aging-settings[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.aging-settings .settings-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 4px;
+}
+dialog.pop.aging-settings::backdrop {
+  background: #14233755;
+}
+.aging-settings p {
+  line-height: 1.8;
+  margin: 8px 0;
+  white-space: normal;
+}
+.aging-settings .settings-table {
+  max-height: 46vh;
+  border: 1px solid var(--line, #e4eaf2);
+  flex: none;
+}
+.aging-settings .settings-table td:first-child,
+.aging-settings .settings-table th:first-child {
+  position: static;
+}
+.aging-settings .settings-table input {
+  width: 86px;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px;
+  text-align: right;
+}
+.aging-settings .settings-table select {
+  max-width: 130px;
+  height: 26px;
+}
+.aging-settings .settings-table .ss {
+  max-width: 130px;
+}
+.aging-settings .operations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line, #e4eaf2);
+  flex: none;
+}
+.aging-settings .hint.warn {
+  color: var(--warning, #915300);
+  background: var(--warning-bg, #fff5dc);
+  padding: 7px 10px;
+  border-radius: 6px;
+}
+
+@media (max-width: 900px) {
+  :is(.age,.aging-sub) .gridtop td:first-child {
+    min-width: 130px;
+  }
+  :is(.age,.aging-sub) .sheet td.num {
+    min-width: 72px;
+  }
+  :is(.age,.aging-sub) .band .soft {
+    display: none;
+  }
+}
+
+/* 新增状态：提示条、校验错误与键盘焦点。 */
+:is(.age,.aging-sub) .band.note-band {
+  display: block;
+  white-space: normal;
+  line-height: 1.7;
+  padding: 6px 10px;
+  background: var(--warning-bg, #fff5dc);
+  color: var(--warning, #915300);
+  border-radius: 6px;
+  flex: none;
+}
+:is(.age,.aging-sub) .bad,
+:is(.age,.aging-sub) .bad-text {
+  color: var(--danger, #b42318);
+  font-size: 12px;
+  margin: 4px 0 0;
+}
+:is(.age,.aging-sub) .sheet td.bad {
+  color: var(--danger, #b42318);
+  font-weight: 600;
+}
+:is(.age,.aging-sub) .gridtop button.name {
+  width: auto;
+  height: auto;
+  min-width: 0;
+  max-width: calc(100% - 26px);
+  margin-right: 0;
+  padding: 0 2px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+:is(.age,.aging-sub) .gridtop button.name small {
+  display: block;
+  white-space: nowrap;
+}
+:is(.age,.aging-sub) .gridtop button.name:focus-visible {
+  outline: 2px solid var(--focus, #2a6fdb);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+:is(.age,.aging-sub) .sheet td.warntext {
+  color: var(--warning, #915300);
+  font-weight: 600;
+}
+
+/* 期初弹窗：多列表格横向滚动、依据列可换行、确认框不参与金额输入宽度。 */
+dialog.pop.aging-settings {
+  max-width: 96vw;
+}
+.aging-settings .settings-table {
+  overflow: auto;
+}
+.aging-settings .settings-table td.note {
+  min-width: 150px;
+  max-width: 300px;
+  white-space: normal;
+  line-height: 1.55;
+  font-size: 12px;
+}
+.aging-settings .settings-table td.note .choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 4px 0;
+  white-space: normal;
+}
+.aging-settings .settings-table input[type='checkbox'] {
+  width: auto;
+  height: auto;
+  min-width: 0;
+  margin: 3px 4px 0 0;
+  padding: 0;
+  flex: none;
+}
+.aging-settings .settings-table tr.bad-row td {
+  background: color-mix(in srgb, var(--danger, #b42318) 7%, transparent);
+}
+.aging-settings .settings-table .dim {
+  color: var(--muted);
+}
+.aging-settings .fault {
+  white-space: pre-wrap;
+  line-height: 1.6;
+  flex: none;
+}
+
+/* 核实抽屉：分类提示、金额与批次等补充参数分行排列。 */
+:is(.age,.aging-sub) .drawer fieldset {
+  border: 1px solid var(--line, #e4eaf2);
+  border-radius: 6px;
+  padding: 8px 12px 12px;
+  margin: 10px 0;
+  min-width: 0;
+}
+:is(.age,.aging-sub) .drawer fieldset legend {
+  font-weight: 600;
+  padding: 0 4px;
+}
+:is(.age,.aging-sub) .drawer fieldset > label:not(.choice),
+:is(.age,.aging-sub) .drawer .pair label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+:is(.age,.aging-sub) .drawer .pair label small {
+  color: var(--muted);
+}
+:is(.age,.aging-sub) .drawer fieldset input:not([type='radio']):not([type='checkbox']),
+:is(.age,.aging-sub) .drawer fieldset .ss {
+  width: 100%;
+  max-width: none;
+  height: 26px;
+}
+:is(.age,.aging-sub) .drawer fieldset .ss > select {
+  height: 26px;
+}
+:is(.age,.aging-sub) .drawer fieldset select {
+  width: 100%;
+  height: 28px;
+  min-width: 0;
+  padding: 2px 6px;
+  font-size: 13px;
+  color: var(--text, #344e72);
+  background: var(--surface, #fff);
+  border: 1px solid var(--edge, #c4d7ee);
+  border-radius: 4px;
+  box-sizing: border-box;
+}
+:is(.age,.aging-sub) .drawer fieldset .band {
+  display: inline-block;
+  font-size: 12px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--heading, #e9f0fa);
+  color: var(--accent, #1d5bbf);
+  flex: none;
+}
+:is(.age,.aging-sub) .drawer .candidate-list {
+  max-height: 160px;
+  overflow: auto;
+  border: 1px solid var(--line, #e4eaf2);
+  border-radius: 4px;
+  padding: 4px 6px;
+  margin: 6px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: normal;
+}
+:is(.age,.aging-sub) .drawer .candidate-row {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is(.age,.aging-sub) .sheet .cand-line {
+  display: block;
+  white-space: nowrap;
+}

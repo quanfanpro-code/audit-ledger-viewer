@@ -17,13 +17,16 @@ use std::{
         Arc, Mutex,
     },
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 #[path = "批量建账.rs"]
 mod batch;
 #[path = "账套窗口.rs"]
 mod windows;
 #[path = "后台查账.rs"]
 pub(crate) mod cli;
+#[cfg(test)]
+#[path = "账龄接入测试.rs"]
+mod 账龄接入测试;
 #[test]
 fn 账套窗口_占用保护与失败保留原账() -> Result<()> {
     let dir = std::env::current_dir()?.join(format!(
@@ -54,6 +57,86 @@ pub struct Desk {
     job: Arc<AtomicU64>,
     writers: Arc<std::sync::RwLock<()>>,
     jobs: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<AtomicU64>>>>,
+    // 账龄计算与导出独立命名空间：不占用其他页签的导出代际，取消互不影响。
+    aging_jobs: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicU64>>>>,
+    // 账龄令牌变更（取消/替换/登记结束）与最终短锁复核发布的同一把互斥锁。
+    gate: Arc<Mutex<()>>,
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_PHASE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+        std::cell::RefCell::new(None);
+}
+#[cfg(test)]
+fn test_phase(phase: &str) {
+    TEST_PHASE_HOOK.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(phase);
+        }
+    });
+}
+#[cfg(not(test))]
+fn test_phase(_phase: &str) {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readback {
+    None,
+    Bytes,
+    #[cfg(test)]
+    BytesAndWorkbook,
+}
+const AGING_CHANGED: &str = "aging-changed";
+const AGING_WARNING: &str = "aging-warning";
+
+// 原任务键保持原样（JSON 值的字符串形式），数字 1 与字符串 "1" 不混同。
+fn job_key(value: &Value) -> String {
+    value.to_string()
+}
+
+// 账龄任务使用独立命名空间前缀，与普通导出等原任务互不占用编号。
+// 字符串编号直接使用原文本（前端传入的 aging:* 也保持原样），其他 JSON 值按值文本。
+// 取消时按编号前缀只作用于对应命名空间，原任务同编号不会被误停。
+fn aging_job_key(a: &Value) -> String {
+    let base = match a.get("jobId") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => Value::Null.to_string(),
+    };
+    if base.starts_with("aging:") {
+        base
+    } else {
+        format!("aging:{base}")
+    }
+}
+
+fn emit_aging_event(app: Option<&tauri::AppHandle>, event: &str, path: &std::path::Path, payload: Value) {
+    if let Some(app) = app {
+        let mut body = payload;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("path".into(), json!(path.to_string_lossy()));
+        }
+        let _ = app.emit(event, body);
+    }
+}
+// 账龄任务登记守卫：无论成功、报错、取消还是被新任务替换，离开作用域即释放
+// 自己的登记；若登记已被新任务替换则不动新任务的登记。
+struct AgingGuard<'a> {
+    desk: &'a Desk,
+    key: String,
+    token: Arc<AtomicU64>,
+}
+impl Drop for AgingGuard<'_> {
+    fn drop(&mut self) {
+        let _gate = self.desk.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut jobs) = self.desk.aging_jobs.lock() {
+            if jobs
+                .get(&self.key)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.token))
+            {
+                jobs.remove(&self.key);
+            }
+        }
+    }
 }
 fn tab_id(a: &Value) -> &str {
     a["tabId"]
@@ -155,6 +238,99 @@ fn finance_until(a: &Value, suite: &crate::analysis::Suite) -> i64 {
 
 fn rects(a: &Value) -> Result<Vec<Rect>> {
     Ok(serde_json::from_value(a["rects"].clone())?)
+}
+
+fn choose_open_xlsx(a: &Value) -> Result<Option<PathBuf>> {
+    if let Some(p) = a["path"].as_str() {
+        let path = PathBuf::from(p);
+        ensure!(path.is_file(), "期初账龄表文件不存在");
+        ensure!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
+            "期初账龄表须为 .xlsx 文件"
+        );
+        return Ok(Some(path));
+    }
+    Ok(rfd::FileDialog::new()
+        .set_title("选择期初账龄表")
+        .add_filter("工作簿", &["xlsx"])
+        .pick_file())
+}
+
+fn choose_save_xlsx(a: &Value, default_name: &str) -> Result<Option<PathBuf>> {
+    let path = if let Some(p) = a["path"].as_str() {
+        PathBuf::from(p)
+    } else {
+        match rfd::FileDialog::new()
+            .set_title("另存账龄文件")
+            .add_filter("工作簿", &["xlsx"])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            Some(p) => p,
+            None => return Ok(None),
+        }
+    };
+    ensure!(path.is_absolute(), "导出路径必须是绝对路径");
+    ensure!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
+        "请选择未使用的 .xlsx 文件名"
+    );
+    ensure!(
+        !path.exists(),
+        "目标文件已存在，请另选新文件名，以免覆盖"
+    );
+    ensure!(
+        path.parent().is_some_and(|p| p.is_dir()),
+        "目标目录不存在"
+    );
+    Ok(Some(path))
+}
+
+// 保存结果导出前按真实有效性核对当前结果，拒绝旧编号/旧期间/失效残留；
+// 显式非法 resultId 或 cutoffDate 直接拒绝，不静默换成当前值；合法省略仍取当前值。
+fn aging_export_request(c: &Connection, a: &Value) -> Result<Value> {
+    let (h, mut dates) = crate::aging::store::current_result(c)?
+        .ok_or_else(|| anyhow::anyhow!("当前账套尚未计算账龄"))?;
+    if dates.is_empty() {
+        dates.push(h.cutoff_date.clone());
+    }
+    let rid = match a.get("resultId") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().context("结果编号 resultId 必须为字符串")?;
+            ensure!(!s.trim().is_empty(), "结果编号 resultId 不能为空");
+            ensure!(s.trim() == s, "结果编号 resultId 不能带首尾空白");
+            Some(s)
+        }
+    };
+    if let Some(rid) = rid {
+        ensure!(
+            rid == h.id,
+            "结果编号 {rid} 不符或已失效，请先读取当前状态再导出"
+        );
+    }
+    let cutoff = match a.get("cutoffDate") {
+        None => dates.last().cloned().unwrap_or_else(|| h.cutoff_date.clone()),
+        Some(v) => {
+            let s = v.as_str().context("截止日 cutoffDate 必须为字符串")?;
+            ensure!(!s.trim().is_empty(), "截止日 cutoffDate 不能为空");
+            ensure!(s.trim() == s, "截止日 cutoffDate 不能带首尾空白");
+            s.to_owned()
+        }
+    };
+    ensure!(
+        dates.iter().any(|d| d == &cutoff),
+        "本结果未计算截止日 {cutoff}，已有截止日：{}",
+        dates.join("、")
+    );
+    let mut req = a.clone();
+    req["resultId"] = json!(h.id);
+    req["cutoffDate"] = json!(cutoff);
+    Ok(req)
 }
 impl Session {
     #[cfg(test)]
@@ -346,9 +522,31 @@ impl Session {
             if matches!(op, "commit" | "config") {
                 self.directory = None;
             }
-            if op == "config" {
-                return self.summary();
+            if op == "commit" {
+                // 导账成功：只通知账龄视图刷新（含清理失败残留的拒读提示），不广播原页面。
+                emit_aging_event(
+                    job.app.as_ref(),
+                    AGING_CHANGED,
+                    &self.path,
+                    json!({"reason": "commit"}),
+                );
             }
+            if op == "config" {
+                let mut summary = self.summary()?;
+                if let Some(w) = result.get("agingWarning").filter(|v| !v.is_null()) {
+                    summary["agingWarning"] = w.clone();
+                }
+                return Ok(summary);
+            }
+        }
+        if matches!(op, "agingSettings" | "agingReview") && result["cleared"] == true {
+            let reason = if op == "agingSettings" { "settings" } else { "review" };
+            emit_aging_event(
+                job.app.as_ref(),
+                AGING_CHANGED,
+                &self.path,
+                json!({"reason": reason}),
+            );
         }
         Ok(result)
     }
@@ -502,7 +700,46 @@ impl Session {
         match op {
             "pendingMarks" => audit::pending_marks(c),
             "restorePending" => audit::restore_pending(c, id, key),
-            "analysisPrefs" => crate::analysis::settings(c, &a),
+            "analysisPrefs" => {
+                // 只在已保存过账龄结果且本次为保存时核对实际依据；原设置保存本身
+                // 不受账龄清理结果影响，清理异常随保存结果单独告警。
+                let before = if a["save"] == true {
+                    crate::aging::basis_before_change(c)?
+                } else {
+                    None
+                };
+                let mut out = crate::analysis::settings(c, &a)?;
+                if before.is_some() {
+                    match crate::aging::sync_after_setting_change(c, before) {
+                        Ok(true) => emit_aging_event(
+                            job.app.as_ref(),
+                            AGING_CHANGED,
+                            &self.path,
+                            json!({"reason": "settings"}),
+                        ),
+                        Ok(false) => {}
+                        Err(e) => {
+                            let warning = format!(
+                                "设置已保存，但账龄旧结果清理异常，旧结果已不可读，请稍后重新计算：{e:#}"
+                            );
+                            out["agingWarning"] = json!(warning);
+                            emit_aging_event(
+                                job.app.as_ref(),
+                                AGING_CHANGED,
+                                &self.path,
+                                json!({"reason": "settings"}),
+                            );
+                            emit_aging_event(
+                                job.app.as_ref(),
+                                AGING_WARNING,
+                                &self.path,
+                                json!({"message": warning, "op": "analysisPrefs"}),
+                            );
+                        }
+                    }
+                }
+                Ok(out)
+            }
             "partyImport" => crate::analysis::import(c),
             "finance" => {
                 let force = a["force"] == true;
@@ -616,6 +853,7 @@ impl Session {
             "info" => self.summary(),
             "config" => {
                 let tx = c.transaction()?;
+                let before = crate::aging::basis_before_change(&tx)?;
                 if let Some(on) = a["estimate"].as_bool() {
                     db::put(&tx, db::balance::OPTION, if on { "1" } else { "" })?;
                 }
@@ -626,16 +864,46 @@ impl Session {
                     }
                 }
                 if !key.is_empty() {
-                    db::put(
-                        &tx,
-                        &format!("rule:{key}"),
-                        a["rule"].as_str().unwrap_or(""),
-                    )?;
+                    let new_rule = a["rule"].as_str().unwrap_or("");
+                    db::put(&tx, &format!("rule:{key}"), new_rule)?;
                     importer::dimensions(&tx, "entries")?;
                     audit::refresh_where(&tx, &format!("code={}", query::quote(key)))?;
                 }
+                let mut warning: Option<String> = None;
+                let mut affected = false;
+                if before.is_some() {
+                    match crate::aging::sync_after_setting_change(&tx, before) {
+                        Ok(true) => affected = true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            affected = true;
+                            warning = Some(format!(
+                                "设置已保存，但账龄旧结果清理异常，旧结果已不可读，请稍后重新计算：{e:#}"
+                            ));
+                        }
+                    }
+                }
                 tx.commit()?;
-                Ok(Value::Null)
+                if affected {
+                    emit_aging_event(
+                        job.app.as_ref(),
+                        AGING_CHANGED,
+                        &self.path,
+                        json!({"reason": "settings"}),
+                    );
+                }
+                if let Some(w) = &warning {
+                    emit_aging_event(
+                        job.app.as_ref(),
+                        AGING_WARNING,
+                        &self.path,
+                        json!({"message": w, "op": "config"}),
+                    );
+                }
+                Ok(match warning {
+                    Some(w) => json!({"agingWarning": w}),
+                    None => Value::Null,
+                })
             }
             "pack" => {
                 if let Some(p) = dialog()
@@ -896,6 +1164,93 @@ impl Session {
                 .context("复制已取消")?
                 .copy(c, index)?)),
             "stats" => Selection::new(c, self.tabs[0].table.clone(), &rects(&a)?, "选区")?.stats(c),
+            // 账龄：一套引擎，桌面与 CLI 共用。查询只读；发布与保存由账龄事务原子完成。
+            // 桌面 IPC 不接受内联试算载荷，也不在会话锁内运行私带试算；临时试算仅由
+            // 只读查账同一请求的 agingTrial 显式步骤产生并留在该请求状态内。
+            "aging" => {
+                ensure_desktop_aging_query(&a)?;
+                crate::aging::query(c, &a)
+            }
+            "agingTrial" => anyhow::bail!(
+                "桌面端不支持 agingTrial 临时试算；请在只读查账同一请求内显式执行 agingTrial 后查询，桌面计算请用 agingCalculate"
+            ),
+            "agingCalculate" => {
+                // 直接调用时的同步入口（桌面经 ledger 异步分支在锁外计算）。
+                let key = aging_job_key(&a);
+                let token = job.aging_register(&key)?;
+                let _guard = AgingGuard {
+                    desk: job,
+                    key: key.clone(),
+                    token: token.clone(),
+                };
+                let started = token.load(SeqCst);
+                let cancelled = || token.load(SeqCst) != started;
+                ensure!(!cancelled(), "已取消计算");
+                let base = crate::aging::store::read_header(c)?.map(|h| h.id);
+                let mut out = crate::aging::calculate_typed_cancellable(c, &a, &cancelled)?;
+                ensure!(!cancelled(), "已取消计算");
+                let mut req = a.clone();
+                if let Some(base) = base {
+                    req["baseResultId"] = json!(base);
+                }
+                let result = {
+                    let _gate = job.gate.lock().map_err(|_| anyhow::anyhow!("账龄任务异常"))?;
+                    ensure!(!cancelled(), "已取消计算");
+                    ensure!(
+                        job.aging_current_locked(&key, &token),
+                        "该账龄计算任务已被新的计算取代"
+                    );
+                    crate::aging::publish_typed_checked(c, &req, &mut out, &cancelled)?
+                };
+                emit_aging_event(
+                    job.app.as_ref(),
+                    AGING_CHANGED,
+                    &self.path,
+                    json!({"reason": "calculate"}),
+                );
+                Ok(result)
+            }
+            "agingSettings" => crate::aging::save_settings(c, &a),
+            "agingReview" => crate::aging::save_review(c, &a),
+            "agingImport" => {
+                let Some(path) = choose_open_xlsx(&a)? else {
+                    return Ok(Value::Null);
+                };
+                crate::aging::excel::import_preview(c, &a, &path)
+            }
+            "agingTemplate" => {
+                let Some(path) = choose_save_xlsx(&a, "期初账龄模板.xlsx")? else {
+                    return Ok(Value::Null);
+                };
+                let bytes = crate::aging::excel::template_bytes(c, &a)?;
+                job.write_export(&path, &bytes, || Ok(()))?;
+                Ok(json!({"path": path}))
+            }
+            "agingExport" => {
+                let req = aging_export_request(c, &a)?;
+                let key = aging_job_key(&a);
+                let token = job.aging_register(&key)?;
+                let _guard = AgingGuard {
+                    desk: job,
+                    key: key.clone(),
+                    token: token.clone(),
+                };
+                let started = token.load(SeqCst);
+                let cancelled = || token.load(SeqCst) != started;
+                let data = crate::aging::excel::export_bytes(
+                    c,
+                    &req,
+                    None,
+                    &cancelled,
+                )?;
+                ensure!(!cancelled(), "已取消导出");
+                let Some(path) = choose_save_xlsx(&a, "账龄分析.xlsx")? else {
+                    return Ok(Value::Null);
+                };
+                let id = req["resultId"].as_str().unwrap_or_default();
+                job.write_aging_export_sync(c, &path, &data, id, &key, &token, started)?;
+                Ok(json!({"path": path}))
+            }
             _ => anyhow::bail!("未知操作"),
         }
     }
@@ -1089,6 +1444,15 @@ impl AuxCache {
             .collect())
     }
 }
+/// 桌面 IPC 查询只读当前已保存结果；内联试算对象或试算来源一律拒绝。
+fn ensure_desktop_aging_query(a: &Value) -> Result<()> {
+    ensure!(
+        !a.get("trial").is_some_and(|v| !v.is_null()) && a["source"].as_str() != Some("trial"),
+        "桌面查询只读取已保存账龄结果，不接受内联试算或试算来源；临时试算请在只读查账同一请求的 agingTrial 后查询"
+    );
+    Ok(())
+}
+
 fn audit_read(c: &Connection, op: &str, a: &Value, revision: u64) -> Result<Value> {
     ensure!(
         op == "auditOverview" || a["revision"].as_u64() == Some(revision),
@@ -1114,9 +1478,23 @@ pub async fn ledger(
     desk.app = Some(app.clone());
     let child = op == "startup" && windows::spawned();
     let response = tauri::async_runtime::spawn_blocking(move || {
+        if op == "agingTrial" {
+            return Err(
+                "桌面端不支持 agingTrial 临时试算；请在只读查账同一请求内显式执行 agingTrial 后查询，桌面计算请用 agingCalculate"
+                    .to_string(),
+            );
+        }
+        if matches!(op.as_str(), "agingCalculate" | "agingExport") {
+            let result = if op == "agingCalculate" {
+                aging_calculate_task(&desk, &a)
+            } else {
+                aging_export_task(&desk, &a)
+            };
+            return result.map_err(|e| format!("{e:#}"));
+        }
         if matches!(
             op.as_str(),
-            "auxDirectory" | "auditOverview" | "auditPage" | "auditMembers"
+            "auxDirectory" | "auditOverview" | "auditPage" | "auditMembers" | "aging"
         ) {
             // 在锁内固定只读快照，查询和组装分页结果时不占用账套会话。
             let read = || -> Result<Value> {
@@ -1139,6 +1517,12 @@ pub async fn ledger(
                 drop(session);
                 if op == "auxDirectory" {
                     return cache.page(&c, &a, revision);
+                }
+                if op == "aging" {
+                    // 账龄查询走同一只读快照，不建立写连接，也不为未使用的账套建表；
+                    // 桌面不接受内联试算载荷。
+                    ensure_desktop_aging_query(&a)?;
+                    return crate::aging::query(&c, &a);
                 }
                 audit_read(&c, &op, &a, revision)
             };
@@ -1168,33 +1552,269 @@ pub fn stop_job(state: State<'_, Desk>, job_id: Option<Value>) {
 }
 impl Desk {
     pub(crate) fn cancel(&self, job_id: Option<Value>) {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = job_id {
-            if let Some(counter) = jobs.get(&id.to_string()).and_then(|x| x.upgrade()) {
+            // 账龄任务使用独立命名空间前缀：按编号只取消对应命名空间的任务，
+            // 与原导出等任务的编号互不干扰；切账和关闭仍取消全部。
+            if let Some(s) = id.as_str() {
+                if s.starts_with("aging:") {
+                    let hit = {
+                        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(aging) = self.aging_jobs.lock() {
+                            if let Some(counter) = aging.get(s) {
+                                counter.fetch_add(1, SeqCst);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if hit {
+                        return;
+                    }
+                }
+            }
+            let key = job_key(&id);
+            let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(counter) = jobs.get(&key).and_then(|x| x.upgrade()) {
                 counter.fetch_add(1, SeqCst);
             }
             return;
         }
         self.job.fetch_add(1, SeqCst);
-        for counter in jobs.values().filter_map(|v| v.upgrade()) {
-            counter.fetch_add(1, SeqCst);
+        {
+            let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for counter in jobs.values().filter_map(|v| v.upgrade()) {
+                counter.fetch_add(1, SeqCst);
+            }
         }
-        drop(jobs);
+        {
+            let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(aging) = self.aging_jobs.lock() {
+                for counter in aging.values() {
+                    counter.fetch_add(1, SeqCst);
+                }
+            }
+        }
         // 已进入写盘的任务清理完临时输出后，才允许切换账套。
         drop(self.writers.write().unwrap_or_else(|e| e.into_inner()));
     }
+    fn aging_register(&self, key: &str) -> Result<Arc<AtomicU64>> {
+        let _gate = self.gate.lock().map_err(|_| anyhow::anyhow!("账龄任务异常"))?;
+        let mut jobs = self
+            .aging_jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("账龄任务异常"))?;
+        if let Some(old) = jobs.get(key) {
+            old.fetch_add(1, SeqCst);
+        }
+        let token = Arc::new(AtomicU64::new(0));
+        jobs.insert(key.to_owned(), token.clone());
+        Ok(token)
+    }
+    // 调用方须已持有 gate，保证令牌检查与后续发布在同一互斥区间内。
+    fn aging_current_locked(&self, key: &str, token: &Arc<AtomicU64>) -> bool {
+        self.aging_jobs
+            .lock()
+            .map(|m| m.get(key).is_some_and(|c| Arc::ptr_eq(c, token)))
+            .unwrap_or(false)
+    }
+    #[cfg(test)]
+    fn aging_current(&self, key: &str, token: &Arc<AtomicU64>) -> bool {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.aging_current_locked(key, token)
+    }
+    // 原导出/通用导出发布：持原 jobs 锁复核后发布，目标已存在时由系统拒绝覆盖。
+    fn publish_original(
+        &self,
+        tmp: &std::path::Path,
+        path: &std::path::Path,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
+        check()?;
+        publish(tmp, path)
+    }
+
     pub(crate) fn write_export(
         &self,
         path: &std::path::Path,
         data: &[u8],
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        self.write_export_impl(
+            path,
+            data,
+            check,
+            Readback::None,
+            |desk, tmp, path, check| desk.publish_original(tmp, path, check),
+        )
+    }
+
+    // 账龄工作簿导出：临时文件写完并同步后，发布到目标路径前从磁盘回读核验，
+    // 复用生成端工作簿校验；核验或取消失败不发布，目标同名时仍拒绝覆盖。
+    #[cfg(test)]
+    pub(crate) fn write_export_verified(
+        &self,
+        path: &std::path::Path,
+        data: &[u8],
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.write_export_impl(
+            path,
+            data,
+            check,
+            Readback::BytesAndWorkbook,
+            |desk, tmp, path, check| desk.publish_original(tmp, path, check),
+        )
+    }
+
+    // 生成端已完成工作簿校验的导出：落盘只回读核实磁盘字节与生成结果一致，
+    // 不再重复解压解析 XML。
+    pub(crate) fn write_export_readback(
+        &self,
+        path: &std::path::Path,
+        data: &[u8],
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.write_export_impl(
+            path,
+            data,
+            check,
+            Readback::Bytes,
+            |desk, tmp, path, check| desk.publish_original(tmp, path, check),
+        )
+    }
+
+    // 桌面账龄导出：写盘、同步与回读只在 writers 读锁内完成，绝不占用主会话锁，
+    // 普通查询可同时进行；发布前先释放读锁再取主会话锁复核，避免与原换账/关账/
+    // 提交导入“持主会话锁等待 writers 写锁”的顺序形成循环等待。发布时依次复核
+    // 取消令牌、任务登记、会话路径、修订与结果编号，发布后复查令牌与登记。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_aging_export(
+        &self,
+        path: &std::path::Path,
+        data: &[u8],
+        start_path: &std::path::Path,
+        revision: u64,
+        id: &str,
+        key: &str,
+        token: &Arc<AtomicU64>,
+        started: u64,
+    ) -> Result<()> {
+        let mut check = || {
+            ensure!(token.load(SeqCst) == started, "已取消导出");
+            Ok(())
+        };
+        let tmp = {
+            let _writing = self
+                .writers
+                .read()
+                .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
+            check()?;
+            Self::stage_export(path, data, &mut check, Readback::Bytes)?
+        };
+        // 换锁间隙若发生取消、换账或提交，下面复核会拒绝发布；临时文件在返回前清理。
+        let result = (|| -> Result<()> {
+            let session = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("账套会话异常"))?;
+            let _writing = self
+                .writers
+                .read()
+                .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
+            let _gate = self.gate.lock().map_err(|_| anyhow::anyhow!("账龄任务异常"))?;
+            check()?;
+            ensure!(
+                self.aging_current_locked(key, token),
+                "该账龄导出任务已被新的任务取代"
+            );
+            ensure!(session.path == start_path, "账套已切换，本次导出已取消");
+            ensure!(session.revision == revision, "账套已更新，本次导出已取消");
+            let db = session.db.as_ref().context("账套已关闭")?;
+            self.aging_publish_locked(db, &tmp, path, id, key, token, started)
+        })();
+        if result.is_err() {
+            std::fs::remove_file(&tmp).context("未能清理本次导出临时文件")?;
+        }
+        result
+    }
+
+    // 同步入口调用时调用方已持主会话锁，仅补账龄互斥锁复核后发布。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_aging_export_sync(
+        &self,
+        c: &Connection,
+        path: &std::path::Path,
+        data: &[u8],
+        id: &str,
+        key: &str,
+        token: &Arc<AtomicU64>,
+        started: u64,
+    ) -> Result<()> {
+        let check = || {
+            ensure!(token.load(SeqCst) == started, "已取消导出");
+            Ok(())
+        };
+        self.write_export_impl(
+            path,
+            data,
+            check,
+            Readback::Bytes,
+            |desk, tmp, path, check| {
+                let _gate = desk.gate.lock().map_err(|_| anyhow::anyhow!("账龄任务异常"))?;
+                check()?;
+                ensure!(
+                    desk.aging_current_locked(key, token),
+                    "该账龄导出任务已被新的任务取代"
+                );
+                desk.aging_publish_locked(c, tmp, path, id, key, token, started)
+            },
+        )
+    }
+
+    // 账龄发布尾段（调用方已持主会话锁、writers 读锁与账龄互斥锁）：复核结果编号，
+    // 发布目标文件后再复查取消令牌与任务登记，避免发布与取消交错。
+    #[allow(clippy::too_many_arguments)]
+    fn aging_publish_locked(
+        &self,
+        db: &Connection,
+        tmp: &std::path::Path,
+        path: &std::path::Path,
+        id: &str,
+        key: &str,
+        token: &Arc<AtomicU64>,
+        started: u64,
+    ) -> Result<()> {
+        let current = crate::aging::store::read_header(db)?.map(|h| h.id);
+        ensure!(
+            current.as_deref() == Some(id),
+            "账龄结果已变化，本次导出已取消"
+        );
+        test_phase("before_publish_locked");
+        publish(tmp, path)?;
+        ensure!(token.load(SeqCst) == started, "已取消导出");
+        ensure!(
+            self.aging_current_locked(key, token),
+            "该账龄导出任务已被新的任务取代"
+        );
+        Ok(())
+    }
+
+    // 写入临时文件、同步并回读核对生成字节；失败由本函数清理本次临时文件。
+    // 调用方须已持 writers 读锁（或持有可保证互斥的等价锁）。
+    fn stage_export(
+        path: &std::path::Path,
+        data: &[u8],
+        check: &mut dyn FnMut() -> Result<()>,
+        readback: Readback,
+    ) -> Result<PathBuf> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let _writing = self
-            .writers
-            .read()
-            .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
-        check()?;
         let tmp = path.with_file_name(format!(
             ".ledger-{}-{}.part",
             std::process::id(),
@@ -1209,14 +1829,46 @@ impl Desk {
             check()?;
             file.sync_all()?;
             drop(file);
-            // 同目录发布与取消互斥，目标文件被其他程序抢先创建时禁止覆盖。
-            let _guard = self
-                .jobs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
-            check()?;
-            publish(&tmp, path)
+            if !matches!(readback, Readback::None) {
+                check()?;
+                let written = std::fs::read(&tmp).context("回读导出临时文件失败")?;
+                ensure!(
+                    written == data,
+                    "导出文件回读内容与生成结果不一致，未发布目标文件"
+                );
+                #[cfg(test)]
+                if matches!(readback, Readback::BytesAndWorkbook) {
+                    crate::aging::excel::verify_workbook_bytes(&written)
+                        .context("导出工作簿回读核验失败，未发布目标文件")?;
+                }
+            }
+            test_phase("before_publish");
+            Ok(())
         })();
+        match result {
+            Ok(()) => Ok(tmp),
+            Err(e) => {
+                std::fs::remove_file(&tmp).context("未能清理本次导出临时文件")?;
+                Err(e)
+            }
+        }
+    }
+
+    fn write_export_impl(
+        &self,
+        path: &std::path::Path,
+        data: &[u8],
+        mut check: impl FnMut() -> Result<()>,
+        readback: Readback,
+        finalize: impl FnOnce(&Self, &std::path::Path, &std::path::Path, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let _writing = self
+            .writers
+            .read()
+            .map_err(|_| anyhow::anyhow!("导出任务异常"))?;
+        check()?;
+        let tmp = Self::stage_export(path, data, &mut check, readback)?;
+        let result = finalize(self, &tmp, path, &mut check);
         if result.is_err() {
             std::fs::remove_file(&tmp).context("未能清理本次导出临时文件")?;
         }
@@ -1228,15 +1880,179 @@ impl Desk {
             self.job.clone()
         } else {
             jobs.retain(|_, v| v.strong_count() > 0);
+            let key = job_key(id);
             let counter = jobs
-                .get(&id.to_string())
+                .get(&key)
                 .and_then(|v| v.upgrade())
                 .unwrap_or_default();
-            jobs.insert(id.to_string(), Arc::downgrade(&counter));
+            jobs.insert(key, Arc::downgrade(&counter));
             counter
         };
         let generation = counter.fetch_add(1, SeqCst) + 1;
         Ok((counter, generation))
+    }
+}
+fn open_read_snapshot(path: &std::path::Path) -> Result<Connection> {
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::db::resources::tune(&c, 1)?;
+    c.execute_batch("BEGIN;SELECT version FROM schema_version")?;
+    Ok(c)
+}
+
+// 桌面计算：锁内固定只读快照后立即释放会话锁，在当前后台执行线程里按取消标记
+// 协作计算；完成后回锁复核账套/修订/有效输入/旧编号，再调用核心发布事务。
+fn aging_calculate_task(desk: &Desk, a: &Value) -> Result<Value> {
+    let key = aging_job_key(a);
+    let token = desk.aging_register(&key)?;
+    let _guard = AgingGuard {
+        desk,
+        key: key.clone(),
+        token: token.clone(),
+    };
+    let started = token.load(SeqCst);
+    let cancelled = || token.load(SeqCst) != started;
+    ensure!(!cancelled(), "已取消计算");
+    let (path, revision, base, conn) = {
+        let session = desk
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("账套会话异常"))?;
+        let db = session.db.as_ref().context("请先打开账套")?;
+        let base = crate::aging::store::read_header(db)?.map(|h| h.id);
+        let conn = open_read_snapshot(&session.path)?;
+        (session.path.clone(), session.revision, base, conn)
+    };
+    let args = a.clone();
+    let mut out = {
+        let r = crate::aging::calculate_typed_cancellable(&conn, &args, &cancelled);
+        // 只读快照随计算结束立即释放，不把读事务带进后续发布或任务结束。
+        drop(conn);
+        r?
+    };
+    ensure!(!cancelled(), "已取消计算");
+    aging_commit_result(
+        desk,
+        a,
+        &key,
+        &token,
+        &path,
+        revision,
+        base,
+        &mut out,
+        &cancelled,
+    )
+}
+
+/// 计算完成后的短锁复核与发布：账套路径、会话修订、当前任务登记、启动时结果编号
+/// 和取消标记任一不符都拒绝回写；真实任务与回归测试共用这一条提交路径。
+#[allow(clippy::too_many_arguments)]
+fn aging_commit_result(
+    desk: &Desk,
+    a: &Value,
+    key: &str,
+    token: &Arc<AtomicU64>,
+    path: &std::path::Path,
+    revision: u64,
+    base: Option<String>,
+    out: &mut crate::aging::Calculated,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value> {
+    ensure!(!cancelled(), "已取消计算");
+    let mut session = desk
+        .inner
+        .lock()
+        .map_err(|_| anyhow::anyhow!("账套会话异常"))?;
+    let _gate = desk.gate.lock().map_err(|_| anyhow::anyhow!("账龄任务异常"))?;
+    ensure!(!cancelled(), "已取消计算");
+    ensure!(
+        desk.aging_current_locked(key, token),
+        "该账龄任务已被新的计算取代"
+    );
+    ensure!(session.path == path, "账套已切换，本次账龄计算结果不保存");
+    ensure!(
+        session.revision == revision,
+        "账套已更新，本次账龄计算结果不保存"
+    );
+    let db = session.db.as_mut().context("账套已关闭")?;
+    let current = crate::aging::store::read_header(db)?.map(|h| h.id);
+    ensure!(
+        current == base,
+        "本账套已有新的账龄结果，请刷新后重新计算再保存"
+    );
+    ensure!(!cancelled(), "已取消计算");
+    test_phase("commit_before_publish");
+    let mut req = a.clone();
+    if let Some(base) = base {
+        req["baseResultId"] = json!(base);
+    }
+    let result = crate::aging::publish_typed_checked(db, &req, out, cancelled)?;
+    drop(_gate);
+    drop(session);
+    emit_aging_event(
+        desk.app.as_ref(),
+        AGING_CHANGED,
+        path,
+        json!({"reason": "calculate"}),
+    );
+    Ok(result)
+}
+
+// 桌面导出：先选新文件并拒绝覆盖，锁内固定只读快照后锁外生成，取消只结束本任务；
+// 落盘前回锁复核账套、修订与结果编号，避免旧结果交付为新结果文件。
+fn aging_export_task(desk: &Desk, a: &Value) -> Result<Value> {
+    let Some(path) = choose_save_xlsx(a, "账龄分析.xlsx")? else {
+        return Ok(Value::Null);
+    };
+    let key = aging_job_key(a);
+    let token = desk.aging_register(&key)?;
+    let _guard = AgingGuard {
+        desk,
+        key: key.clone(),
+        token: token.clone(),
+    };
+    let started = token.load(SeqCst);
+    let cancelled = || token.load(SeqCst) != started;
+    let (start_path, revision, req, id, conn) = {
+        let session = desk
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("账套会话异常"))?;
+        let db = session.db.as_ref().context("请先打开账套")?;
+        let req = aging_export_request(db, a)?;
+        let id = req["resultId"].as_str().unwrap_or_default().to_owned();
+        let conn = open_read_snapshot(&session.path)?;
+        (session.path.clone(), session.revision, req, id, conn)
+    };
+    ensure!(!cancelled(), "已取消导出");
+    let data = match crate::aging::excel::export_bytes(&conn, &req, None, &cancelled) {
+        Ok(v) => v,
+        Err(_) if cancelled() => {
+            drop(conn);
+            return Ok(Value::Null);
+        }
+        Err(e) => {
+            drop(conn);
+            return Err(e);
+        }
+    };
+    drop(conn);
+    if cancelled() {
+        return Ok(Value::Null);
+    }
+    let write = desk.write_aging_export(
+        &path,
+        &data,
+        &start_path,
+        revision,
+        &id,
+        &key,
+        &token,
+        started,
+    );
+    match write {
+        Ok(()) => Ok(json!({"path": path})),
+        Err(_) if cancelled() => Ok(Value::Null),
+        Err(e) => Err(e),
     }
 }
 #[tauri::command]

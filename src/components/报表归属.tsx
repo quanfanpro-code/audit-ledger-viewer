@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './搜索下拉框'
 import { useState, useLayoutEffect, useRef } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { allowedItems, call } from '../Import'
@@ -221,7 +222,7 @@ export function Mapping({
       </div>
       <div className="pair">
         归入项目
-        <select
+        <搜索下拉框
           aria-label="归入项目"
           value={item}
           onChange={(e) => {
@@ -267,7 +268,7 @@ export function Mapping({
               )
             )
           })}
-        </select>
+        </搜索下拉框>
       </div>
       <div className="bar">
         {rule && (
@@ -283,7 +284,7 @@ export function Mapping({
               return (
                 <label key={k}>
                   {['取数方向', '列示方向', '参与合计'][i]}
-                  <select
+                  <搜索下拉框
                     value={current}
                     onChange={(e) =>
                       change({ ...custom, [k]: +e.target.value })
@@ -297,7 +298,7 @@ export function Mapping({
                     <option value={1}>{['借减贷', '正号', '加'][i]}</option>
                     <option value={-1}>{['贷减借', '负号', '减'][i]}</option>
                     {k === 'add' && <option value={0}>不参与</option>}
-                  </select>
+                  </搜索下拉框>
                 </label>
               )
             })}

@@ -911,6 +911,14 @@ impl Batch {
         )?);
         result["pending"] =
             json!(tx.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?);
+        // 账龄结果每个账套只保存一份：任何成功导入都在通用清理前整类清除。
+        // 清理异常单独随导入成功结果告警，不拦截原有导入成功；残留的旧结果因
+        // 历史编号不再匹配而拒绝读取，下一次可写机会继续清理。
+        if let Err(e) = db::saved::aging_clear_on_import(&tx) {
+            result["agingWarning"] = json!(format!(
+                "导入已成功，但账龄旧结果清理异常，旧结果已不可读，请稍后重新计算：{e:#}"
+            ));
+        }
         // 缓存失效处理失败时，旧结果的历史编号会自然过期，不能拦截导账。
         let _ = db::saved::imported(&tx, &self.summary["changes"]);
         tx.execute(

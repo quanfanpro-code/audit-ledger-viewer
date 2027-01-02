@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { useAccounts } from '../format'
 import { useState, useEffect, useRef } from 'react'
 import { readPage, readAll, type Info } from '../Workspace'
@@ -25,7 +26,7 @@ export function AuditTag({
   change: (v: string) => void
 }) {
   return (
-    <select
+    <搜索下拉框
       aria-label="审计标签"
       value={value}
       onChange={(e) => change(e.target.value)}
@@ -35,7 +36,7 @@ export function AuditTag({
           {t || '未标记'}
         </option>
       ))}
-    </select>
+    </搜索下拉框>
   )
 }
 type Pending = {
@@ -134,7 +135,7 @@ function PendingRow({
             </button>
           </>
         )}
-        <select
+        <搜索下拉框
           aria-label="关联目标"
           value={key}
           onChange={(e) => pick(e.target.value)}
@@ -145,7 +146,7 @@ function PendingRow({
               {label}
             </option>
           ))}
-        </select>
+        </搜索下拉框>
         <button
           disabled={!key}
           onClick={() =>

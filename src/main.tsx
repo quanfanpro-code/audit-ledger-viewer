@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './components/搜索下拉框'
 import { useState, useEffect, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Channel, invoke } from '@tauri-apps/api/core'
@@ -249,7 +250,7 @@ function App({
       <Sidebar tab={tab} go={go} exit={exit} />
       <main>
         <header>
-          <select
+          <搜索下拉框
             aria-label="账套"
             value={q.size}
             onChange={(e) => scope({ size: +e.target.value })}
@@ -260,21 +261,21 @@ function App({
                 明川制造 · {n} 万行
               </option>
             ))}
-          </select>
+          </搜索下拉框>
           <label>
             年度{' '}
-            <select
+            <搜索下拉框
               value={q.year}
               onChange={(e) => scope({ year: +e.target.value })}
             >
               {[2024, 2025, 2026].map((y) => (
                 <option key={y}>{y}</option>
               ))}
-            </select>
+            </搜索下拉框>
           </label>
           <label>
             期间{' '}
-            <select
+            <搜索下拉框
               aria-label="起始期间"
               value={q.from}
               onChange={(e) =>
@@ -289,10 +290,10 @@ function App({
                   {m} 月
                 </option>
               ))}
-            </select>
+            </搜索下拉框>
           </label>
           至
-          <select
+          <搜索下拉框
             aria-label="结束期间"
             value={q.to}
             onChange={(e) =>
@@ -307,10 +308,10 @@ function App({
                 {m} 月
               </option>
             ))}
-          </select>
+          </搜索下拉框>
           <span className="spacer" />
           <span className="badge">模拟数据</span>
-          <select
+          <搜索下拉框
             aria-label="表格缩放"
             value={zoom}
             onChange={(e) => scale(+e.target.value)}
@@ -320,7 +321,7 @@ function App({
                 {Math.round(z * 100)}%
               </option>
             ))}
-          </select>
+          </搜索下拉框>
           <button onClick={() => scope({ size: 0 })} disabled={!q.size}>
             关闭账套
           </button>

@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { useAccounts } from '../format'
 import { writeTable } from '../ledger'
 import { useEffect, useState } from 'react'
@@ -177,11 +178,11 @@ export const Reclass = withPeriods((p) => {
           />
           本年度全局应用重分类
         </label>
-        <select value={year} onChange={(e) => choose(+e.target.value)}>
+        <搜索下拉框 value={year} onChange={(e) => choose(+e.target.value)}>
           {years.map((x) => (
             <option key={x.year}>{x.year}</option>
           ))}
-        </select>
+        </搜索下拉框>
         {['期末', '期初'].map((s, i) => (
           <button
             key={s}
@@ -489,7 +490,7 @@ export const Reclass = withPeriods((p) => {
               </label>
               <div className="pair">
                 转入项目
-                <select value={target} onChange={(e) => aim(e.target.value)}>
+                <搜索下拉框 value={target} onChange={(e) => aim(e.target.value)}>
                   <option value="">保留原项目</option>
                   {Object.entries(after.catalog)
                     .filter(
@@ -502,7 +503,7 @@ export const Reclass = withPeriods((p) => {
                         {k}
                       </option>
                     ))}
-                </select>
+                </搜索下拉框>
               </div>
               <div className="pair">
                 每户金额

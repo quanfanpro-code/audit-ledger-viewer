@@ -124,6 +124,9 @@
 .dimensions select {
   max-width: 240px;
 }
+.dimensions .ss {
+  max-width: 240px;
+}
 .veil {
   position: fixed;
   inset: 0;
@@ -525,6 +528,9 @@ summary {
 .preferences select {
   width: 220px;
 }
+.preferences .ss {
+  width: 220px;
+}
 .preferences p {
   line-height: 1.6;
   color: var(--muted, #53647a);
@@ -823,6 +829,15 @@ summary {
   text-align: left;
   flex: none;
 }
+.popup:not(.folder-popup, .voucher-list) > button {
+  height: auto;
+  min-height: 28px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  font: 400 12px/18px 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .popup strong {
   overflow-wrap: anywhere;
   padding: 8px;
@@ -872,34 +887,71 @@ summary {
   top: 36px;
   width: 470px;
   max-width: 95vw;
-  gap: 8px;
-  padding: 12px;
+  gap: 0;
+  padding: 0;
   overflow: hidden;
+  border-radius: 5px;
+  border-color: var(--edge);
+  box-shadow: 0 5px 16px var(--shadow);
+  font: 400 12px/1.4 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
 }
-.folder-popup input,
-.stage .folder-popup input[type],
+.folder-popup > input,
+.stage .folder-popup > input[type],
 .stage .subject-picker input:not([type='checkbox'], [type='radio']) {
-  width: 100%;
+  width: calc(100% - 12px);
   flex: none;
+  height: 27px;
+  margin: 6px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--input-bg, var(--surface));
+  color: var(--text);
+  font: 400 12px/1.4 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+}
+.folder-popup > input:focus,
+.stage .folder-popup > input[type]:focus,
+.stage .subject-picker input:not([type='checkbox'], [type='radio']):focus {
+  border-color: var(--focus);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 .book-list {
   overflow: auto;
   min-height: 0;
-  max-height: min(53vh, 430px);
+  max-height: min(344px, 53vh);
+  padding: 2px 0 4px;
+  border-top: 1px solid var(--line);
+  scrollbar-width: thin;
 }
 .book-list p {
   color: var(--muted);
-  padding: 10px;
+  padding: 13px;
+  margin: 0;
+  font-size: 12px;
+  text-align: center;
 }
 .book-list button {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: 38px;
+  gap: 10px;
+  min-height: 28px;
   width: 100%;
+  padding: 5px 10px;
   text-align: left;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: 0;
+}
+.book-list button:hover:not(:disabled) {
+  background: var(--hover);
 }
 .book-list button span {
+  flex: 1 1 auto;
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -907,34 +959,69 @@ summary {
 .book-list small {
   margin-left: auto;
   white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
 }
 .book-list button:disabled {
   color: var(--muted);
-  opacity: 0.85;
+  opacity: 1;
   cursor: default;
 }
 .book-list .current-book {
-  background: var(--hover);
+  background: var(--selected);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 400;
+}
+.book-list .current-book::after {
+  content: '';
+  flex: none;
+  width: 5px;
+  height: 10px;
+  margin: 0 4px 0 0;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.book-list .current-book:hover:not(:disabled) {
+  background: var(--selected);
 }
 .stage .account-picker {
   max-width: min(29vw, 350px);
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--input-edge, var(--edge));
+  border-radius: 4px;
+  background: var(--input-bg, var(--surface));
+  color: var(--text);
+  font: 400 12px/1 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
 }
+.stage .account-picker:focus-visible {
+  border-color: var(--focus);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
 .popup.subject-picker {
   width: 420px;
+  max-width: 95vw;
 }
-.subject-opt {
+.subject-picker .subject-opt {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 26px;
+  padding: 2px 10px;
   font-size: 12px;
+  font-weight: 400;
   color: var(--muted);
   cursor: pointer;
   user-select: none;
+}
+.subject-picker .book-list {
+  margin-top: 2px;
 }
 .subject-opt small {
   margin-left: auto;

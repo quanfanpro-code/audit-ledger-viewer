@@ -109,13 +109,64 @@ pub fn write(
     Ok(())
 }
 
+// 账龄独占 kind='账龄'，每个账套只保存当前有效的一份结果。
+// 导账成功或影响分户身份的设置变更后在同一事务内整类清除；
+// 表不存在或从未保存过账龄结果时静默返回，不建表、不扫描其他分析结果。
+pub fn aging_clear(c: &Connection) -> Result<()> {
+    if !c.table_exists(None, "analysis_results")? {
+        return Ok(());
+    }
+    c.execute("DELETE FROM analysis_results WHERE kind='账龄'", [])?;
+    Ok(())
+}
+
+// 当前账套是否存在账龄结果（含清理失败后的残留）。不建表。
+pub fn aging_present(c: &Connection) -> Result<bool> {
+    if !c.table_exists(None, "analysis_results")? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM analysis_results WHERE kind='账龄')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+// 在已有事务内隔离清理：用保存点隔离异常，失败不回滚原保存、不污染外层事务，
+// 由调用方随成功结果单独报告；残留行因历史编号或依据不符始终不可读，下一可写机会再清。
+pub fn aging_clear_isolated(c: &Connection) -> Result<()> {
+    if !aging_present(c)? {
+        return Ok(());
+    }
+    c.execute_batch("SAVEPOINT aging_clear_isolated")?;
+    match aging_clear(c) {
+        Ok(()) => {
+            c.execute_batch("RELEASE aging_clear_isolated")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK TO aging_clear_isolated;RELEASE aging_clear_isolated");
+            Err(e)
+        }
+    }
+}
+
+// 导入提交点的账龄清理：未用过账龄时不建表、不扫账，直接走原路径。
+pub fn aging_clear_on_import(c: &Connection) -> Result<()> {
+    aging_clear_isolated(c)
+}
+
 // 与导入共用同一个事务。上月、上年同期和以前期间的余额都可能影响以后的月份。
+// 账龄单独清理：通用历史续号不能把残留的旧账龄结果变成“当前有效”。
 pub fn imported(c: &Connection, changes: &Value) -> Result<()> {
     if !c.table_exists(None, "analysis_results")? {
         return Ok(());
     }
     let history: i64 = c.query_row("SELECT coalesce(max(id),0) FROM history", [], |r| r.get(0))?;
-    c.execute("DELETE FROM analysis_results WHERE history<>?", [history])?;
+    c.execute(
+        "DELETE FROM analysis_results WHERE history<>? AND kind<>'账龄'",
+        [history],
+    )?;
     let scope = sets(c, "SELECT k,rawp,firstp,p FROM scope")?;
     for row in scope {
         if changes.as_array().into_iter().flatten().any(|x| {
@@ -128,12 +179,16 @@ pub fn imported(c: &Connection, changes: &Value) -> Result<()> {
         let affected = if first > 0 { first.min(p) } else { p };
         let affected = affected.min(affected / 100 * 100 + 12);
         c.execute(
-            "DELETE FROM analysis_results WHERE (kind='班福' AND ?1='J' AND until=?2)
-            OR (kind<>'班福' AND until>=?3 AND (kind<>'月度' OR ?1 IN ('B','J')))",
+            "DELETE FROM analysis_results WHERE kind<>'账龄' AND (
+            (kind='班福' AND ?1='J' AND until=?2)
+            OR (kind<>'班福' AND until>=?3 AND (kind<>'月度' OR ?1 IN ('B','J'))))",
             params![row[0], p, affected],
         )?;
     }
-    c.execute("UPDATE analysis_results SET history=?", [history + 1])?;
+    c.execute(
+        "UPDATE analysis_results SET history=? WHERE kind<>'账龄'",
+        [history + 1],
+    )?;
     Ok(())
 }
 

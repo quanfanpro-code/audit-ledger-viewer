@@ -39,6 +39,12 @@
 .stage .line > select {
   max-width: min(390px, 45vw);
 }
+.stage .ss {
+  max-width: 250px;
+}
+.stage .line > .ss {
+  max-width: min(390px, 45vw);
+}
 .stage .line > input[type='month'] {
   width: max(166px, 11em);
 }
@@ -371,6 +377,9 @@
   padding: 0 3px;
   height: 26px;
 }
+.finance .year-range .ss > .ss-face {
+  padding: 0 3px;
+}
 .finance > .line:has(.year-range) input[type='month'] {
   width: max(114px, 8.2em);
   min-width: 0;
@@ -612,7 +621,8 @@
 .finance .sheet tr[aria-current='true'] > td:first-child {
   box-shadow: inset 4px 0 var(--accent);
 }
-.finance select[aria-label='主分母']:disabled {
+.finance select[aria-label='主分母']:disabled,
+.finance .ss[data-label='主分母'][data-disabled='true'] {
   opacity: 0.7;
   cursor: default;
 }

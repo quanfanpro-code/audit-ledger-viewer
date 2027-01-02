@@ -18,6 +18,11 @@
   flex: 1;
   min-width: 160px;
 }
+.original-sheet header .ss {
+  flex: 1;
+  min-width: 160px;
+  max-width: none;
+}
 .original-grid {
   flex: 1;
   overflow: auto;

@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './components/搜索下拉框'
 import { useEffect, useRef, useState, useMemo } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import {
@@ -435,7 +436,7 @@ export function ImportPanel({
         ) : (
           <>
             {overlap && (
-              <select
+              <搜索下拉框
                 aria-label="导入方式"
                 value={mode}
                 onChange={(e) => chooseMode(e.target.value as Mode)}
@@ -444,7 +445,7 @@ export function ImportPanel({
                 <option value="补新" disabled={!preview?.modes?.补新}>
                   {preview?.modes?.补新 ? '补新' : '没有可补的新期间'}
                 </option>
-              </select>
+              </搜索下拉框>
             )}
             <button className="primary" onClick={() => submit(mode)}>
               {overlap
@@ -533,7 +534,7 @@ export function ImportPanel({
           {c.warning && <small>{c.warning}</small>}
           <div className="tools sheet-title">
             <strong>{c.sheet}</strong>表类型
-            <select
+            <搜索下拉框
               aria-label="表类型"
               value={c.kind}
               onChange={(e) => edit({ kind: e.target.value })}
@@ -544,7 +545,7 @@ export function ImportPanel({
                   {v}
                 </option>
               ))}
-            </select>
+            </搜索下拉框>
             {c.kind && !needsPeriod && (
               <small>{c.known ? '已复用模板' : '请核对原列名和样例'}</small>
             )}
@@ -751,7 +752,7 @@ export function ImportPanel({
                               )}
                             </td>
                             <td>
-                              <select
+                              <搜索下拉框
                                 aria-label={code + ' 主往来维度'}
                                 value={
                                   selected === '' || d.dims.includes(selected)
@@ -771,7 +772,7 @@ export function ImportPanel({
                                 {d.dims.map((dim) => (
                                   <option key={dim}>{dim}</option>
                                 ))}
-                              </select>
+                              </搜索下拉框>
                             </td>
                           </tr>
                         )
@@ -888,7 +889,7 @@ export function Templates({
               {Object.entries(map).map(([k, v]) => (
                 <label key={k} className={v ? 'mapped' : ''}>
                   <b title={k}>{k}</b>
-                  <select
+                  <搜索下拉框
                     aria-label={k + ' 对应列'}
                     value={v}
                     onChange={(e) => change({ ...map, [k]: e.target.value })}
@@ -898,7 +899,7 @@ export function Templates({
                         {x || '未映射'}
                       </option>
                     ))}
-                  </select>
+                  </搜索下拉框>
                 </label>
               ))}
             </div>

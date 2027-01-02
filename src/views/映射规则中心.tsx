@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { useAccounts } from '../format'
 import { Fragment, useState, useEffect } from 'react'
 import type { Report } from '../Stage'
@@ -39,7 +40,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
   }
   function select(item?: Item) {
     return (
-      <select
+      <搜索下拉框
         key={item?.code + '-' + rev}
         aria-label="主维度"
         name="rule"
@@ -52,7 +53,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
         {item?.dims.map((k) => (
           <option key={k}>{k}</option>
         ))}
-      </select>
+      </搜索下拉框>
     )
   }
   return (
@@ -65,7 +66,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
       </div>
       {inline ? (
         <div className="pair">
-          <select
+          <搜索下拉框
             aria-label="明细科目"
             name="key"
             value={code}
@@ -77,7 +78,7 @@ export function Dimensions({ inline = false }: { inline?: boolean }) {
                 {account.label(a.code, a.name)}
               </option>
             ))}
-          </select>
+          </搜索下拉框>
           {select(list.find((a) => a.code === code))}
         </div>
       ) : list.length ? (
@@ -411,7 +412,7 @@ export const RulesCenter = withPeriods((p) => {
           </button>
         ))}
         <div className="spacer" />
-        <select
+        <搜索下拉框
           aria-label="规则年度"
           value={year}
           onChange={(e) => {
@@ -426,8 +427,8 @@ export const RulesCenter = withPeriods((p) => {
           {years.map((a) => (
             <option key={a.year}>{a.year}</option>
           ))}
-        </select>
-        <select
+        </搜索下拉框>
+        <搜索下拉框
           aria-label="适用制度"
           value={r.version}
           onChange={async (e) => {
@@ -450,7 +451,7 @@ export const RulesCenter = withPeriods((p) => {
             .map(([k]) => (
               <option key={k}>{k}</option>
             ))}
-        </select>
+        </搜索下拉框>
         {actions.button}
         {undo && (
           <button onClick={() => save(undo.settings, undo.baseRev)}>
@@ -534,7 +535,7 @@ export const RulesCenter = withPeriods((p) => {
                   value={name}
                   onChange={(e) => label(e.target.value)}
                 />
-                <select
+                <搜索下拉框
                   value=""
                   onChange={(e) => write(formula + '[' + e.target.value + ']')}
                 >
@@ -549,7 +550,7 @@ export const RulesCenter = withPeriods((p) => {
                       {account.label(c, r.names[c])}
                     </option>
                   ))}
-                </select>
+                </搜索下拉框>
                 {['+', '-', '*', '/', '(', ')'].map((k) => (
                   <button key={k} onClick={() => write(formula + k)}>
                     {k}
@@ -686,7 +687,7 @@ export const RulesCenter = withPeriods((p) => {
               <button onClick={() => p.openPage('往来重分类')}>审核底稿</button>
             </div>
             <div className="bar">
-              <select
+              <搜索下拉框
                 aria-label="转出项目或科目"
                 value={src}
                 onChange={(e) => {
@@ -700,8 +701,8 @@ export const RulesCenter = withPeriods((p) => {
                     {pairLabel(x.id)}
                   </option>
                 ))}
-              </select>
-              <select
+              </搜索下拉框>
+              <搜索下拉框
                 aria-label="余额方向"
                 value={dir}
                 onChange={(e) => {
@@ -711,8 +712,8 @@ export const RulesCenter = withPeriods((p) => {
               >
                 <option value={-1}>贷方</option>
                 <option value={1}>借方</option>
-              </select>
-              <select
+              </搜索下拉框>
+              <搜索下拉框
                 aria-label="转入项目或科目"
                 value={dst}
                 onChange={(e) => target(e.target.value)}
@@ -723,7 +724,7 @@ export const RulesCenter = withPeriods((p) => {
                     {pairLabel(x.id)}
                   </option>
                 ))}
-              </select>
+              </搜索下拉框>
               <button
                 disabled={
                   !src ||
@@ -754,7 +755,7 @@ export const RulesCenter = withPeriods((p) => {
                   {x.group}
                 </label>
                 {pairLabel(x.source)} · {x.dir === 1 ? '借方' : '贷方'} →
-                <select
+                <搜索下拉框
                   value={x.target}
                   onChange={(e) =>
                     trial({
@@ -772,7 +773,7 @@ export const RulesCenter = withPeriods((p) => {
                         {pairLabel(v.id)}
                       </option>
                     ))}
-                </select>
+                </搜索下拉框>
               </div>
             ))}
             <div className="bar">
@@ -787,7 +788,7 @@ export const RulesCenter = withPeriods((p) => {
           <>
             <div className="bar">
               <b>异常波动预警</b>　变动率绝对值超过
-              <select
+              <搜索下拉框
                 value={limit}
                 onChange={(e) => threshold(+e.target.value)}
               >
@@ -796,7 +797,7 @@ export const RulesCenter = withPeriods((p) => {
                     {x}%
                   </option>
                 ))}
-              </select>
+              </搜索下拉框>
               <button
                 onClick={() =>
                   prefs({

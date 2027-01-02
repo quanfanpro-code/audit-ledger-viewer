@@ -1,4 +1,6 @@
+import { 搜索下拉框 } from './components/搜索下拉框'
 import { RulesCenter } from './views/映射规则中心'
+import { Aging, AgingSource, AgingReviews } from './views/账龄分析'
 import { useAccounts } from './format'
 import { Benford } from './views/班福分析'
 import { Opponent } from './views/对方科目分析'
@@ -143,9 +145,17 @@ export type Props = {
   source: (s: string, n: string) => void
   close: () => void
   drill: (v: Drill) => void
+  // 账龄专页回调：打开/更新余额来源页签、清空后关闭来源页签、复用或新建分析页签。
+  openSource?: (payload: object) => void
+  closeSource?: () => void
+  openTab?: (name: string) => void
+  sourcePayload?: string
 }
 const dateStr = (p: number) => String(p).slice(0, 4) + '-' + String(p).slice(4)
 export function Stage(props: Props) {
+  if (props.name === '账龄分析') return <Aging {...props} />
+  if (props.name === '余额来源') return <AgingSource {...props} />
+  if (props.name === '账龄核实记录') return <AgingReviews {...props} />
   if (
     ['科目映射', '重分类规则', '跨年科目对照'].includes(props.initialTab ?? '')
   )
@@ -475,7 +485,7 @@ function StageView({
           {alloc.map(([a, b, x], i) => (
             <span key={i}>
               {[a, b].map((k, j) => (
-                <select
+                <搜索下拉框
                   key={j}
                   value={k}
                   onChange={(e) => {
@@ -489,7 +499,7 @@ function StageView({
                       {id} {subjects.label(code, n)} {v}
                     </option>
                   ))}
-                </select>
+                </搜索下拉框>
               ))}
               <input
                 placeholder="金额"

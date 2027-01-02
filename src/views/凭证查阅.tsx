@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AuditTag } from './已勾选清单'
 import { call } from '../Import'
@@ -314,7 +315,7 @@ export function VoucherTools({
       >
         ‹ 上一张
       </button>
-      <select
+      <搜索下拉框
         aria-label="凭证年度"
         value={year}
         onChange={(e) => void select({ year: +e.target.value })}
@@ -322,8 +323,8 @@ export function VoucherTools({
         {d.years.map((x) => (
           <option key={x}>{x}</option>
         ))}
-      </select>
-      <select
+      </搜索下拉框>
+      <搜索下拉框
         aria-label="凭证期间"
         value={rawp}
         onChange={(e) => void select({ year, rawp: e.target.value })}
@@ -333,8 +334,8 @@ export function VoucherTools({
             {periodLabel(x)}
           </option>
         ))}
-      </select>
-      <select
+      </搜索下拉框>
+      <搜索下拉框
         aria-label="凭证字"
         value={word}
         onChange={(e) => void select({ year, rawp, word: e.target.value })}
@@ -344,7 +345,7 @@ export function VoucherTools({
             {x || '无凭证字'}
           </option>
         ))}
-      </select>
+      </搜索下拉框>
       <button
         className="number-picker digits"
         aria-label="凭证号"
@@ -389,7 +390,7 @@ export function VoucherTools({
             : '正在定位…'
           : '本字第 ' + (d.index + 1) + ' / ' + d.count + ' 张'}
       </span>
-      <select
+      <搜索下拉框
         aria-label="翻页范围"
         value={origin?.scope ?? 'all'}
         onChange={(e) =>
@@ -401,7 +402,7 @@ export function VoucherTools({
             {label}
           </option>
         ))}
-      </select>
+      </搜索下拉框>
     </>
   )
 }

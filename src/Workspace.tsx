@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './components/搜索下拉框'
 import {
   AccountContext,
   accountDisplay,
@@ -28,6 +29,7 @@ import { AuxTools, crossSummary, auxWidths, auxLink } from './views/辅助账'
 import { Display, type useSettings, amountText } from './偏好'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { PeriodPicker, type YearRanges } from './components/PeriodPicker'
 import { Drawer } from './components/Drawer'
 import {
@@ -411,6 +413,9 @@ function makeTab(name: string, view?: View): Sheet {
             '跨年科目对照',
             '月间分析',
             '往来重分类',
+            '账龄分析',
+            '余额来源',
+            '账龄核实记录',
           ].includes(name)
         ? name
         : ''
@@ -473,6 +478,7 @@ export function Workspace({
     window.addEventListener('keydown', esc)
     return () => window.removeEventListener('keydown', esc)
   }, [panel])
+  // 账龄视图刷新由账龄专用事件在下方按账套路径处理，不再全局转发旧刷新事件。
   function chooseFolder() {
     run(async () => {
       const dir = await call<string | null>('chooseFolder')
@@ -516,6 +522,41 @@ export function Workspace({
     [importError, setImportError] = useState<string>(),
     [trial, setTrial] = useState<Trial>(),
     [history, templates] = useState<History>()
+  const [agingTick, setAgingTick] = useState(0)
+  const agingSeen = useRef(false)
+  const hasAgingView = tabs.some((t) =>
+    ['账龄分析', '余额来源', '账龄核实记录'].includes(t.stage),
+  )
+  if (hasAgingView) agingSeen.current = true
+  const agingSubscribed = hasAgingView || agingSeen.current
+  // 只在打开过账龄视图的窗口订阅账龄专用事件：按账套路径过滤，轻量刷新账龄页，
+  // 不调用 info、不重刷其他页面；未用过账龄的账套不注册事件监听。
+  useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window) || !agingSubscribed) return
+    let stop = false
+    const offs: (() => void)[] = []
+    const path = book?.path ?? ''
+    const bind = (name: string, handle: (payload: any) => void) => {
+      void listen<any>(name, (event) => handle(event.payload))
+        .then((fn) => {
+          if (stop) fn()
+          else offs.push(fn)
+        })
+        .catch(() => {})
+    }
+    bind('aging-changed', (payload) => {
+      if (payload?.path && path && payload.path !== path) return
+      setAgingTick((n) => n + 1)
+    })
+    bind('aging-warning', (payload) => {
+      if (payload?.path && path && payload.path !== path) return
+      if (payload?.message) msg(String(payload.message))
+    })
+    return () => {
+      stop = true
+      offs.forEach((fn) => fn())
+    }
+  }, [agingSubscribed, book?.path])
   function run(fn: () => Promise<void>, title = '正在处理…') {
     err('')
     setBusy(title)
@@ -655,12 +696,17 @@ export function Workspace({
     auto?: boolean,
     rules?: Record<string, string>,
   ) {
-    await call('commit', { key, auto, rules })
+    const done = await call<{ agingWarning?: string }>('commit', {
+      key,
+      auto,
+      rules,
+    })
     showCards(undefined)
     setTrial(undefined)
     templates(undefined)
 
     await manage('info')
+    if (done?.agingWarning) msg(done.agingWarning)
   }
   async function pick(force = false, ids?: number[]) {
     const list = await call<Card[] | null>(ids ? 'reload' : 'pick', { ids })
@@ -876,6 +922,7 @@ export function Workspace({
                       active={tab.id === active}
                       visible={visible}
                       book={book}
+                      agingTick={agingTick}
                       setBook={setBook}
                       close={() => act(tab.id, '关闭')}
                       add={add}
@@ -888,6 +935,50 @@ export function Workspace({
                       }
                       backTo={(id) =>
                         tabs.some((t) => t.id === id) && select(id)
+                      }
+                      openSource={(payload) => {
+                        // 首次双击新开余额来源页签，再查另一笔更新同一页签，避免开一排重复标签。
+                        const json = JSON.stringify(payload)
+                        const prev = tabs.find(
+                          (t) => t.initial === '余额来源' && t.origin === tab.id,
+                        )
+                        if (prev) {
+                          setTabs((old) =>
+                            old.map((t) =>
+                              t.id === prev.id
+                                ? {
+                                    ...t,
+                                    view: {
+                                      ...t.view,
+                                      q: { ...t.view.q, search: json },
+                                    },
+                                  }
+                                : t,
+                            ),
+                          )
+                          select(prev.id)
+                        } else {
+                          const next = makeTab('余额来源')
+                          next.origin = tab.id
+                          next.view.q.search = json
+                          add(next)
+                        }
+                      }}
+                      closeSource={() => {
+                        const src = tabs.find(
+                          (t) => t.initial === '余额来源' && t.origin === tab.id,
+                        )
+                        if (src) act(src.id, '关闭')
+                      }}
+                      openTab={(name) => {
+                        const prev = tabs.find((t) => t.initial === name)
+                        if (prev) select(prev.id)
+                        else add(makeTab(name))
+                      }}
+                      sourcePayload={
+                        tab.initial === '余额来源'
+                          ? tab.view.q.search
+                          : undefined
                       }
                     />
                   </main>
@@ -1008,8 +1099,13 @@ export function Workspace({
                     estimate: form.has('estimate'),
                   }
                   run(async () => {
-                    setBook(await call<Book>('config', data))
+                    const next = await call<Book & { agingWarning?: string }>(
+                      'config',
+                      data,
+                    )
+                    setBook(next)
                     configure(false)
+                    if (next?.agingWarning) msg(next.agingWarning)
                   })
                 }}
               >
@@ -1216,11 +1312,16 @@ function Pane({
   active,
   visible,
   book,
+  agingTick = 0,
   setBook,
   updateTab,
   add,
   close,
   backTo,
+  openSource,
+  closeSource,
+  openTab,
+  sourcePayload,
 }: {
   templates: () => void
   importPreview: () => void
@@ -1231,11 +1332,16 @@ function Pane({
   active: boolean
   visible: boolean
   book: Book
+  agingTick?: number
   setBook: (b: Book) => void
   updateTab: (patch: Partial<Sheet>) => void
   add: (t: Sheet) => void
   close: () => void
   backTo: (id: string) => void
+  openSource: (payload: object) => void
+  closeSource: () => void
+  openTab: (name: string) => void
+  sourcePayload?: string
 }) {
   const prefs = useDisplay(),
     tabId = tab.id,
@@ -2148,7 +2254,11 @@ function Pane({
             importPreview={importPreview}
             openOriginal={openOriginal}
             visible={visible}
-            revision={book.revision}
+            revision={
+              ['账龄分析', '余额来源', '账龄核实记录'].includes(stage)
+                ? book.revision + agingTick
+                : book.revision
+            }
             tabId={tabId}
             estimate={book.estimate}
             periods={book.periods.flat()}
@@ -2171,12 +2281,20 @@ function Pane({
             adjust={adjust}
             range={range}
             setRange={setRange}
-            key={stage + book.estimate}
+            key={
+              ['账龄分析', '余额来源', '账龄核实记录'].includes(stage)
+                ? stage
+                : stage + book.estimate
+            }
             name={stage}
             start={book.start}
             end={book.end}
             source={sourceAt}
             close={tab.origin ? () => backTo(tab.origin!) : close}
+            openSource={openSource}
+            closeSource={closeSource}
+            openTab={openTab}
+            sourcePayload={sourcePayload}
             drill={(params) => {
               navigate(
                 params.voucher
@@ -2235,7 +2353,7 @@ function Pane({
               <small title={hint}>尚无余额表</small>
             )}
             {isBalance && (
-              <select
+              <搜索下拉框
                 aria-label="余额来源"
                 value={q.balanceMode ?? '原表'}
                 onChange={(e) =>
@@ -2248,11 +2366,11 @@ function Pane({
                 <option>原表</option>
                 <option>辅助汇总</option>
                 {book.estimate && <option>推算</option>}
-              </select>
+              </搜索下拉框>
             )}
             {page === '明细' && q.leading != null && (
               <>
-                <select
+                <搜索下拉框
                   aria-label="首位数"
                   value={q.leading}
                   onChange={(e) => update({ leading: +e.target.value })}
@@ -2261,7 +2379,7 @@ function Pane({
                   {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => (
                     <option value={d} key={d}>首位数 {d}</option>
                   ))}
-                </select>
+                </搜索下拉框>
                 <button onClick={() => update({ leading: undefined, codes: undefined })}>
                   解除首位数筛选
                 </button>
@@ -2329,7 +2447,7 @@ function Pane({
                 {isBalance &&
                   info?.balanceRange &&
                   (info.balanceRanges && info.balanceRanges.length > 1 ? (
-                    <select
+                    <搜索下拉框
                       aria-label="余额表来源期间"
                       value={info.balanceRange.key}
                       onChange={(e) =>
@@ -2341,10 +2459,10 @@ function Pane({
                           {r.label}
                         </option>
                       ))}
-                    </select>
+                    </搜索下拉框>
                   ) : null)}
                 {page === '辅助明细' && (
-                  <select
+                  <搜索下拉框
                     aria-label="辅助明细来源"
                     value={q.auxSource ?? ''}
                     onChange={(e) => update({ auxSource: e.target.value })}
@@ -2352,7 +2470,7 @@ function Pane({
                     <option value="">合并查看</option>
                     <option>主账</option>
                     <option>辅助账</option>
-                  </select>
+                  </搜索下拉框>
                 )}
                 {journal ? (
                   <JournalTools
@@ -2446,7 +2564,7 @@ function Pane({
                       )}
                       {page !== '余额' && filter('aux', '辅助项目 · 空格组合')}
                       {(page === '序时账' || page === '明细') && (
-                        <select
+                        <搜索下拉框
                           aria-label="空辅助筛选"
                           value={q.unassigned ?? ''}
                           onChange={(e) =>
@@ -2467,7 +2585,7 @@ function Pane({
                               未挂{k}
                             </option>
                           ))}
-                        </select>
+                        </搜索下拉框>
                       )}
                       {!isBalance && (
                         <>
@@ -2481,14 +2599,14 @@ function Pane({
                           <label>
                             截止日 {filter('end', '截止日', 'date')}
                           </label>
-                          <select
+                          <搜索下拉框
                             value={q.side}
                             onChange={(e) => update({ side: e.target.value })}
                           >
                             <option value="">借贷方向</option>
                             <option>借</option>
                             <option>贷</option>
-                          </select>
+                          </搜索下拉框>
                           {filter('low', '最低金额')}
                           {filter('high', '最高金额')}
                         </>
@@ -2536,9 +2654,12 @@ function Pane({
                               onChange={(e) => {
                                 const estimate = e.target.checked
                                 run(async () => {
-                                  setBook(
-                                    await call<Book>('config', { estimate }),
-                                  )
+                                  const next = await call<
+                                    Book & { agingWarning?: string }
+                                  >('config', { estimate })
+                                  setBook(next)
+                                  if (next?.agingWarning)
+                                    msg(next.agingWarning)
                                   update({
                                     balanceMode: estimate ? '推算' : '原表',
                                     balanceRangeKey: undefined,
@@ -2553,7 +2674,7 @@ function Pane({
                       <button onClick={() => go(fresh({ ...blank, page }))}>
                         重置
                       </button>
-                      <select
+                      <搜索下拉框
                         aria-label="缩放"
                         value={zoom}
                         onChange={(e) => scale(+e.target.value)}
@@ -2563,7 +2684,7 @@ function Pane({
                             {Math.round(x * 100)}%
                           </option>
                         ))}
-                      </select>
+                      </搜索下拉框>
 
                       <button onClick={() => showMore(false)}>完成</button>
                     </div>
@@ -2596,7 +2717,7 @@ function Pane({
             )}
             <div className="spacer" />
             {page !== '凭证' && (
-              <select
+              <搜索下拉框
                 className="export-mode"
                 value={mode}
                 onChange={(e) => scope(e.target.value)}
@@ -2613,7 +2734,7 @@ function Pane({
                 ].map((m) => (
                   <option key={m}>{m}</option>
                 ))}
-              </select>
+              </搜索下拉框>
             )}
             <button
               disabled={!info?.count || !!job}

@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from './components/搜索下拉框'
 import { createContext, useContext, useLayoutEffect, useState } from 'react'
 import { amount, units } from './format'
 export { units }
@@ -95,7 +96,7 @@ export function useSettings() {
         {keys.map((k) => (
           <label key={k}>
             {k}
-            <select
+            <搜索下拉框
               aria-label={k}
               value={prefs[k]}
               onChange={(e) => change({ ...prefs, [k]: e.target.value })}
@@ -109,7 +110,7 @@ export function useSettings() {
                       : v}
                 </option>
               ))}
-            </select>
+            </搜索下拉框>
           </label>
         ))}
         {error && <p role="status">{error}</p>}

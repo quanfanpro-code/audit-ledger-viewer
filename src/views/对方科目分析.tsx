@@ -1,3 +1,4 @@
+import { 搜索下拉框, 多选下拉框 } from '../components/搜索下拉框'
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { call } from '../Import'
 import type { Props } from '../Stage'
@@ -217,6 +218,7 @@ export function Opponent(p: Props) {
   const [accounts, set] = useState<string[][]>([]),
     [code, choose] = useState(''),
     [groups, load] = useState<Group[]>([]),
+    [peers, setPeers] = useState<string[]>([]),
     [direction, setDirection] = useState(''),
     [mode, setMode] = useState('1'),
     [expanded, expand] = useState(new Set<string>()),
@@ -229,6 +231,7 @@ export function Opponent(p: Props) {
   const [from, to] = p.range ?? [p.start, p.end]
   useEffect(() => {
     setMode('1')
+    setPeers([])
   }, [code, from, to])
   useEffect(() => {
     if (!p.visible) return
@@ -279,6 +282,12 @@ export function Opponent(p: Props) {
       })
       if (live) {
         load(ordered(groups))
+        // 只在新分组返回后清理，加载中的空列表不能冲掉仍有效的选择。
+        setPeers(previous => {
+          if (!previous.length) return previous
+          const codes = new Set(groups.map(g => g.peerCode))
+          return previous.filter(code => codes.has(code))
+        })
         setDirection(accountDirection)
       }
     }
@@ -344,7 +353,11 @@ export function Opponent(p: Props) {
       ),
     [accounts, groups, directory],
   )
-  const roots = groups.filter((g) => g.level === 1)
+  // 选中的上级已含其下级，汇总时只取最上层，避免同一金额重复统计。
+  const selectedPeers = new Set(peers)
+  const roots = groups.filter(g => peers.length
+    ? selectedPeers.has(g.peerCode) && !g.parents.some(k => selectedPeers.has(k))
+    : g.level === 1)
   const dr = roots.reduce((a, x) => a + units4(x.debit), 0n),
     cr = roots.reduce((a, x) => a + units4(x.credit), 0n)
   const levels = Array.from(
@@ -357,6 +370,10 @@ export function Opponent(p: Props) {
       ? expanded.has(g.peerCode)
       : mode === '99' || g.level < Number(mode)
   const visible = groups.filter((g) => {
+    if (peers.length) {
+      if (selectedPeers.has(g.peerCode)) return true
+      if (!g.parents.some(k => selectedPeers.has(k))) return false
+    }
     if (mode === 'leaf') return !g.hasChildren
     if (flat) return mode === 'exact' + g.level
     if (mode === 'custom') return g.parents.every((k) => expanded.has(k))
@@ -481,7 +498,22 @@ export function Opponent(p: Props) {
           onChange={choose}
         />
         {!focus && (
-          <select
+          <多选下拉框
+            aria-label="对方科目多选"
+            clearValue="*"
+            values={peers}
+            onChange={setPeers}
+          >
+            <option value="*">所有对方科目</option>
+            {groups.map(g => (
+              <option key={g.peerCode} value={g.peerCode}>
+                {g.peerCode ? account.label(g.peerCode, g.peer) : '尚未确定'}
+              </option>
+            ))}
+          </多选下拉框>
+        )}
+        {!focus && (
+          <搜索下拉框
             aria-label="对方科目级次"
             value={mode}
             onChange={(e) => changeLevel(e.target.value)}
@@ -502,7 +534,7 @@ export function Opponent(p: Props) {
               ))}
             </optgroup>
             <option value="custom">自定义展开</option>
-          </select>
+          </搜索下拉框>
         )}
         {[from, to].map((n, i) => (
           <input

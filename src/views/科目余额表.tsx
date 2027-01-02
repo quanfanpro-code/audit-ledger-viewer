@@ -1,3 +1,4 @@
+import { 搜索下拉框 } from '../components/搜索下拉框'
 import { call } from '../Import'
 import type { Filter, Info } from '../Workspace'
 import type { RecordRow, Total } from '../Grid'
@@ -224,7 +225,7 @@ export function BalanceTools({
   }
   return (
     <>
-      <select
+      <搜索下拉框
         aria-label="科目级次"
         value={
           q.custom
@@ -260,8 +261,8 @@ export function BalanceTools({
           ))}
         </optgroup>
         <option value="custom">自定义展开</option>
-      </select>
-      <select
+      </搜索下拉框>
+      <搜索下拉框
         aria-label="定位大类"
         value=""
         onChange={(e) => locate(e.target.value)}
@@ -272,7 +273,7 @@ export function BalanceTools({
             {x}
           </option>
         ))}
-      </select>
+      </搜索下拉框>
       <label title="隐藏期初、发生、期末全为零的科目">
         <input
           type="checkbox"
@@ -364,7 +365,7 @@ export function accountCell(
       )}
       {name} {hasAux && !hasChildren && <small>辅</small>}
       {group && group.dims.length > 1 && (
-        <select
+        <搜索下拉框
           aria-label="辅助维度"
           value={group.dimBy}
           onChange={(e) =>
@@ -376,7 +377,7 @@ export function accountCell(
               按{d}查看
             </option>
           ))}
-        </select>
+        </搜索下拉框>
       )}
     </span>
   )
